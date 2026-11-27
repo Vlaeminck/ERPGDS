@@ -330,10 +330,20 @@
         </div>
 
         <div style="display: flex; align-items: center; gap: 12px; flex-wrap: wrap;">
+            <!-- Selector Global de Sucursal -->
+            <div style="display: flex; align-items: center; gap: 6px;">
+                <label for="select-global-sucursal" style="font-size: 0.8rem; font-weight: 700; color: #64748b; margin: 0;">Sucursal:</label>
+                <select id="select-global-sucursal" class="form-control" style="font-weight: 700; font-size: 0.85rem; padding: 0.4rem 0.75rem; border-radius: 8px; border: 1px solid #cbd5e1; background: #ffffff; color: #0f172a; transition: all 0.2s ease;" onchange="onSucursalChange(this.value)">
+                    <option value="all">Todas las sucursales</option>
+                    <option value="Pinamar">🏖️ Pinamar</option>
+                    <option value="Leloir">🌳 Leloir</option>
+                </select>
+            </div>
+
             <!-- Selector de Período / Mes -->
             <div style="display: flex; align-items: center; gap: 6px;">
                 <label for="select-global-mes" style="font-size: 0.8rem; font-weight: 700; color: #64748b; margin: 0;">Mes:</label>
-                <select id="select-global-mes" class="form-control" style="font-weight: 700; font-size: 0.85rem; padding: 0.4rem 0.75rem; border-radius: 8px; border: 1px solid #cbd5e1; background: #ffffff;" onchange="onMonthChange(this.value)">
+                <select id="select-global-mes" class="form-control" style="font-weight: 700; font-size: 0.85rem; padding: 0.4rem 0.75rem; border-radius: 8px; border: 1px solid #cbd5e1; background: #ffffff; color: #0f172a;" onchange="onMonthChange(this.value)">
                     <option value="all">Todos los meses</option>
                 </select>
             </div>
@@ -1003,17 +1013,38 @@
 
             <!-- Tabla de Proveedores, Alias y Asignación de Rubro -->
             <div class="glass-card" style="background: #ffffff; border: 1px solid #e2e8f0; border-radius: 12px; padding: 1.5rem; box-shadow: 0 1px 3px rgba(0,0,0,0.02);">
-                <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 1rem; margin-bottom: 1.2rem;">
+                <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 0.85rem; margin-bottom: 1.2rem;">
                     <div>
-                        <div style="display: flex; align-items: center; gap: 8px;">
-                            <h3 style="font-size: 1.15rem; font-weight: 800; margin: 0;">Asignación de Alias & Categorías de Proveedores</h3>
+                        <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
+                            <h3 style="font-size: 1.15rem; font-weight: 800; margin: 0; color: #0f172a;">Asignación de Alias & Categorías de Proveedores</h3>
                             <span id="alias-count-badge" class="badge" style="background: #e0e7ff; color: #3730a3; font-weight: 700; font-size: 0.8rem; padding: 3px 8px; border-radius: 999px;">Cargando...</span>
                         </div>
-                        <p style="color: #64748b; font-size: 0.85rem; margin: 4px 0 0;">Asigne nombre de fantasía y asigne su rubro/categoría para análisis de gastos.</p>
+                        <p style="color: #64748b; font-size: 0.85rem; margin: 4px 0 0;">Asigne sucursal de entrega, rubro/subcategoría y nombre de fantasía para análisis y filtrado global.</p>
                     </div>
 
-                    <div style="width: 320px; max-width: 100%;">
-                        <input type="text" id="input-search-alias" class="form-control" placeholder="🔍 Buscar por razón social, alias o categoría..." oninput="filterAliasTable(this.value)" style="width: 100%; padding: 0.5rem 0.8rem; border-radius: 8px; border: 1px solid #cbd5e1; font-weight: 600; font-size: 0.88rem;">
+                    <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
+                        <select id="alias-filter-sucursal" class="form-control" style="min-width: 155px; padding: 0.48rem 0.65rem; border-radius: 8px; border: 1px solid #cbd5e1; font-weight: 700; font-size: 0.84rem; color: #0f172a; background: #ffffff;" onchange="applyCurrentAliasFilter()" title="Filtrar proveedores por sucursal de entrega">
+                            <option value="all">Sucursal: Todas</option>
+                            <option value="Pinamar">🏖️ Pinamar</option>
+                            <option value="Leloir">🌳 Leloir</option>
+                            <option value="sin_asignar">⚪ Sin asignar</option>
+                        </select>
+
+                        <select id="alias-filter-cat" class="form-control" style="min-width: 170px; padding: 0.48rem 0.65rem; border-radius: 8px; border: 1px solid #cbd5e1; font-weight: 700; font-size: 0.84rem; color: #0f172a; background: #ffffff;" onchange="onAliasFilterCategoryChange()" title="Filtrar proveedores por categoría principal">
+                            <option value="all">Categoría: Todas</option>
+                        </select>
+
+                        <select id="alias-filter-subcat" class="form-control" style="min-width: 170px; padding: 0.48rem 0.65rem; border-radius: 8px; border: 1px solid #cbd5e1; font-weight: 600; font-size: 0.84rem; color: #0f172a; background: #ffffff;" onchange="applyCurrentAliasFilter()" title="Filtrar proveedores por subcategoría">
+                            <option value="all">Subcategoría: Todas</option>
+                        </select>
+
+                        <div style="width: 265px; max-width: 100%;">
+                            <input type="text" id="input-search-alias" class="form-control" placeholder="🔍 Buscar razón social, alias, CUIT..." oninput="applyCurrentAliasFilter()" style="width: 100%; padding: 0.48rem 0.75rem; border-radius: 8px; border: 1px solid #cbd5e1; font-weight: 600; font-size: 0.85rem; color: #0f172a;">
+                        </div>
+
+                        <button id="btn-alias-clear-filters" type="button" class="btn btn-sm" onclick="resetAliasFilters()" style="display: none; background: #f1f5f9; color: #334155; border: 1px solid #cbd5e1; font-weight: 700; border-radius: 8px; padding: 0.48rem 0.75rem; font-size: 0.82rem; cursor: pointer;" title="Limpiar filtros de proveedores">
+                            <i class="fa-solid fa-rotate-left"></i> Limpiar
+                        </button>
                     </div>
                 </div>
 
@@ -1022,16 +1053,17 @@
                         <thead style="position: sticky; top: 0; background: #f8fafc; z-index: 5;">
                             <tr>
                                 <th>Razón Social Oficial</th>
+                                <th style="min-width: 145px;">Sucursal</th>
                                 <th>CUIT</th>
-                                <th style="min-width: 220px;">Categoría (Rubro)</th>
-                                <th style="min-width: 180px;">Subcategoría</th>
-                                <th style="min-width: 220px;">Nombre de Fantasía (Alias)</th>
+                                <th style="min-width: 200px;">Categoría (Rubro)</th>
+                                <th style="min-width: 170px;">Subcategoría</th>
+                                <th style="min-width: 200px;">Nombre de Fantasía (Alias)</th>
                                 <th style="text-align: center; width: 110px;">Acción</th>
                             </tr>
                         </thead>
                         <tbody id="tbl-alias-body">
                             <tr>
-                                <td colspan="6" style="text-align: center; padding: 2rem; color: #64748b;">
+                                <td colspan="7" style="text-align: center; padding: 2rem; color: #64748b;">
                                     <i class="fa-solid fa-spinner fa-spin"></i> Cargando proveedores...
                                 </td>
                             </tr>
@@ -1129,17 +1161,29 @@
                     <label style="font-size: 0.82rem; font-weight: 700; color: #0f172a; display: block; margin-bottom: 5px;">
                         <i class="fa-solid fa-truck" style="color: #2563eb;"></i> Nombre del Proveedor <span style="color: #dc2626;">*</span>:
                     </label>
-                    <input type="text" id="pnr-proveedor" class="form-control" list="list-pnr-proveedores" placeholder="Ej: Carnicería Don Juan" style="width: 100%; padding: 0.55rem; border-radius: 8px; border: 1px solid #cbd5e1; font-weight: 600;" required autocomplete="off">
+                    <input type="text" id="pnr-proveedor" class="form-control" list="list-pnr-proveedores" placeholder="Ej: Carnicería Don Juan" style="width: 100%; padding: 0.55rem; border-radius: 8px; border: 1px solid #cbd5e1; font-weight: 600;" required autocomplete="off" oninput="onPnrProveedorInput(this.value)">
                     <datalist id="list-pnr-proveedores"></datalist>
                     <small style="font-size: 0.74rem; color: #64748b; margin-top: 3px; display: block;">Se registrará automáticamente en la lista de proveedores del sistema.</small>
                 </div>
 
-                <!-- 3. Monto -->
-                <div style="margin-bottom: 1rem;">
-                    <label style="font-size: 0.82rem; font-weight: 700; color: #0f172a; display: block; margin-bottom: 5px;">
-                        <i class="fa-solid fa-dollar-sign" style="color: #059669;"></i> Monto ($) <span style="color: #dc2626;">*</span>:
-                    </label>
-                    <input type="number" id="pnr-monto" class="form-control" step="0.01" min="0.01" placeholder="0.00" style="width: 100%; padding: 0.55rem; border-radius: 8px; border: 1px solid #cbd5e1; font-weight: 700; font-size: 1rem;" required>
+                <!-- 3. Monto & Sucursal -->
+                <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-bottom: 1rem;">
+                    <div>
+                        <label style="font-size: 0.82rem; font-weight: 700; color: #0f172a; display: block; margin-bottom: 5px;">
+                            <i class="fa-solid fa-dollar-sign" style="color: #059669;"></i> Monto ($) <span style="color: #dc2626;">*</span>:
+                        </label>
+                        <input type="number" id="pnr-monto" class="form-control" step="0.01" min="0.01" placeholder="0.00" style="width: 100%; padding: 0.55rem; border-radius: 8px; border: 1px solid #cbd5e1; font-weight: 700; font-size: 1rem; color: #0f172a; box-sizing: border-box;" required>
+                    </div>
+                    <div>
+                        <label style="font-size: 0.82rem; font-weight: 700; color: #0f172a; display: block; margin-bottom: 5px;">
+                            <i class="fa-solid fa-location-dot" style="color: #0284c7;"></i> Sucursal:
+                        </label>
+                        <select id="pnr-sucursal" class="form-control" style="width: 100%; padding: 0.55rem; border-radius: 8px; border: 1px solid #cbd5e1; font-weight: 700; font-size: 0.88rem; color: #0f172a; background: #ffffff; box-sizing: border-box;">
+                            <option value="">-- Sin asignar --</option>
+                            <option value="Pinamar">🏖️ Pinamar</option>
+                            <option value="Leloir">🌳 Leloir</option>
+                        </select>
+                    </div>
                 </div>
 
                 <!-- 4. Motivo / Detalle (Opcional) -->

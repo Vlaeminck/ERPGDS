@@ -147,7 +147,7 @@ La base de datos contiene **14 tablas relacionales**:
 9. **`proveedores_cuentas_pagar`**:
    - `id`, `proveedor_nombre`, `factura_numero`, `fecha`, `monto_total`, `estado`, `monto_pagado`, `fecha_pago`, `medio_pago`, `categoria_pago`, `uuid`, `updated_at`, `sync_status`.
 10. **`proveedores`**:
-    - `id`, `nombre` (TEXT UNIQUE), `cuit`, `categoria`, `keywords`, `detalles`, `alias`, `subcategoria`, `is_deleted`, `uuid`, `updated_at`, `categoria_updated_at`, `sync_status`.
+    - `id`, `nombre` (TEXT UNIQUE), `cuit`, `categoria`, `keywords`, `detalles`, `alias`, `subcategoria`, `sucursal` (`'Pinamar'`, `'Leloir'` o `''`), `is_deleted`, `uuid`, `updated_at`, `categoria_updated_at`, `sucursal_updated_at`, `sync_status`.
 11. **`facturas_procesadas`**:
     - `id`, `year`, `month`, `supplier`, `filename`, `filepath`, `total`, `cuit`, `cae`, `fecha`, `fecha_procesado`, `arca_match`, `arca_id`, `match_date`, `match_metodo`, `uuid`, `updated_at`, `sync_status`.
 12. **`retiros_recaudacion`**:
@@ -155,7 +155,7 @@ La base de datos contiene **14 tablas relacionales**:
 13. **`categorias_gastos`**:
     - `id`, `nombre` (TEXT NOT NULL), `padre_id` (INTEGER, para subcategorías), `padre_nombre` (TEXT, referencia portable entre entornos), `icono`, `color`, `uuid` (UNIQUE), `updated_at`, `sync_status`.
 14. **`pagos_no_registrados`**:
-    - `id`, `fecha`, `proveedor`, `monto`, `motivo`, `categoria`, `metodo_pago`, `uuid` (UNIQUE), `updated_at`, `sync_status`. Gastos directos o pagos a proveedores en negro / fuera de ARCA que suman al costo total del período.
+    - `id`, `fecha`, `proveedor`, `monto`, `motivo`, `categoria`, `subcategoria`, `sucursal` (`'Pinamar'`, `'Leloir'` o `''`), `metodo_pago`, `uuid` (UNIQUE), `updated_at`, `sync_status`. Gastos directos o pagos a proveedores en negro / fuera de ARCA que suman al costo total del período.
 15. **`configuraciones`**:
     - `clave` (TEXT PRIMARY KEY), `valor`.
 
