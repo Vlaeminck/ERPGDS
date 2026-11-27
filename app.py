@@ -109,7 +109,7 @@ def get_suppliers():
     conn = db_manager.get_connection()
     cursor = conn.cursor()
     try:
-        cursor.execute("SELECT id, nombre, cuit, categoria, subcategoria, alias, keywords, detalles FROM proveedores WHERE is_deleted = 0 ORDER BY nombre ASC")
+        cursor.execute("SELECT id, nombre, cuit, categoria, subcategoria, sucursal, alias, keywords, detalles FROM proveedores WHERE is_deleted = 0 ORDER BY nombre ASC")
         rows = cursor.fetchall()
     finally:
         conn.close()
@@ -127,6 +127,7 @@ def get_suppliers():
             "category": cat_val,
             "categoria": cat_val,
             "subcategoria": r['subcategoria'] or '',
+            "sucursal": db_manager.normalize_sucursal(r['sucursal']),
             "alias": r['alias'] or '',
             "keywords": kw,
             "regex": det.get("invoice_regex", r"(\d{4,5}\s*-\s*\d{8})")
@@ -1244,39 +1245,44 @@ def api_cuentas_por_pagar():
         conn.commit()
         
     mes = request.args.get('mes')
-    SQL_IS_NC = db_manager.SQL_IS_NC
+    sucursal = db_manager.normalize_sucursal(request.args.get('sucursal'))
+    SQL_IS_NC_C = db_manager.SQL_IS_NC_C
+    cp_where = []
+    cp_params = []
     if mes and mes != 'all':
-        cursor.execute("SELECT * FROM proveedores_cuentas_pagar WHERE fecha LIKE ? ORDER BY id DESC", (f"{mes}%",))
-        raw_rows = [dict(r) for r in cursor.fetchall()]
-        
-        cursor.execute(f"SELECT SUM(CASE WHEN {SQL_IS_NC} THEN -imp_total ELSE imp_total END) FROM arca_compras_csv WHERE mes = ? AND estado != 'Descartada'", (mes,))
-        tot_fact = cursor.fetchone()[0] or 0
-        cursor.execute(f"""
-            SELECT SUM(CASE
-                WHEN NOT {SQL_IS_NC} AND estado = 'Pagado' THEN (imp_total - COALESCE(nc_monto_aplicado, 0))
-                WHEN {SQL_IS_NC} AND estado = 'Pagado' THEN -imp_total
-                ELSE 0 END)
-            FROM arca_compras_csv WHERE mes = ? AND estado != 'Descartada'
-        """, (mes,))
-        tot_pag = cursor.fetchone()[0] or 0
-        cursor.execute(f"SELECT SUM(imp_total) FROM arca_compras_csv WHERE mes = ? AND estado NOT IN ('Pagado', 'Descartada') AND NOT {SQL_IS_NC}", (mes,))
-        pendiente = cursor.fetchone()[0] or 0
-    else:
-        cursor.execute("SELECT * FROM proveedores_cuentas_pagar ORDER BY id DESC")
-        raw_rows = [dict(r) for r in cursor.fetchall()]
-        
-        cursor.execute(f"SELECT SUM(CASE WHEN {SQL_IS_NC} THEN -imp_total ELSE imp_total END) FROM arca_compras_csv WHERE estado != 'Descartada'")
-        tot_fact = cursor.fetchone()[0] or 0
-        cursor.execute(f"""
-            SELECT SUM(CASE
-                WHEN NOT {SQL_IS_NC} AND estado = 'Pagado' THEN (imp_total - COALESCE(nc_monto_aplicado, 0))
-                WHEN {SQL_IS_NC} AND estado = 'Pagado' THEN -imp_total
-                ELSE 0 END)
-            FROM arca_compras_csv WHERE estado != 'Descartada'
-        """)
-        tot_pag = cursor.fetchone()[0] or 0
-        cursor.execute(f"SELECT SUM(imp_total) FROM arca_compras_csv WHERE estado NOT IN ('Pagado', 'Descartada') AND NOT {SQL_IS_NC}")
-        pendiente = cursor.fetchone()[0] or 0
+        cp_where.append("cp.fecha LIKE ?")
+        cp_params.append(f"{mes}%")
+    cp_suc_clause, cp_suc_params = db_manager.build_cuentas_sucursal_filter_sql(sucursal, table_alias='cp')
+    if cp_suc_clause:
+        cp_where.append(cp_suc_clause)
+        cp_params.extend(cp_suc_params)
+    cp_where_sql = ("WHERE " + " AND ".join(cp_where)) if cp_where else ""
+    cursor.execute(f"SELECT cp.* FROM proveedores_cuentas_pagar cp {cp_where_sql} ORDER BY cp.id DESC", cp_params)
+    raw_rows = [dict(r) for r in cursor.fetchall()]
+
+    arca_where = ["c.estado != 'Descartada'"]
+    arca_params = []
+    if mes and mes != 'all':
+        arca_where.append("c.mes = ?")
+        arca_params.append(mes)
+    arca_suc_clause, arca_suc_params = db_manager.build_arca_sucursal_filter_sql(sucursal, table_alias='c')
+    if arca_suc_clause:
+        arca_where.append(arca_suc_clause)
+        arca_params.extend(arca_suc_params)
+    arca_where_sql = "WHERE " + " AND ".join(arca_where)
+
+    cursor.execute(f"SELECT SUM(CASE WHEN {SQL_IS_NC_C} THEN -c.imp_total ELSE c.imp_total END) FROM arca_compras_csv c {arca_where_sql}", arca_params)
+    tot_fact = cursor.fetchone()[0] or 0
+    cursor.execute(f"""
+        SELECT SUM(CASE
+            WHEN NOT {SQL_IS_NC_C} AND c.estado = 'Pagado' THEN (c.imp_total - COALESCE(c.nc_monto_aplicado, 0))
+            WHEN {SQL_IS_NC_C} AND c.estado = 'Pagado' THEN -c.imp_total
+            ELSE 0 END)
+        FROM arca_compras_csv c {arca_where_sql}
+    """, arca_params)
+    tot_pag = cursor.fetchone()[0] or 0
+    cursor.execute(f"SELECT SUM(c.imp_total) FROM arca_compras_csv c {arca_where_sql} AND c.estado != 'Pagado' AND NOT {SQL_IS_NC_C}", arca_params)
+    pendiente = cursor.fetchone()[0] or 0
 
     # 2. Agrupar por Proveedor (Razón Social) para desglose interactivo acumulado
     from collections import defaultdict
@@ -1813,14 +1819,22 @@ def api_arca_compras():
     conn = db_manager.get_connection()
     cursor = conn.cursor()
     mes = request.args.get('mes')
+    sucursal = db_manager.normalize_sucursal(request.args.get('sucursal'))
     try:
+        where_clauses = []
+        params = []
         if mes and mes != 'all':
-            cursor.execute("SELECT * FROM arca_compras_csv WHERE mes = ? ORDER BY fecha_emision DESC", (mes,))
-        else:
-            cursor.execute("SELECT * FROM arca_compras_csv ORDER BY fecha_emision DESC")
+            where_clauses.append("c.mes = ?")
+            params.append(mes)
+        suc_clause, suc_params = db_manager.build_arca_sucursal_filter_sql(sucursal, table_alias='c')
+        if suc_clause:
+            where_clauses.append(suc_clause)
+            params.extend(suc_params)
+        where_sql = ("WHERE " + " AND ".join(where_clauses)) if where_clauses else ""
+        cursor.execute(f"SELECT c.* FROM arca_compras_csv c {where_sql} ORDER BY c.fecha_emision DESC", params)
         rows = [dict(r) for r in cursor.fetchall()]
 
-        enriched = db_manager.enrich_and_summarize_arca_rows(conn, rows, mes=mes)
+        enriched = db_manager.enrich_and_summarize_arca_rows(conn, rows, mes=mes, sucursal=sucursal)
         alias_map = db_manager.get_suppliers_alias_map()
     finally:
         conn.close()
@@ -1868,8 +1882,9 @@ def api_arca_nc_disponibles(item_id):
 @app.route('/api/pagos_no_registrados', methods=['GET'])
 def api_get_pagos_no_registrados():
     mes = request.args.get('mes')
-    pagos = db_manager.get_pagos_no_registrados(mes)
-    tot, cnt = db_manager.get_total_pagos_no_registrados(mes)
+    sucursal = db_manager.normalize_sucursal(request.args.get('sucursal'))
+    pagos = db_manager.get_pagos_no_registrados(mes, sucursal=sucursal)
+    tot, cnt = db_manager.get_total_pagos_no_registrados(mes, sucursal=sucursal)
     return jsonify({
         "success": True,
         "pagos": pagos,
@@ -1889,6 +1904,7 @@ def api_create_pago_no_registrado():
     motivo = (data.get('motivo') or '').strip()
     categoria = (data.get('categoria') or '').strip()
     subcategoria = (data.get('subcategoria') or '').strip()
+    sucursal = db_manager.normalize_sucursal(data.get('sucursal'))
     metodo_pago = (data.get('metodo_pago') or 'Efectivo').strip()
 
     if not proveedor:
@@ -1896,7 +1912,7 @@ def api_create_pago_no_registrado():
     if monto <= 0:
         return jsonify({"success": False, "error": "El monto debe ser mayor a 0"}), 400
 
-    new_id, doc_uuid = db_manager.add_pago_no_registrado(fecha, proveedor, monto, motivo, categoria, metodo_pago, subcategoria)
+    new_id, doc_uuid = db_manager.add_pago_no_registrado(fecha, proveedor, monto, motivo, categoria, metodo_pago, subcategoria, sucursal=sucursal)
     try:
         firebase_sync.sync_cycle()
     except Exception as e_sync:
@@ -1932,12 +1948,13 @@ def api_update_pago_no_registrado(item_id):
     motivo = (data.get('motivo') or '').strip()
     categoria = (data.get('categoria') or '').strip()
     subcategoria = (data.get('subcategoria') or '').strip()
+    sucursal = db_manager.normalize_sucursal(data.get('sucursal')) if 'sucursal' in data else None
     metodo_pago = (data.get('metodo_pago') or 'Efectivo').strip()
 
     if not proveedor or monto <= 0:
         return jsonify({"success": False, "error": "Proveedor y monto válido son requeridos"}), 400
 
-    doc_uuid = db_manager.update_pago_no_registrado(item_id, fecha, proveedor, monto, motivo, categoria, metodo_pago, subcategoria)
+    doc_uuid = db_manager.update_pago_no_registrado(item_id, fecha, proveedor, monto, motivo, categoria, metodo_pago, subcategoria, sucursal=sucursal)
     try:
         firebase_sync.sync_cycle()
     except Exception as e_sync:
@@ -2067,12 +2084,22 @@ def api_arca_export_excel():
     cursor = conn.cursor()
     try:
         mes = request.args.get('mes')
+        sucursal = db_manager.normalize_sucursal(request.args.get('sucursal'))
+        where_clauses = []
+        params = []
         if mes and mes != 'all':
-            cursor.execute("SELECT * FROM arca_compras_csv WHERE mes = ? ORDER BY fecha_emision DESC", (mes,))
+            where_clauses.append("c.mes = ?")
+            params.append(mes)
             filename_part = mes
         else:
-            cursor.execute("SELECT * FROM arca_compras_csv ORDER BY fecha_emision DESC")
             filename_part = "todas"
+        suc_clause, suc_params = db_manager.build_arca_sucursal_filter_sql(sucursal, table_alias='c')
+        if suc_clause:
+            where_clauses.append(suc_clause)
+            params.extend(suc_params)
+            filename_part = f"{filename_part}_{sucursal}"
+        where_sql = ("WHERE " + " AND ".join(where_clauses)) if where_clauses else ""
+        cursor.execute(f"SELECT c.* FROM arca_compras_csv c {where_sql} ORDER BY c.fecha_emision DESC", params)
         
         rows = [dict(r) for r in cursor.fetchall()]
     finally:
@@ -2504,6 +2531,9 @@ def api_arca_import_excel():
 def api_test_marcar_mes_pagado():
     data = request.json or {}
     mes = data.get('mes')
+    categoria_pago = str(data.get('categoria_pago', '')).strip()
+    metodo_pago = str(data.get('metodo_pago', 'Efectivo')).strip() or 'Efectivo'
+    sucursal = db_manager.normalize_sucursal(data.get('sucursal'))
     if not mes:
         return jsonify({"success": False, "message": "Mes no proporcionado"})
         
@@ -2511,11 +2541,20 @@ def api_test_marcar_mes_pagado():
     cursor = conn.cursor()
     now_iso = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
     try:
-        cursor.execute(f'''
-            UPDATE arca_compras_csv 
-            SET estado = 'Pagado', metodo_pago = 'Efectivo', fecha_pago = date('now'), updated_at=?, sync_status=0
-            WHERE mes = ? AND estado != 'Pagado' AND NOT {db_manager.SQL_IS_NC}
-        ''', (now_iso, mes))
+        suc_clause, suc_params = db_manager.build_arca_sucursal_filter_sql(sucursal, table_alias='arca_compras_csv')
+        extra_where = f" AND {suc_clause}" if suc_clause else ""
+        if categoria_pago:
+            cursor.execute(f'''
+                UPDATE arca_compras_csv 
+                SET estado = 'Pagado', metodo_pago = ?, categoria_pago = ?, fecha_pago = date('now'), updated_at=?, sync_status=0
+                WHERE mes = ? AND estado != 'Pagado' AND NOT {db_manager.SQL_IS_NC}{extra_where}
+            ''', [metodo_pago, categoria_pago, now_iso, mes] + suc_params)
+        else:
+            cursor.execute(f'''
+                UPDATE arca_compras_csv 
+                SET estado = 'Pagado', metodo_pago = ?, fecha_pago = date('now'), updated_at=?, sync_status=0
+                WHERE mes = ? AND estado != 'Pagado' AND NOT {db_manager.SQL_IS_NC}{extra_where}
+            ''', [metodo_pago, now_iso, mes] + suc_params)
         actualizados = cursor.rowcount
         conn.commit()
     finally:
@@ -2570,12 +2609,16 @@ def api_update_proveedor_categoria(prov_id):
     raw_sub = data.get('subcategoria')
     subcategoria = str(raw_sub).strip() if raw_sub is not None else ''
     allow_reset = bool(data.get('allow_reset_categoria', False))
+    sucursal = data.get('sucursal') if 'sucursal' in data else None
+    allow_reset_suc = bool(data.get('allow_reset_sucursal', False))
 
-    updated = db_manager.update_supplier_category(
+    updated = db_manager.update_supplier_meta(
         prov_id,
-        categoria,
-        subcategoria,
-        allow_reset_categoria=allow_reset
+        categoria=categoria,
+        subcategoria=subcategoria,
+        allow_reset_categoria=allow_reset,
+        sucursal=str(sucursal).strip() if sucursal is not None else None,
+        allow_reset_sucursal=allow_reset_suc
     )
     if not updated:
         return jsonify({"success": False, "message": f"Proveedor #{prov_id} no encontrado"}), 404
@@ -2595,7 +2638,9 @@ def api_proveedores_alias():
         alias = data.get('alias')
         categoria = data.get('categoria')
         subcategoria = data.get('subcategoria')
+        sucursal = data.get('sucursal') if 'sucursal' in data else None
         allow_reset = bool(data.get('allow_reset_categoria', False))
+        allow_reset_suc = bool(data.get('allow_reset_sucursal', False))
 
         target_ref = prov_id if (prov_id is not None and str(prov_id).strip().isdigit()) else nombre
         if not target_ref:
@@ -2606,7 +2651,9 @@ def api_proveedores_alias():
             alias=str(alias).strip() if alias is not None else None,
             categoria=str(categoria).strip() if categoria is not None else None,
             subcategoria=str(subcategoria).strip() if subcategoria is not None else None,
-            allow_reset_categoria=allow_reset
+            allow_reset_categoria=allow_reset,
+            sucursal=str(sucursal).strip() if sucursal is not None else None,
+            allow_reset_sucursal=allow_reset_suc
         )
         if not updated and nombre and target_ref != nombre:
             updated = db_manager.update_supplier_meta(
@@ -2614,7 +2661,9 @@ def api_proveedores_alias():
                 alias=str(alias).strip() if alias is not None else None,
                 categoria=str(categoria).strip() if categoria is not None else None,
                 subcategoria=str(subcategoria).strip() if subcategoria is not None else None,
-                allow_reset_categoria=allow_reset
+                allow_reset_categoria=allow_reset,
+                sucursal=str(sucursal).strip() if sucursal is not None else None,
+                allow_reset_sucursal=allow_reset_suc
             )
         if not updated:
             return jsonify({"success": False, "message": f"Proveedor '{nombre or prov_id}' no encontrado"}), 404
@@ -2632,6 +2681,7 @@ def api_proveedores_alias():
 @app.route('/api/dashboard/stats', methods=['GET'])
 def api_dashboard_stats():
     mes = request.args.get('mes', '').strip()
+    sucursal_filtro = db_manager.normalize_sucursal(request.args.get('sucursal', ''))
     categoria_filtro = request.args.get('categoria', '').strip()
     subcategoria_filtro = request.args.get('subcategoria', '').strip()
     metodo_filtro = request.args.get('metodo_pago', '').strip()
@@ -2641,23 +2691,29 @@ def api_dashboard_stats():
     cursor = conn.cursor()
 
     SQL_IS_NC_C = db_manager.SQL_IS_NC_C
-    SQL_IS_NC = db_manager.SQL_IS_NC
+    arca_suc_clause, arca_suc_params = db_manager.build_arca_sucursal_filter_sql(sucursal_filtro, table_alias='c')
+    pnr_suc_clause, pnr_suc_params = db_manager.build_pnr_sucursal_filter_sql(sucursal_filtro, table_alias='pnr')
 
+    evol_where = ["c.mes IS NOT NULL", "c.mes != ''", "c.estado != 'Descartada'"]
+    evol_params = []
+    if arca_suc_clause:
+        evol_where.append(arca_suc_clause)
+        evol_params.extend(arca_suc_params)
     cursor.execute(f'''
-        SELECT mes, 
-               SUM(CASE WHEN {SQL_IS_NC} THEN -imp_total ELSE imp_total END) as total_facturado,
-               SUM(CASE WHEN NOT {SQL_IS_NC} THEN imp_total ELSE 0 END) as total_bruto,
-               SUM(CASE WHEN {SQL_IS_NC} THEN imp_total ELSE 0 END) as total_nc,
+        SELECT c.mes, 
+               SUM(CASE WHEN {SQL_IS_NC_C} THEN -c.imp_total ELSE c.imp_total END) as total_facturado,
+               SUM(CASE WHEN NOT {SQL_IS_NC_C} THEN c.imp_total ELSE 0 END) as total_bruto,
+               SUM(CASE WHEN {SQL_IS_NC_C} THEN c.imp_total ELSE 0 END) as total_nc,
                SUM(CASE
-                   WHEN NOT {SQL_IS_NC} AND estado = 'Pagado' THEN (imp_total - COALESCE(nc_monto_aplicado, 0))
-                   WHEN {SQL_IS_NC} AND estado = 'Pagado' THEN -imp_total
+                   WHEN NOT {SQL_IS_NC_C} AND c.estado = 'Pagado' THEN (c.imp_total - COALESCE(c.nc_monto_aplicado, 0))
+                   WHEN {SQL_IS_NC_C} AND c.estado = 'Pagado' THEN -c.imp_total
                    ELSE 0 END) as total_pagado,
-               SUM(CASE WHEN NOT {SQL_IS_NC} AND estado != 'Pagado' THEN imp_total ELSE 0 END) as total_pendiente
-        FROM arca_compras_csv
-        WHERE mes IS NOT NULL AND mes != '' AND estado != 'Descartada'
-        GROUP BY mes
-        ORDER BY mes ASC
-    ''')
+               SUM(CASE WHEN NOT {SQL_IS_NC_C} AND c.estado != 'Pagado' THEN c.imp_total ELSE 0 END) as total_pendiente
+        FROM arca_compras_csv c
+        WHERE {" AND ".join(evol_where)}
+        GROUP BY c.mes
+        ORDER BY c.mes ASC
+    ''', evol_params)
     evolucion_rows = cursor.fetchall()
     evolucion_mensual = {
         "meses": [r['mes'] for r in evolucion_rows],
@@ -2674,6 +2730,10 @@ def api_dashboard_stats():
     if mes and mes != 'all':
         where_clauses.append("c.mes = ?")
         params.append(mes)
+
+    if arca_suc_clause:
+        where_clauses.append(arca_suc_clause)
+        params.extend(arca_suc_params)
 
     if categoria_filtro and categoria_filtro != 'all':
         where_clauses.append("COALESCE(NULLIF(TRIM(p.categoria), ''), 'General') = ? COLLATE NOCASE")
@@ -2696,8 +2756,16 @@ def api_dashboard_stats():
             where_clauses.append(f"({SQL_IS_NC_C} AND c.estado IN ('Aplicada', 'Parcial'))")
 
     where_sql = "WHERE " + " AND ".join(where_clauses)
-    where_mes_only = "WHERE c.mes = ? AND c.estado != 'Descartada'" if (mes and mes != 'all') else "WHERE c.estado != 'Descartada'"
-    params_mes_only = (mes,) if (mes and mes != 'all') else ()
+
+    mes_only_clauses = ["c.estado != 'Descartada'"]
+    params_mes_only = []
+    if mes and mes != 'all':
+        mes_only_clauses.append("c.mes = ?")
+        params_mes_only.append(mes)
+    if arca_suc_clause:
+        mes_only_clauses.append(arca_suc_clause)
+        params_mes_only.extend(arca_suc_params)
+    where_mes_only = "WHERE " + " AND ".join(mes_only_clauses)
 
     cursor.execute(f'''
         SELECT COALESCE(NULLIF(TRIM(p.categoria), ''), 'General') as rubro,
@@ -2716,12 +2784,20 @@ def api_dashboard_stats():
     gastos_rubro = {r['rubro']: round(float(r['total'] or 0), 2) for r in rubro_rows}
 
     # Incorporar gastos no registrados al rubro
-    pnr_mes_where = "WHERE fecha LIKE ?" if (mes and mes != 'all') else "WHERE 1=1"
-    pnr_mes_param = (f"{mes}%",) if (mes and mes != 'all') else ()
+    pnr_mes_clauses = ["1=1"]
+    pnr_mes_param = []
+    if mes and mes != 'all':
+        pnr_mes_clauses.append("pnr.fecha LIKE ?")
+        pnr_mes_param.append(f"{mes}%")
+    if pnr_suc_clause:
+        pnr_mes_clauses.append(pnr_suc_clause)
+        pnr_mes_param.extend(pnr_suc_params)
+    pnr_mes_where = "WHERE " + " AND ".join(pnr_mes_clauses)
+
     cursor.execute(f'''
-        SELECT COALESCE(NULLIF(TRIM(categoria), ''), 'General') as rubro,
-               SUM(monto) as total
-        FROM pagos_no_registrados
+        SELECT COALESCE(NULLIF(TRIM(pnr.categoria), ''), 'General') as rubro,
+               SUM(pnr.monto) as total
+        FROM pagos_no_registrados pnr
         {pnr_mes_where}
         GROUP BY rubro
     ''', pnr_mes_param)
@@ -2756,14 +2832,14 @@ def api_dashboard_stats():
     pnr_sub_where = pnr_mes_where
     pnr_sub_param = list(pnr_mes_param)
     if categoria_filtro and categoria_filtro != 'all':
-        pnr_sub_where += " AND COALESCE(NULLIF(TRIM(categoria), ''), 'General') = ? COLLATE NOCASE"
+        pnr_sub_where += " AND COALESCE(NULLIF(TRIM(pnr.categoria), ''), 'General') = ? COLLATE NOCASE"
         pnr_sub_param.append(categoria_filtro)
 
     cursor.execute(f'''
-        SELECT COALESCE(NULLIF(TRIM(categoria), ''), 'General') as rubro,
-               COALESCE(NULLIF(TRIM(subcategoria), ''), 'Sin Subcategoría') as subrubro,
-               SUM(monto) as total
-        FROM pagos_no_registrados
+        SELECT COALESCE(NULLIF(TRIM(pnr.categoria), ''), 'General') as rubro,
+               COALESCE(NULLIF(TRIM(pnr.subcategoria), ''), 'Sin Subcategoría') as subrubro,
+               SUM(pnr.monto) as total
+        FROM pagos_no_registrados pnr
         {pnr_sub_where}
         GROUP BY rubro, subrubro
     ''', tuple(pnr_sub_param))
@@ -2850,6 +2926,7 @@ def api_dashboard_stats():
                c.nro_doc_emisor,
                MAX(p.nombre) as prov_nombre,
                MAX(p.alias) as prov_alias,
+               MAX(p.sucursal) as prov_sucursal,
                COALESCE(
                    NULLIF(MAX(CASE WHEN LOWER(TRIM(COALESCE(p.categoria, ''))) NOT IN ('', 'general') THEN TRIM(p.categoria) END), ''),
                    NULLIF(TRIM(MAX(p.categoria)), ''),
@@ -2886,6 +2963,7 @@ def api_dashboard_stats():
             "razon_social": razon,
             "cuit": cuit,
             "alias": alias,
+            "sucursal": db_manager.normalize_sucursal(r['prov_sucursal']),
             "display_name": alias if alias else razon,
             "categoria": r['categoria'],
             "subcategoria": r['subcategoria'],
@@ -2998,7 +3076,7 @@ def api_dashboard_stats():
         }
     }
 
-    cursor.execute(f"SELECT SUM(monto), COUNT(*) FROM pagos_no_registrados {pnr_mes_where}", pnr_mes_param)
+    cursor.execute(f"SELECT SUM(pnr.monto), COUNT(*) FROM pagos_no_registrados pnr {pnr_mes_where}", pnr_mes_param)
     pnr_r = cursor.fetchone()
     pnr_tot = float(pnr_r[0] or 0) if pnr_r else 0.0
     pnr_cnt = int(pnr_r[1] or 0) if pnr_r else 0
@@ -3034,6 +3112,7 @@ def api_dashboard_stats():
         "categorias_tree": tree,
         "filtros_activos": {
             "mes": mes or 'all',
+            "sucursal": sucursal_filtro or 'all',
             "categoria": categoria_filtro or 'all',
             "subcategoria": subcategoria_filtro or 'all',
             "metodo_pago": metodo_filtro or 'all',

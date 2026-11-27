@@ -294,6 +294,8 @@ def init_db(seed_samples=False):
         detalles TEXT DEFAULT '{}',
         alias TEXT DEFAULT '',
         subcategoria TEXT DEFAULT '',
+        sucursal TEXT DEFAULT '',
+        sucursal_updated_at TEXT DEFAULT '',
         is_deleted INTEGER DEFAULT 0
     )
     ''')
@@ -311,6 +313,14 @@ def init_db(seed_samples=False):
         pass
     try:
         cursor.execute("ALTER TABLE proveedores ADD COLUMN categoria_updated_at TEXT DEFAULT ''")
+    except Exception:
+        pass
+    try:
+        cursor.execute("ALTER TABLE proveedores ADD COLUMN sucursal TEXT DEFAULT ''")
+    except Exception:
+        pass
+    try:
+        cursor.execute("ALTER TABLE proveedores ADD COLUMN sucursal_updated_at TEXT DEFAULT ''")
     except Exception:
         pass
 
@@ -410,6 +420,9 @@ def init_db(seed_samples=False):
     pnr_cols = [r[1] for r in cursor.fetchall()]
     if 'subcategoria' not in pnr_cols:
         try: cursor.execute("ALTER TABLE pagos_no_registrados ADD COLUMN subcategoria TEXT DEFAULT ''")
+        except Exception: pass
+    if 'sucursal' not in pnr_cols:
+        try: cursor.execute("ALTER TABLE pagos_no_registrados ADD COLUMN sucursal TEXT DEFAULT ''")
         except Exception: pass
 
     # Migración de columna origen si no existe
@@ -839,13 +852,96 @@ def infer_parent_category(cursor, subcategoria):
 
     return ''
 
-def update_supplier_meta(nombre_or_id, alias=None, categoria=None, subcategoria=None, allow_reset_categoria=False):
+VALID_SUCURSALES = ('Leloir', 'Pinamar')
+
+def normalize_sucursal(raw_sucursal):
+    """Normaliza una sucursal válida ('Leloir' o 'Pinamar'); retorna '' para sin asignar o valores inválidos."""
+    s = str(raw_sucursal or '').strip()
+    sl = s.lower()
+    if sl == 'pinamar':
+        return 'Pinamar'
+    if sl == 'leloir':
+        return 'Leloir'
+    return ''
+
+def build_arca_sucursal_filter_sql(sucursal, table_alias='c'):
     """
-    Actualiza atómicamente el alias (nombre de fantasía), categoría y subcategoría de un proveedor.
+    Construye la cláusula WHERE y parámetros para filtrar compras ARCA por sucursal efectiva:
+    - Si la factura ya tiene categoria_pago ('Pinamar' o 'Leloir'), usa esa sede.
+    - Si categoria_pago está vacío (pendiente o sin imputar), usa la sucursal asignada al proveedor.
+    - Si categoria_pago es 'Socios', no coincide con Pinamar ni Leloir.
+    Retorna (clause_sql, params_list).
+    """
+    suc = normalize_sucursal(sucursal)
+    if not suc:
+        return "", []
+    a = table_alias
+    prov_subq = (
+        f"COALESCE((SELECT p_suc.sucursal FROM proveedores p_suc "
+        f"WHERE p_suc.is_deleted = 0 AND ("
+        f"({a}.nro_doc_emisor IS NOT NULL AND {a}.nro_doc_emisor != '' "
+        f"AND REPLACE(REPLACE(COALESCE(p_suc.cuit, ''), '-', ''), ' ', '') = REPLACE(REPLACE({a}.nro_doc_emisor, '-', ''), ' ', '')) "
+        f"OR (LOWER(TRIM({a}.denominacion_emisor)) = LOWER(TRIM(p_suc.nombre)))"
+        f") ORDER BY CASE WHEN TRIM(COALESCE(p_suc.sucursal, '')) != '' THEN 0 ELSE 1 END ASC, p_suc.id ASC LIMIT 1), '')"
+    )
+    clause = (
+        f"(LOWER(TRIM(COALESCE({a}.categoria_pago, ''))) = LOWER(?) "
+        f"OR (TRIM(COALESCE({a}.categoria_pago, '')) = '' AND LOWER(TRIM({prov_subq})) = LOWER(?)))"
+    )
+    return clause, [suc, suc]
+
+def build_cuentas_sucursal_filter_sql(sucursal, table_alias='cp'):
+    """
+    Cláusula WHERE para filtrar proveedores_cuentas_pagar por sucursal efectiva:
+    categoria_pago si ya está seteada, o sucursal del proveedor cuando categoria_pago está vacío.
+    """
+    suc = normalize_sucursal(sucursal)
+    if not suc:
+        return "", []
+    a = table_alias
+    prov_subq = (
+        f"COALESCE((SELECT p_suc.sucursal FROM proveedores p_suc "
+        f"WHERE p_suc.is_deleted = 0 AND ("
+        f"LOWER(TRIM({a}.proveedor_nombre)) = LOWER(TRIM(p_suc.nombre)) "
+        f"OR (TRIM(COALESCE(p_suc.alias, '')) != '' AND LOWER(TRIM({a}.proveedor_nombre)) = LOWER(TRIM(p_suc.alias)))"
+        f") ORDER BY CASE WHEN TRIM(COALESCE(p_suc.sucursal, '')) != '' THEN 0 ELSE 1 END ASC, p_suc.id ASC LIMIT 1), '')"
+    )
+    clause = (
+        f"(LOWER(TRIM(COALESCE({a}.categoria_pago, ''))) = LOWER(?) "
+        f"OR (TRIM(COALESCE({a}.categoria_pago, '')) = '' AND LOWER(TRIM({prov_subq})) = LOWER(?)))"
+    )
+    return clause, [suc, suc]
+
+def build_pnr_sucursal_filter_sql(sucursal, table_alias='pnr'):
+    """
+    Cláusula WHERE para filtrar pagos_no_registrados por sucursal efectiva:
+    usa sucursal propia del pago si está asignada, o la sucursal del proveedor como respaldo.
+    """
+    suc = normalize_sucursal(sucursal)
+    if not suc:
+        return "", []
+    a = table_alias
+    prov_subq = (
+        f"COALESCE((SELECT p_suc.sucursal FROM proveedores p_suc "
+        f"WHERE p_suc.is_deleted = 0 AND ("
+        f"LOWER(TRIM({a}.proveedor)) = LOWER(TRIM(p_suc.nombre)) "
+        f"OR (TRIM(COALESCE(p_suc.alias, '')) != '' AND LOWER(TRIM({a}.proveedor)) = LOWER(TRIM(p_suc.alias)))"
+        f") ORDER BY CASE WHEN TRIM(COALESCE(p_suc.sucursal, '')) != '' THEN 0 ELSE 1 END ASC, p_suc.id ASC LIMIT 1), '')"
+    )
+    clause = (
+        f"(LOWER(TRIM(COALESCE({a}.sucursal, ''))) = LOWER(?) "
+        f"OR (TRIM(COALESCE({a}.sucursal, '')) = '' AND LOWER(TRIM({prov_subq})) = LOWER(?)))"
+    )
+    return clause, [suc, suc]
+
+def update_supplier_meta(nombre_or_id, alias=None, categoria=None, subcategoria=None, allow_reset_categoria=False, sucursal=None, allow_reset_sucursal=False):
+    """
+    Actualiza atómicamente el alias (nombre de fantasía), categoría, subcategoría y sucursal de un proveedor.
     Reglas de persistencia estrictas:
     - NUNCA degrada una categoría real asignada a 'General' o vacío salvo que allow_reset_categoria=True explícitamente.
+    - NUNCA borra una sucursal asignada salvo que allow_reset_sucursal=True explícitamente.
     - Si se especifica subcategoría pero la categoría es 'General' o vacía, infiere la categoría padre.
-    - Registra categoria_updated_at para arbitraje determinista contra sobrescrituras en Firebase Sync.
+    - Registra categoria_updated_at y sucursal_updated_at para arbitraje determinista en Firebase Sync.
     Retorna el diccionario actualizado del proveedor (truthy) o None si no se encontró.
     """
     import datetime as dt_mod
@@ -863,10 +959,13 @@ def update_supplier_meta(nombre_or_id, alias=None, categoria=None, subcategoria=
         if not prov:
             return None
 
+        prov_keys = prov.keys()
         current_alias = (prov['alias'] or '').strip()
         current_cat = (prov['categoria'] or '').strip() or 'General'
         current_subcat = (prov['subcategoria'] or '').strip()
-        current_cat_ts = (prov['categoria_updated_at'] or '') if 'categoria_updated_at' in prov.keys() else ''
+        current_cat_ts = (prov['categoria_updated_at'] or '') if 'categoria_updated_at' in prov_keys else ''
+        current_suc = normalize_sucursal(prov['sucursal']) if 'sucursal' in prov_keys else ''
+        current_suc_ts = (prov['sucursal_updated_at'] or '') if 'sucursal_updated_at' in prov_keys else ''
         prov_name = prov['nombre']
 
         final_alias = str(alias).strip() if alias is not None else current_alias
@@ -891,6 +990,19 @@ def update_supplier_meta(nombre_or_id, alias=None, categoria=None, subcategoria=
             if inferred:
                 final_cat = inferred
 
+        # Determinar sucursal final con protección contra borrado accidental
+        if sucursal is None:
+            final_suc = current_suc
+        else:
+            req_suc = normalize_sucursal(sucursal)
+            if not req_suc:
+                if current_suc and not allow_reset_sucursal:
+                    final_suc = current_suc
+                else:
+                    final_suc = ''
+            else:
+                final_suc = req_suc
+
         # Asegurar marca temporal específica de categoría cuando la categoría se asigna o cambia explícitamente
         cat_changed = (final_cat.lower() != current_cat.lower())
         if cat_changed or (categoria is not None and (not is_generic_category(final_cat) or allow_reset_categoria)):
@@ -898,14 +1010,22 @@ def update_supplier_meta(nombre_or_id, alias=None, categoria=None, subcategoria=
         else:
             final_cat_ts = current_cat_ts
 
+        # Asegurar marca temporal específica de sucursal
+        suc_changed = (final_suc.lower() != current_suc.lower())
+        if suc_changed or (sucursal is not None and (bool(final_suc) or allow_reset_sucursal)):
+            final_suc_ts = now_iso
+        else:
+            final_suc_ts = current_suc_ts
+
         # Asegurar UUID determinista
         det_uuid = get_deterministic_supplier_uuid(prov_name)
 
         cursor.execute('''
             UPDATE proveedores 
-            SET alias = ?, categoria = ?, subcategoria = ?, uuid = ?, updated_at = ?, categoria_updated_at = ?, sync_status = 0
+            SET alias = ?, categoria = ?, subcategoria = ?, sucursal = ?,
+                uuid = ?, updated_at = ?, categoria_updated_at = ?, sucursal_updated_at = ?, sync_status = 0
             WHERE id = ?
-        ''', (final_alias, final_cat, final_subcat, det_uuid, now_iso, final_cat_ts, prov['id']))
+        ''', (final_alias, final_cat, final_subcat, final_suc, det_uuid, now_iso, final_cat_ts, final_suc_ts, prov['id']))
         conn.commit()
         return {
             "id": prov['id'],
@@ -914,9 +1034,11 @@ def update_supplier_meta(nombre_or_id, alias=None, categoria=None, subcategoria=
             "alias": final_alias,
             "categoria": final_cat,
             "subcategoria": final_subcat,
+            "sucursal": final_suc,
             "uuid": det_uuid,
             "updated_at": now_iso,
-            "categoria_updated_at": final_cat_ts
+            "categoria_updated_at": final_cat_ts,
+            "sucursal_updated_at": final_suc_ts
         }
     finally:
         conn.close()
@@ -943,11 +1065,12 @@ def get_all_unique_suppliers():
     cursor = conn.cursor()
     try:
         cursor.execute("""
-            SELECT id, nombre, cuit, categoria, subcategoria, alias, uuid, updated_at, categoria_updated_at
+            SELECT id, nombre, cuit, categoria, subcategoria, sucursal, alias, uuid, updated_at, categoria_updated_at, sucursal_updated_at
             FROM proveedores
             WHERE is_deleted = 0
             ORDER BY
                 CASE WHEN LOWER(TRIM(COALESCE(categoria, ''))) NOT IN ('', 'general') THEN 0 ELSE 1 END ASC,
+                CASE WHEN TRIM(COALESCE(sucursal, '')) != '' THEN 0 ELSE 1 END ASC,
                 COALESCE(categoria_updated_at, '') DESC,
                 COALESCE(updated_at, '') DESC,
                 id ASC
@@ -961,6 +1084,7 @@ def get_all_unique_suppliers():
                 rd = dict(r)
                 if is_generic_category(rd.get('categoria')):
                     rd['categoria'] = 'General'
+                rd['sucursal'] = normalize_sucursal(rd.get('sucursal'))
                 rows.append(rd)
         rows.sort(key=lambda x: (x.get('nombre') or '').lower())
         return rows
@@ -1530,16 +1654,17 @@ def reset_db():
 # GESTIÓN DE PAGOS NO REGISTRADOS (Gastos Fuera de ARCA)
 # ========================================================
 
-def ensure_supplier_exists(nombre, categoria=None, subcategoria=''):
-    """Si el proveedor no existe en el catálogo, lo inserta automáticamente con UUID determinista y sin degradar categorías."""
+def ensure_supplier_exists(nombre, categoria=None, subcategoria='', sucursal=''):
+    """Si el proveedor no existe en el catálogo, lo inserta automáticamente con UUID determinista y sin degradar categorías ni sucursal."""
     if not nombre or not str(nombre).strip():
         return
     nombre_clean = str(nombre).strip()
+    suc_to_use = normalize_sucursal(sucursal)
     conn = get_connection()
     cursor = conn.cursor()
     try:
         cursor.execute('''
-            SELECT id, nombre, categoria, subcategoria, uuid, categoria_updated_at
+            SELECT id, nombre, categoria, subcategoria, sucursal, uuid, categoria_updated_at, sucursal_updated_at
             FROM proveedores
             WHERE LOWER(TRIM(nombre)) = LOWER(?) OR (alias != '' AND LOWER(TRIM(alias)) = LOWER(?))
         ''', (nombre_clean, nombre_clean))
@@ -1559,19 +1684,25 @@ def ensure_supplier_exists(nombre, categoria=None, subcategoria=''):
         if not row:
             prov_uuid = get_deterministic_supplier_uuid(nombre_clean)
             cat_ts = now_iso if not is_generic_category(cat_to_use) else ''
+            suc_ts = now_iso if suc_to_use else ''
             cursor.execute('''
-                INSERT INTO proveedores (nombre, categoria, subcategoria, uuid, updated_at, categoria_updated_at, sync_status)
-                VALUES (?, ?, ?, ?, ?, ?, 0)
-            ''', (nombre_clean, cat_to_use, subcat_to_use, prov_uuid, now_iso, cat_ts))
+                INSERT INTO proveedores (nombre, categoria, subcategoria, sucursal, uuid, updated_at, categoria_updated_at, sucursal_updated_at, sync_status)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)
+            ''', (nombre_clean, cat_to_use, subcat_to_use, suc_to_use, prov_uuid, now_iso, cat_ts, suc_ts))
             conn.commit()
         else:
+            row_keys = row.keys()
             cur_cat = (row['categoria'] or '').strip()
             cur_subcat = (row['subcategoria'] or '').strip()
-            cur_cat_ts = (row['categoria_updated_at'] or '') if 'categoria_updated_at' in row.keys() else ''
+            cur_suc = normalize_sucursal(row['sucursal']) if 'sucursal' in row_keys else ''
+            cur_cat_ts = (row['categoria_updated_at'] or '') if 'categoria_updated_at' in row_keys else ''
+            cur_suc_ts = (row['sucursal_updated_at'] or '') if 'sucursal_updated_at' in row_keys else ''
             should_update = False
             new_cat = cur_cat if not is_generic_category(cur_cat) else 'General'
             new_subcat = cur_subcat
+            new_suc = cur_suc
             new_cat_ts = cur_cat_ts
+            new_suc_ts = cur_suc_ts
 
             if is_generic_category(cur_cat) and not is_generic_category(cat_to_use):
                 new_cat = cat_to_use
@@ -1586,42 +1717,83 @@ def ensure_supplier_exists(nombre, categoria=None, subcategoria=''):
                     new_cat = inferred
                     new_cat_ts = now_iso
                     should_update = True
+            if not cur_suc and suc_to_use:
+                new_suc = suc_to_use
+                new_suc_ts = now_iso
+                should_update = True
 
             det_uuid = get_deterministic_supplier_uuid(row['nombre'])
             if should_update or row['uuid'] != det_uuid:
                 cursor.execute('''
                     UPDATE proveedores
-                    SET categoria = ?, subcategoria = ?, uuid = ?, updated_at = ?, categoria_updated_at = ?, sync_status = 0
+                    SET categoria = ?, subcategoria = ?, sucursal = ?, uuid = ?, updated_at = ?, categoria_updated_at = ?, sucursal_updated_at = ?, sync_status = 0
                     WHERE id = ?
-                ''', (new_cat, new_subcat, det_uuid, now_iso, new_cat_ts, row['id']))
+                ''', (new_cat, new_subcat, new_suc, det_uuid, now_iso, new_cat_ts, new_suc_ts, row['id']))
                 conn.commit()
     except Exception as e:
         print(f"[db_manager] Error en ensure_supplier_exists: {e}", flush=True)
     finally:
         conn.close()
 
-def get_pagos_no_registrados(mes=None):
-    """Obtiene los pagos no registrados ordenados por fecha descendente, opcionalmente filtrados por mes (YYYY-MM)."""
+def get_pagos_no_registrados(mes=None, sucursal=None):
+    """Obtiene los pagos no registrados ordenados por fecha descendente, filtrables por mes y sucursal."""
     conn = get_connection()
     cursor = conn.cursor()
     try:
+        where_clauses = []
+        params = []
         if mes and mes != 'all':
-            cursor.execute("SELECT * FROM pagos_no_registrados WHERE fecha LIKE ? ORDER BY fecha DESC, id DESC", (f"{mes}%",))
-        else:
-            cursor.execute("SELECT * FROM pagos_no_registrados ORDER BY fecha DESC, id DESC")
-        return [dict(r) for r in cursor.fetchall()]
+            where_clauses.append("pnr.fecha LIKE ?")
+            params.append(f"{mes}%")
+        suc_clause, suc_params = build_pnr_sucursal_filter_sql(sucursal, table_alias='pnr')
+        if suc_clause:
+            where_clauses.append(suc_clause)
+            params.extend(suc_params)
+        where_sql = ("WHERE " + " AND ".join(where_clauses)) if where_clauses else ""
+        cursor.execute(f"""
+            SELECT pnr.*,
+                   COALESCE(
+                       NULLIF(TRIM(COALESCE(pnr.sucursal, '')), ''),
+                       COALESCE((
+                           SELECT p_suc.sucursal FROM proveedores p_suc
+                           WHERE p_suc.is_deleted = 0 AND (
+                               LOWER(TRIM(pnr.proveedor)) = LOWER(TRIM(p_suc.nombre))
+                               OR (TRIM(COALESCE(p_suc.alias, '')) != '' AND LOWER(TRIM(pnr.proveedor)) = LOWER(TRIM(p_suc.alias)))
+                           )
+                           ORDER BY CASE WHEN TRIM(COALESCE(p_suc.sucursal, '')) != '' THEN 0 ELSE 1 END ASC, p_suc.id ASC
+                           LIMIT 1
+                       ), '')
+                   ) AS sucursal_efectiva
+            FROM pagos_no_registrados pnr
+            {where_sql}
+            ORDER BY pnr.fecha DESC, pnr.id DESC
+        """, params)
+        rows = []
+        for r in cursor.fetchall():
+            rd = dict(r)
+            rd['sucursal'] = normalize_sucursal(rd.get('sucursal'))
+            rd['sucursal_efectiva'] = normalize_sucursal(rd.get('sucursal_efectiva'))
+            rows.append(rd)
+        return rows
     finally:
         conn.close()
 
-def get_total_pagos_no_registrados(mes=None):
-    """Retorna (suma_montos, cantidad) de pagos no registrados para un mes o el histórico."""
+def get_total_pagos_no_registrados(mes=None, sucursal=None):
+    """Retorna (suma_montos, cantidad) de pagos no registrados para un mes/sucursal o el histórico."""
     conn = get_connection()
     cursor = conn.cursor()
     try:
+        where_clauses = []
+        params = []
         if mes and mes != 'all':
-            cursor.execute("SELECT SUM(monto), COUNT(*) FROM pagos_no_registrados WHERE fecha LIKE ?", (f"{mes}%",))
-        else:
-            cursor.execute("SELECT SUM(monto), COUNT(*) FROM pagos_no_registrados")
+            where_clauses.append("pnr.fecha LIKE ?")
+            params.append(f"{mes}%")
+        suc_clause, suc_params = build_pnr_sucursal_filter_sql(sucursal, table_alias='pnr')
+        if suc_clause:
+            where_clauses.append(suc_clause)
+            params.extend(suc_params)
+        where_sql = ("WHERE " + " AND ".join(where_clauses)) if where_clauses else ""
+        cursor.execute(f"SELECT SUM(pnr.monto), COUNT(*) FROM pagos_no_registrados pnr {where_sql}", params)
         row = cursor.fetchone()
         tot = float(row[0] or 0) if row else 0.0
         cnt = int(row[1] or 0) if row else 0
@@ -1629,7 +1801,7 @@ def get_total_pagos_no_registrados(mes=None):
     finally:
         conn.close()
 
-def add_pago_no_registrado(fecha, proveedor, monto, motivo='', categoria='', metodo_pago='Efectivo', subcategoria=''):
+def add_pago_no_registrado(fecha, proveedor, monto, motivo='', categoria='', metodo_pago='Efectivo', subcategoria='', sucursal=''):
     """Inserta un pago no registrado en SQLite y asegura que el proveedor quede guardado en el catálogo."""
     import uuid as _uuid
     import datetime as _dt
@@ -1639,20 +1811,21 @@ def add_pago_no_registrado(fecha, proveedor, monto, motivo='', categoria='', met
     prov_clean = (proveedor or '').strip()
     cat_clean = (categoria or '').strip()
     subcat_clean = (subcategoria or '').strip()
+    suc_clean = normalize_sucursal(sucursal)
     mot_clean = (motivo or '').strip()
     if not mot_clean:
         mot_clean = subcat_clean or cat_clean
 
     if prov_clean:
-        ensure_supplier_exists(prov_clean, categoria=cat_clean, subcategoria=subcat_clean)
+        ensure_supplier_exists(prov_clean, categoria=cat_clean, subcategoria=subcat_clean, sucursal=suc_clean)
         
     conn = get_connection()
     cursor = conn.cursor()
     try:
         cursor.execute('''
-            INSERT INTO pagos_no_registrados (fecha, proveedor, monto, motivo, categoria, subcategoria, metodo_pago, uuid, updated_at, sync_status)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
-        ''', (fecha, prov_clean, float(monto or 0), mot_clean, cat_clean, subcat_clean, metodo_pago or 'Efectivo', rec_uuid, now_iso))
+            INSERT INTO pagos_no_registrados (fecha, proveedor, monto, motivo, categoria, subcategoria, sucursal, metodo_pago, uuid, updated_at, sync_status)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
+        ''', (fecha, prov_clean, float(monto or 0), mot_clean, cat_clean, subcat_clean, suc_clean, metodo_pago or 'Efectivo', rec_uuid, now_iso))
         conn.commit()
         new_id = cursor.lastrowid
         return new_id, rec_uuid
@@ -1675,28 +1848,36 @@ def delete_pago_no_registrado(pago_id):
     finally:
         conn.close()
 
-def update_pago_no_registrado(pago_id, fecha, proveedor, monto, motivo='', categoria='', metodo_pago='Efectivo', subcategoria=''):
+def update_pago_no_registrado(pago_id, fecha, proveedor, monto, motivo='', categoria='', metodo_pago='Efectivo', subcategoria='', sucursal=None):
     """Actualiza un pago no registrado existente."""
     import datetime as _dt
     now_iso = _dt.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
     prov_clean = (proveedor or '').strip()
     cat_clean = (categoria or '').strip()
     subcat_clean = (subcategoria or '').strip()
+    suc_clean = normalize_sucursal(sucursal) if sucursal is not None else None
     mot_clean = (motivo or '').strip()
     if not mot_clean:
         mot_clean = subcat_clean or cat_clean
 
     if prov_clean:
-        ensure_supplier_exists(prov_clean, categoria=cat_clean, subcategoria=subcat_clean)
+        ensure_supplier_exists(prov_clean, categoria=cat_clean, subcategoria=subcat_clean, sucursal=suc_clean or '')
 
     conn = get_connection()
     cursor = conn.cursor()
     try:
-        cursor.execute('''
-            UPDATE pagos_no_registrados
-            SET fecha = ?, proveedor = ?, monto = ?, motivo = ?, categoria = ?, subcategoria = ?, metodo_pago = ?, updated_at = ?, sync_status = 0
-            WHERE id = ?
-        ''', (fecha, prov_clean, float(monto or 0), mot_clean, cat_clean, subcat_clean, metodo_pago or 'Efectivo', now_iso, pago_id))
+        if suc_clean is not None:
+            cursor.execute('''
+                UPDATE pagos_no_registrados
+                SET fecha = ?, proveedor = ?, monto = ?, motivo = ?, categoria = ?, subcategoria = ?, sucursal = ?, metodo_pago = ?, updated_at = ?, sync_status = 0
+                WHERE id = ?
+            ''', (fecha, prov_clean, float(monto or 0), mot_clean, cat_clean, subcat_clean, suc_clean, metodo_pago or 'Efectivo', now_iso, pago_id))
+        else:
+            cursor.execute('''
+                UPDATE pagos_no_registrados
+                SET fecha = ?, proveedor = ?, monto = ?, motivo = ?, categoria = ?, subcategoria = ?, metodo_pago = ?, updated_at = ?, sync_status = 0
+                WHERE id = ?
+            ''', (fecha, prov_clean, float(monto or 0), mot_clean, cat_clean, subcat_clean, metodo_pago or 'Efectivo', now_iso, pago_id))
         conn.commit()
         cursor.execute("SELECT uuid FROM pagos_no_registrados WHERE id = ?", (pago_id,))
         row = cursor.fetchone()
@@ -1907,14 +2088,38 @@ def get_all_providers_nc_stock(conn):
     return stock_map
 
 
-def enrich_and_summarize_arca_rows(conn, rows, mes=None):
+def enrich_and_summarize_arca_rows(conn, rows, mes=None, sucursal=None):
     """
-    Enriquece cada fila de arca_compras_csv con metadata de NC/pagos múltiples y
+    Enriquece cada fila de arca_compras_csv con metadata de NC/pagos múltiples, sucursal del proveedor y
     calcula el resumen contable exacto compatible con:
       - Pagos múltiples + uso de stock de NC del mismo proveedor (estado 'Aplicada' / 'Parcial')
       - Comprobantes históricos (Ene–Jul 2026) con NC en estado 'Pagado' sin duplicar restas
+      - Filtrado global opcional por sucursal ('Pinamar' / 'Leloir')
     """
     stock_map = get_all_providers_nc_stock(conn)
+
+    # Mapa de sucursales por proveedor (CUIT limpio y nombre normalizado) para enriquecimiento rápido
+    prov_suc_by_cuit = {}
+    prov_suc_by_name = {}
+    try:
+        cur_ps = conn.cursor()
+        cur_ps.execute("""
+            SELECT nombre, cuit, sucursal FROM proveedores
+            WHERE is_deleted = 0 AND TRIM(COALESCE(sucursal, '')) != ''
+            ORDER BY id ASC
+        """)
+        for pr in cur_ps.fetchall():
+            suc_n = normalize_sucursal(pr['sucursal'])
+            if not suc_n:
+                continue
+            p_nom_l = str(pr['nombre'] or '').strip().lower()
+            p_cuit_d = normalize_cuit(pr['cuit'])
+            if p_cuit_d and p_cuit_d not in prov_suc_by_cuit:
+                prov_suc_by_cuit[p_cuit_d] = suc_n
+            if p_nom_l and p_nom_l not in prov_suc_by_name:
+                prov_suc_by_name[p_nom_l] = suc_n
+    except Exception:
+        pass
 
     for r in rows:
         is_nc = is_nc_comprobante(r.get('tipo_comprobante'))
@@ -1922,6 +2127,12 @@ def enrich_and_summarize_arca_rows(conn, rows, mes=None):
         pkey = get_provider_key(r.get('nro_doc_emisor'), r.get('denominacion_emisor'))
         r['provider_key'] = pkey
         r['comprobante_fmt'] = format_comprobante_label(r.get('punto_venta'), r.get('nro_comprobante'))
+        c_cuit_d = normalize_cuit(r.get('nro_doc_emisor'))
+        c_nom_l = str(r.get('denominacion_emisor') or '').strip().lower()
+        prov_suc = prov_suc_by_cuit.get(c_cuit_d) or prov_suc_by_name.get(c_nom_l) or ''
+        r['proveedor_sucursal'] = prov_suc
+        cat_pago_clean = str(r.get('categoria_pago') or '').strip()
+        r['sucursal_efectiva'] = cat_pago_clean if cat_pago_clean in ('Pinamar', 'Leloir') else ('' if cat_pago_clean == 'Socios' else prov_suc)
 
         if is_nc:
             imp = round(float(r.get('imp_total') or 0), 2)
@@ -2045,12 +2256,19 @@ def enrich_and_summarize_arca_rows(conn, rows, mes=None):
     for k in pagos_por_categoria:
         pagos_por_categoria[k] = round(pagos_por_categoria[k], 2)
 
-    # Pagos No Registrados del período
+    # Pagos No Registrados del período (respetando filtro global de sucursal si aplica)
     cursor = conn.cursor()
+    pnr_where = []
+    pnr_params = []
     if mes and mes != 'all':
-        cursor.execute("SELECT SUM(monto), COUNT(*) FROM pagos_no_registrados WHERE fecha LIKE ?", (f"{mes}%",))
-    else:
-        cursor.execute("SELECT SUM(monto), COUNT(*) FROM pagos_no_registrados")
+        pnr_where.append("pnr.fecha LIKE ?")
+        pnr_params.append(f"{mes}%")
+    pnr_suc_clause, pnr_suc_params = build_pnr_sucursal_filter_sql(sucursal, table_alias='pnr')
+    if pnr_suc_clause:
+        pnr_where.append(pnr_suc_clause)
+        pnr_params.extend(pnr_suc_params)
+    pnr_where_sql = ("WHERE " + " AND ".join(pnr_where)) if pnr_where else ""
+    cursor.execute(f"SELECT SUM(pnr.monto), COUNT(*) FROM pagos_no_registrados pnr {pnr_where_sql}", pnr_params)
     pnr_row = cursor.fetchone()
     total_no_registrados = float(pnr_row[0] or 0) if pnr_row else 0.0
     cantidad_no_registrados = int(pnr_row[1] or 0) if pnr_row else 0

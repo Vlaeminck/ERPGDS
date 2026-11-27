@@ -258,6 +258,10 @@ def push_local_changes(_already_locked=False):
                                     cat_ts = r_dict.get('updated_at') or now_iso
                                     cursor.execute("UPDATE proveedores SET categoria_updated_at = ? WHERE id = ?", (cat_ts, r_dict['id']))
                                     r_dict['categoria_updated_at'] = cat_ts
+                                if db_manager.normalize_sucursal(r_dict.get('sucursal')) and not r_dict.get('sucursal_updated_at'):
+                                    suc_ts = r_dict.get('updated_at') or now_iso
+                                    cursor.execute("UPDATE proveedores SET sucursal_updated_at = ? WHERE id = ?", (suc_ts, r_dict['id']))
+                                    r_dict['sucursal_updated_at'] = suc_ts
                             elif table == 'categorias_gastos' and r_dict.get('padre_id') and not r_dict.get('padre_nombre'):
                                 cursor.execute("SELECT nombre FROM categorias_gastos WHERE id = ?", (r_dict['padre_id'],))
                                 prow = cursor.fetchone()
@@ -369,6 +373,8 @@ def _merge_proveedor_from_remote(cursor, remote_data, rec_uuid, valid_cols, forc
     raw_rem_is_gen = db_manager.is_generic_category(rem_cat_raw)
     rem_cat = db_manager.normalize_category_name(cursor, rem_cat_raw) if not raw_rem_is_gen else 'General'
     rem_subcat = str(remote_data.get('subcategoria') or '').strip()
+    rem_suc = db_manager.normalize_sucursal(remote_data.get('sucursal'))
+    rem_suc_ts = str(remote_data.get('sucursal_updated_at') or '').strip()
     rem_alias = str(remote_data.get('alias') or '').strip()
     rem_cuit = str(remote_data.get('cuit') or '').strip()
     rem_cat_ts = str(remote_data.get('categoria_updated_at') or '').strip()
@@ -410,6 +416,8 @@ def _merge_proveedor_from_remote(cursor, remote_data, rec_uuid, valid_cols, forc
         loc_cat_raw = str(loc_d.get('categoria') or '').strip()
         loc_cat = loc_cat_raw if not db_manager.is_generic_category(loc_cat_raw) else 'General'
         loc_subcat = str(loc_d.get('subcategoria') or '').strip()
+        loc_suc = db_manager.normalize_sucursal(loc_d.get('sucursal'))
+        loc_suc_ts = str(loc_d.get('sucursal_updated_at') or '').strip()
         loc_alias = str(loc_d.get('alias') or '').strip()
         loc_cuit = str(loc_d.get('cuit') or '').strip()
         loc_kw = loc_d.get('keywords') or '[]'
@@ -493,7 +501,41 @@ def _merge_proveedor_from_remote(cursor, remote_data, rec_uuid, valid_cols, forc
                 final_cat_ts = max(final_cat_ts, now_iso)
                 needs_heal_push = True
 
-        # 3. Arbitraje protegido de alias
+        # 3. Arbitraje protegido de sucursal
+        final_suc = loc_suc
+        final_suc_ts = loc_suc_ts
+        loc_suc_ref = loc_suc_ts or loc_updated
+        rem_suc_ref = rem_suc_ts or rem_updated
+        if loc_suc and not rem_suc:
+            # NUNCA borrar sucursal local por un cliente antiguo sin ese campo, salvo reset explícito más nuevo
+            if rem_suc_ts and rem_suc_ts > loc_suc_ref:
+                final_suc = ''
+                final_suc_ts = rem_suc_ts
+            else:
+                final_suc = loc_suc
+                final_suc_ts = loc_suc_ts or loc_updated or now_iso
+                if rec_uuid == loc_det_uuid:
+                    needs_heal_push = True
+        elif not loc_suc and rem_suc:
+            loc_suc_reset = bool(loc_suc_ts and loc_suc_ts > rem_suc_ref)
+            if not loc_suc_reset:
+                final_suc = rem_suc
+                final_suc_ts = rem_suc_ts or rem_updated or now_iso
+        elif loc_suc and rem_suc:
+            if loc_suc.lower() != rem_suc.lower():
+                if rem_suc_ref > loc_suc_ref or (force_overwrite and rem_suc_ref >= loc_suc_ref):
+                    final_suc = rem_suc
+                    final_suc_ts = rem_suc_ref
+                else:
+                    final_suc = loc_suc
+                    final_suc_ts = loc_suc_ref
+            else:
+                final_suc_ts = max(loc_suc_ts, rem_suc_ts)
+        else:
+            final_suc = ''
+            final_suc_ts = max(loc_suc_ts, rem_suc_ts)
+
+        # 4. Arbitraje protegido de alias
         if rem_alias and not loc_alias:
             final_alias = rem_alias
         elif loc_alias and not rem_alias:
@@ -509,7 +551,7 @@ def _merge_proveedor_from_remote(cursor, remote_data, rec_uuid, valid_cols, forc
         else:
             final_alias = loc_alias
 
-        # 4. Campos técnicos (solo actualizar si el remoto es más reciente o complementa vacíos)
+        # 5. Campos técnicos (solo actualizar si el remoto es más reciente o complementa vacíos)
         is_rem_newer = bool(rem_updated and rem_updated > loc_updated)
         final_cuit = rem_cuit if (rem_cuit and (not loc_cuit or is_rem_newer)) else loc_cuit
         rem_kw = remote_data.get('keywords')
@@ -532,6 +574,8 @@ def _merge_proveedor_from_remote(cursor, remote_data, rec_uuid, valid_cols, forc
         changed = (
             final_cat != loc_cat or
             final_subcat != loc_subcat or
+            final_suc != loc_suc or
+            final_suc_ts != loc_suc_ts or
             final_alias != loc_alias or
             final_cuit != loc_cuit or
             final_kw != loc_kw or
@@ -546,30 +590,32 @@ def _merge_proveedor_from_remote(cursor, remote_data, rec_uuid, valid_cols, forc
         if changed:
             cursor.execute('''
                 UPDATE proveedores
-                SET cuit = ?, categoria = ?, subcategoria = ?, alias = ?,
+                SET cuit = ?, categoria = ?, subcategoria = ?, sucursal = ?, alias = ?,
                     keywords = ?, detalles = ?, is_deleted = ?,
-                    uuid = ?, updated_at = ?, categoria_updated_at = ?, sync_status = ?
+                    uuid = ?, updated_at = ?, categoria_updated_at = ?, sucursal_updated_at = ?, sync_status = ?
                 WHERE id = ?
             ''', (
-                final_cuit, final_cat, final_subcat, final_alias,
+                final_cuit, final_cat, final_subcat, final_suc, final_alias,
                 final_kw, final_det, final_deleted,
-                loc_det_uuid, final_updated, final_cat_ts, final_sync_status, loc_id
+                loc_det_uuid, final_updated, final_cat_ts, final_suc_ts, final_sync_status, loc_id
             ))
             return True
         return False
 
     # Insertar nuevo proveedor desde remoto con UUID determinista
     insert_cat_ts = rem_cat_ts or (rem_updated if not db_manager.is_generic_category(rem_cat) else '')
+    insert_suc_ts = rem_suc_ts or (rem_updated if rem_suc else '')
     insert_sync = 0 if (rec_uuid != det_uuid or inferred_from_remote_sub) else 1
     try:
         cursor.execute('''
-            INSERT INTO proveedores (nombre, cuit, categoria, subcategoria, alias, keywords, detalles, is_deleted, uuid, updated_at, categoria_updated_at, sync_status)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO proveedores (nombre, cuit, categoria, subcategoria, sucursal, alias, keywords, detalles, is_deleted, uuid, updated_at, categoria_updated_at, sucursal_updated_at, sync_status)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ''', (
             rem_nombre,
             rem_cuit,
             rem_cat,
             rem_subcat,
+            rem_suc,
             rem_alias,
             remote_data.get('keywords') or '[]',
             remote_data.get('detalles') or '{}',
@@ -577,6 +623,7 @@ def _merge_proveedor_from_remote(cursor, remote_data, rec_uuid, valid_cols, forc
             det_uuid,
             rem_updated or now_iso,
             insert_cat_ts,
+            insert_suc_ts,
             insert_sync
         ))
         return True

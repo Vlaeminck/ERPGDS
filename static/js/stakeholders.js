@@ -1,6 +1,7 @@
 // Portal de Stakeholders & Pagos a Proveedores (ERP GDS)
 
 let currentMonth = '';
+let currentSucursal = 'all';
 let arcaData = [];
 let ncStockMap = {};
 let aliasMap = {};
@@ -297,6 +298,48 @@ async function loadMonths() {
     }
 }
 
+function buildPeriodSucursalQuery(extraParams = {}) {
+    const params = new URLSearchParams();
+    if (currentMonth && currentMonth !== 'all') params.append('mes', currentMonth);
+    if (currentSucursal && currentSucursal !== 'all') params.append('sucursal', currentSucursal);
+    Object.entries(extraParams || {}).forEach(([k, v]) => {
+        if (v !== undefined && v !== null && v !== '' && v !== 'all') {
+            params.append(k, v);
+        }
+    });
+    const qs = params.toString();
+    return qs ? ('?' + qs) : '';
+}
+
+function styleGlobalSucursalSelect() {
+    const sel = document.getElementById('select-global-sucursal');
+    if (!sel) return;
+    if (currentSucursal === 'Pinamar') {
+        sel.style.borderColor = '#0284c7';
+        sel.style.background = '#f0f9ff';
+        sel.style.color = '#0369a1';
+    } else if (currentSucursal === 'Leloir') {
+        sel.style.borderColor = '#16a34a';
+        sel.style.background = '#f0fdf4';
+        sel.style.color = '#15803d';
+    } else {
+        sel.style.borderColor = '#cbd5e1';
+        sel.style.background = '#ffffff';
+        sel.style.color = '#0f172a';
+    }
+}
+
+function onSucursalChange(val) {
+    currentSucursal = val || 'all';
+    styleGlobalSucursalSelect();
+    // Sincronizar filtro de sucursal en Tab Proveedores con el filtro global
+    const aliasSucFilter = document.getElementById('alias-filter-sucursal');
+    if (aliasSucFilter) {
+        aliasSucFilter.value = currentSucursal;
+    }
+    fetchAllData();
+}
+
 function onMonthChange(val) {
     currentMonth = val;
     fetchAllData();
@@ -319,7 +362,7 @@ async function fetchAllData() {
 
 async function fetchArcaComprasCloud() {
     try {
-        const param = currentMonth && currentMonth !== 'all' ? '?mes=' + currentMonth : '';
+        const param = buildPeriodSucursalQuery();
         const res = await fetch('/api/arca_compras' + param);
         const data = await res.json();
 
@@ -702,7 +745,10 @@ async function openModalPagarArca(id, denomFallback = '', totalFallback = 0) {
     document.getElementById('modal-pago-title').textContent = 'Registrar Pago de Factura';
     document.getElementById('modal-pago-desc').textContent = `Proveedor: ${denom}${compFmt}`;
     document.getElementById('modal-pago-monto').textContent = `Total de la Factura: ${formatCurrency(totalRounded)}`;
-    document.getElementById('modal-pago-categoria').value = '';
+    const suggestedCat = (comp && (comp.proveedor_sucursal === 'Pinamar' || comp.proveedor_sucursal === 'Leloir'))
+        ? comp.proveedor_sucursal
+        : ((currentSucursal === 'Pinamar' || currentSucursal === 'Leloir') ? currentSucursal : '');
+    document.getElementById('modal-pago-categoria').value = suggestedCat;
     document.getElementById('modal-pago-fecha').value = new Date().toISOString().split('T')[0];
 
     // Mostrar modo múltiple y ocultar selector simple
@@ -972,12 +1018,14 @@ function openModalPagarMes() {
         return;
     }
 
+    const sucScope = (currentSucursal === 'Pinamar' || currentSucursal === 'Leloir') ? currentSucursal : '';
+    const sucSuffix = sucScope ? ` · ${sucScope}` : '';
     document.getElementById('modal-pago-type').value = 'arca_mes';
     document.getElementById('modal-pago-id').value = targetMonth;
-    document.getElementById('modal-pago-title').textContent = `Pagar Mes Completo (${targetMonth})`;
-    document.getElementById('modal-pago-desc').textContent = `Se marcarán como pagadas ${pendientes.length} facturas pendientes de ${targetMonth} (las NC se mantienen en stock)`;
+    document.getElementById('modal-pago-title').textContent = `Pagar Mes Completo (${targetMonth}${sucSuffix})`;
+    document.getElementById('modal-pago-desc').textContent = `Se marcarán como pagadas ${pendientes.length} facturas pendientes de ${targetMonth}${sucSuffix} (las NC se mantienen en stock)`;
     document.getElementById('modal-pago-monto').textContent = `Total del Lote: ${formatCurrency(totalPendiente)}`;
-    document.getElementById('modal-pago-categoria').value = '';
+    document.getElementById('modal-pago-categoria').value = sucScope;
     document.getElementById('modal-pago-metodo').value = 'Galicia';
     document.getElementById('modal-pago-fecha').value = new Date().toISOString().split('T')[0];
 
@@ -1088,10 +1136,11 @@ async function handleConfirmarPagoGeneral(e) {
 
     try {
         if (tipo === 'arca_mes') {
+            const sucScope = (currentSucursal === 'Pinamar' || currentSucursal === 'Leloir') ? currentSucursal : '';
             const res = await fetch('/api/test/marcar_mes_pagado', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ mes: id, metodo_pago: metodo, categoria_pago: categoria })
+                body: JSON.stringify({ mes: id, metodo_pago: metodo, categoria_pago: categoria, sucursal: sucScope })
             });
             const data = await res.json();
             if (data.success) {
@@ -1273,9 +1322,9 @@ async function marcarRecibidaCloud(id) {
 // ==========================================
 
 function exportarArcaExcelCloud() {
-    const mesParam = currentMonth ? '?mes=' + encodeURIComponent(currentMonth) : '';
+    const query = buildPeriodSucursalQuery();
     showToast('Generando archivo Excel...', 'info');
-    window.location.href = '/api/arca_compras/export_excel' + mesParam;
+    window.location.href = '/api/arca_compras/export_excel' + query;
 }
 
 function triggerImportArcaExcelCloud() {
@@ -1321,7 +1370,7 @@ let cuentasPagarData = [];
 
 async function fetchCuentasPagarCloud() {
     try {
-        const param = currentMonth && currentMonth !== 'all' ? '?mes=' + currentMonth : '';
+        const param = buildPeriodSucursalQuery();
         const res = await fetch('/api/cuentas_por_pagar' + param);
         const data = await res.json();
         cuentasPagarData = data.cuentas || [];
@@ -1525,6 +1574,7 @@ async function fetchDashboardStats() {
 
         const params = new URLSearchParams();
         if (currentMonth && currentMonth !== 'all') params.append('mes', currentMonth);
+        if (currentSucursal && currentSucursal !== 'all') params.append('sucursal', currentSucursal);
         if (catVal && catVal !== 'all') params.append('categoria', catVal);
         if (subcatVal && subcatVal !== 'all') params.append('subcategoria', subcatVal);
         if (metodoVal && metodoVal !== 'all') params.append('metodo_pago', metodoVal);
@@ -2197,6 +2247,7 @@ async function loadCategories() {
         categoriesFlat = data.flat || [];
         renderCategoriesTree();
         populateParentCategorySelect();
+        populateAliasFilterCategories();
     } catch (e) {
         console.error("Error cargando categorías:", e);
     }
@@ -2338,6 +2389,108 @@ async function deleteCategory(id, name) {
 const dirtyAliasIds = new Set();
 const supplierSaveQueues = new Map();
 
+function getSucursalSelectStyle(sucVal) {
+    const s = String(sucVal || '').trim();
+    if (s === 'Pinamar') {
+        return { border: '#7dd3fc', bg: '#f0f9ff', color: '#0369a1' };
+    }
+    if (s === 'Leloir') {
+        return { border: '#86efac', bg: '#f0fdf4', color: '#15803d' };
+    }
+    return { border: '#cbd5e1', bg: '#ffffff', color: '#475569' };
+}
+
+function populateAliasFilterCategories() {
+    const catSel = document.getElementById('alias-filter-cat');
+    if (!catSel) return;
+    const prevVal = catSel.value || 'all';
+
+    let html = '<option value="all">Categoría: Todas</option>';
+    const seen = new Set();
+    (categoriesTree || []).forEach(c => {
+        const nom = (c.nombre || '').trim();
+        if (nom && !seen.has(nom.toLowerCase())) {
+            seen.add(nom.toLowerCase());
+            const isSel = (nom.toLowerCase() === prevVal.toLowerCase()) ? 'selected' : '';
+            html += `<option value="${escapeHtml(nom)}" ${isSel}>${escapeHtml(nom)}</option>`;
+        }
+    });
+    if (!seen.has('general')) {
+        const isSelGen = (prevVal.toLowerCase() === 'general') ? 'selected' : '';
+        html += `<option value="General" ${isSelGen}>General</option>`;
+        seen.add('general');
+    }
+    catSel.innerHTML = html;
+    populateAliasFilterSubcategories();
+}
+
+function populateAliasFilterSubcategories() {
+    const catSel = document.getElementById('alias-filter-cat');
+    const subSel = document.getElementById('alias-filter-subcat');
+    if (!subSel) return;
+
+    const selectedCat = catSel ? (catSel.value || 'all') : 'all';
+    const prevSub = subSel.value || 'all';
+    let html = '<option value="all">Subcategoría: Todas</option>';
+    const seen = new Set();
+
+    const addSubsFromCat = (catObj) => {
+        (catObj?.subcategorias || []).forEach(sub => {
+            const nom = (sub.nombre || '').trim();
+            if (nom && !seen.has(nom.toLowerCase())) {
+                seen.add(nom.toLowerCase());
+                const isSel = (nom.toLowerCase() === prevSub.toLowerCase()) ? 'selected' : '';
+                html += `<option value="${escapeHtml(nom)}" ${isSel}>${escapeHtml(nom)}</option>`;
+            }
+        });
+    };
+
+    if (selectedCat && selectedCat !== 'all') {
+        const matched = (categoriesTree || []).find(c => (c.nombre || '').trim().toLowerCase() === selectedCat.trim().toLowerCase());
+        if (matched) addSubsFromCat(matched);
+    } else {
+        (categoriesTree || []).forEach(addSubsFromCat);
+    }
+
+    // Incluir subcategorías presentes en los proveedores que pudieran no estar en el árbol
+    (allProveedoresList || []).forEach(p => {
+        const pCat = (p.categoria || 'General').trim();
+        const pSub = (p.subcategoria || '').trim();
+        if (!pSub) return;
+        if (selectedCat !== 'all' && pCat.toLowerCase() !== selectedCat.trim().toLowerCase()) return;
+        if (!seen.has(pSub.toLowerCase())) {
+            seen.add(pSub.toLowerCase());
+            const isSel = (pSub.toLowerCase() === prevSub.toLowerCase()) ? 'selected' : '';
+            html += `<option value="${escapeHtml(pSub)}" ${isSel}>${escapeHtml(pSub)}</option>`;
+        }
+    });
+
+    const isSelNone = (prevSub === '__none__') ? 'selected' : '';
+    html += `<option value="__none__" ${isSelNone}>Sin subcategoría</option>`;
+    subSel.innerHTML = html;
+}
+
+function onAliasFilterCategoryChange() {
+    const subSel = document.getElementById('alias-filter-subcat');
+    if (subSel) subSel.value = 'all';
+    populateAliasFilterSubcategories();
+    applyCurrentAliasFilter();
+}
+
+function resetAliasFilters() {
+    const sucSel = document.getElementById('alias-filter-sucursal');
+    const catSel = document.getElementById('alias-filter-cat');
+    const subSel = document.getElementById('alias-filter-subcat');
+    const searchEl = document.getElementById('input-search-alias');
+
+    if (sucSel) sucSel.value = 'all';
+    if (catSel) catSel.value = 'all';
+    populateAliasFilterSubcategories();
+    if (subSel) subSel.value = 'all';
+    if (searchEl) searchEl.value = '';
+    applyCurrentAliasFilter();
+}
+
 function applyCurrentAliasFilter() {
     const searchEl = document.getElementById('input-search-alias');
     const term = searchEl ? searchEl.value : '';
@@ -2364,16 +2517,13 @@ async function loadProveedoresAlias(forceRender = false) {
         allProveedoresList.forEach(p => {
             if (p.alias) aliasMap[p.nombre] = p.alias;
         });
+        populateAliasFilterCategories();
 
         // Evitar pisar ediciones sin guardar o controles con foco activo en la tabla de proveedores
         const activeEl = document.activeElement;
         const tbody = document.getElementById('tbl-alias-body');
         const isEditingTable = tbody && activeEl && tbody.contains(activeEl);
         if (!forceRender && (dirtyAliasIds.size > 0 || supplierSaveQueues.size > 0 || isEditingTable)) {
-            const badge = document.getElementById('alias-count-badge');
-            if (badge && !document.getElementById('input-search-alias')?.value) {
-                badge.textContent = `${allProveedoresList.length} proveedores`;
-            }
             return;
         }
 
@@ -2384,22 +2534,62 @@ async function loadProveedoresAlias(forceRender = false) {
 }
 
 function filterAliasTable(search) {
-    const term = normalizeSearchText(search);
-    if (!term) {
-        const badge = document.getElementById('alias-count-badge');
-        if (badge) badge.textContent = `${allProveedoresList.length} proveedores`;
-        renderAliasTable(allProveedoresList);
-        return;
-    }
-    const filtered = allProveedoresList.filter(p => 
-        normalizeSearchText(p.nombre).includes(term) ||
-        normalizeSearchText(p.alias).includes(term) ||
-        normalizeSearchText(p.cuit).includes(term) ||
-        normalizeSearchText(p.categoria).includes(term) ||
-        normalizeSearchText(p.subcategoria).includes(term)
+    const term = normalizeSearchText(search !== undefined ? search : (document.getElementById('input-search-alias')?.value || ''));
+    const sucFilter = document.getElementById('alias-filter-sucursal')?.value || 'all';
+    const catFilter = document.getElementById('alias-filter-cat')?.value || 'all';
+    const subFilter = document.getElementById('alias-filter-subcat')?.value || 'all';
+
+    const hasActiveFilter = Boolean(
+        term ||
+        (sucFilter && sucFilter !== 'all') ||
+        (catFilter && catFilter !== 'all') ||
+        (subFilter && subFilter !== 'all')
     );
+
+    const clearBtn = document.getElementById('btn-alias-clear-filters');
+    if (clearBtn) clearBtn.style.display = hasActiveFilter ? 'inline-flex' : 'none';
+
+    const filtered = (allProveedoresList || []).filter(p => {
+        const pSuc = String(p.sucursal || '').trim();
+        const pCat = (p.categoria && String(p.categoria).trim()) ? String(p.categoria).trim() : 'General';
+        const pSub = String(p.subcategoria || '').trim();
+
+        if (sucFilter === 'sin_asignar') {
+            if (pSuc !== '') return false;
+        } else if (sucFilter && sucFilter !== 'all') {
+            if (pSuc.toLowerCase() !== sucFilter.toLowerCase()) return false;
+        }
+
+        if (catFilter && catFilter !== 'all') {
+            if (pCat.toLowerCase() !== catFilter.toLowerCase()) return false;
+        }
+
+        if (subFilter === '__none__') {
+            if (pSub !== '') return false;
+        } else if (subFilter && subFilter !== 'all') {
+            if (pSub.toLowerCase() !== subFilter.toLowerCase()) return false;
+        }
+
+        if (term) {
+            const matchText =
+                normalizeSearchText(p.nombre).includes(term) ||
+                normalizeSearchText(p.alias).includes(term) ||
+                normalizeSearchText(p.cuit).includes(term) ||
+                normalizeSearchText(pCat).includes(term) ||
+                normalizeSearchText(pSub).includes(term) ||
+                normalizeSearchText(pSuc || 'sin asignar').includes(term);
+            if (!matchText) return false;
+        }
+
+        return true;
+    });
+
     const badge = document.getElementById('alias-count-badge');
-    if (badge) badge.textContent = `${filtered.length} coincidentes de ${allProveedoresList.length}`;
+    if (badge) {
+        badge.textContent = hasActiveFilter
+            ? `${filtered.length} de ${allProveedoresList.length} proveedores`
+            : `${allProveedoresList.length} proveedores`;
+    }
     renderAliasTable(filtered);
 }
 
@@ -2432,7 +2622,7 @@ function renderAliasTable(list) {
     if (!tbody) return;
 
     if (!list || list.length === 0) {
-        tbody.innerHTML = `<tr><td colspan="6" style="text-align:center; color: #64748b; padding: 2rem;">No se encontraron proveedores coincidentes.</td></tr>`;
+        tbody.innerHTML = `<tr><td colspan="7" style="text-align:center; color: #64748b; padding: 2rem;">No se encontraron proveedores coincidentes con los filtros aplicados.</td></tr>`;
         return;
     }
 
@@ -2440,12 +2630,16 @@ function renderAliasTable(list) {
         const pId = Number(p.id || idx);
         const inputId = `alias-input-${pId}`;
         const btnId = `alias-btn-${pId}`;
+        const sucSelectId = `suc-select-${pId}`;
         const catSelectId = `cat-select-${pId}`;
         const subcatSelectId = `subcat-select-${pId}`;
         const safeNombre = escapeHtml(p.nombre || '');
         const currentAlias = escapeHtml(p.alias || '');
+        const currentSuc = (p.sucursal && String(p.sucursal).trim()) ? String(p.sucursal).trim() : '';
         const currentCat = (p.categoria && String(p.categoria).trim()) ? String(p.categoria).trim() : 'General';
         const currentSubcat = (p.subcategoria && String(p.subcategoria).trim()) ? String(p.subcategoria).trim() : '';
+
+        const sucStyle = getSucursalSelectStyle(currentSuc);
 
         // Opciones de categoría principal únicas (siempre con 'General' como base explícita sin valor vacío ambiguo)
         let catOptions = '';
@@ -2475,8 +2669,15 @@ function renderAliasTable(list) {
 
         return `
             <tr data-prov-id="${pId}">
-                <td style="font-weight: 700; color: #0f172a;" title="${safeNombre}">${truncateText(p.nombre || '', 35)}</td>
-                <td style="font-family: monospace; color: #64748b; font-size: 0.82rem;">${escapeHtml(p.cuit || '-')}</td>
+                <td style="font-weight: 700; color: #0f172a;" title="${safeNombre}">${truncateText(p.nombre || '', 32)}</td>
+                <td>
+                    <select id="${sucSelectId}" class="form-control" style="font-size: 0.82rem; font-weight: 700; color: ${sucStyle.color}; background: ${sucStyle.bg}; padding: 0.25rem 0.5rem; border-radius: 6px; border: 1px solid ${sucStyle.border}; width: 100%; min-width: 125px;" onchange="onSucursalSelectChange(${pId})">
+                        <option value="" ${!currentSuc ? 'selected' : ''}>-- Sin asignar --</option>
+                        <option value="Pinamar" ${currentSuc === 'Pinamar' ? 'selected' : ''}>🏖️ Pinamar</option>
+                        <option value="Leloir" ${currentSuc === 'Leloir' ? 'selected' : ''}>🌳 Leloir</option>
+                    </select>
+                </td>
+                <td style="font-family: monospace; color: #64748b; font-size: 0.82rem; white-space: nowrap;">${escapeHtml(p.cuit || '-')}</td>
                 <td>
                     <select id="${catSelectId}" class="form-control" style="font-size: 0.82rem; font-weight: 700; color: #0f172a; background: ${catSelectBg}; padding: 0.25rem 0.5rem; border-radius: 6px; border: 1px solid ${catSelectBorder}; width: 100%; min-width: 130px;" onchange="onCategorySelectChange(${pId})">
                         ${catOptions}
@@ -2498,6 +2699,19 @@ function renderAliasTable(list) {
             </tr>
         `;
     }).join('');
+}
+
+function onSucursalSelectChange(provId) {
+    const pId = Number(provId);
+    const sucSelect = document.getElementById(`suc-select-${pId}`);
+    if (!sucSelect) return;
+
+    const st = getSucursalSelectStyle(sucSelect.value);
+    sucSelect.style.borderColor = st.border;
+    sucSelect.style.background = st.bg;
+    sucSelect.style.color = st.color;
+
+    saveProveedorAlias(pId, { autoSave: true, sucursalExplicitChange: true });
 }
 
 function onCategorySelectChange(provId) {
@@ -2557,13 +2771,16 @@ async function _executeSaveProveedorAlias(pId, opts = {}) {
 
     const input = document.getElementById(`alias-input-${pId}`);
     const btn = document.getElementById(`alias-btn-${pId}`);
+    const sucSelect = document.getElementById(`suc-select-${pId}`);
     const catSelect = document.getElementById(`cat-select-${pId}`);
     const subcatSelect = document.getElementById(`subcat-select-${pId}`);
 
     const newAlias = input ? input.value.trim() : (provObj.alias || '');
+    const selectedSuc = sucSelect ? sucSelect.value.trim() : (provObj.sucursal || '');
     const selectedCat = catSelect ? (catSelect.value.trim() || 'General') : (provObj.categoria || 'General');
     const selectedSubcat = subcatSelect ? subcatSelect.value.trim() : (provObj.subcategoria || '');
     const prevCat = (provObj.categoria || 'General').trim();
+    const prevSuc = (provObj.sucursal || '').trim();
 
     // Permitir reset a 'General' ÚNICAMENTE cuando el usuario cambió explícitamente la categoría a 'General' sin subcategoría
     const allowResetCategoria = Boolean(
@@ -2571,6 +2788,13 @@ async function _executeSaveProveedorAlias(pId, opts = {}) {
         !selectedSubcat &&
         (opts.categoryExplicitChange || !opts.autoSave) &&
         prevCat.toLowerCase() !== 'general'
+    );
+
+    // Permitir quitar sucursal ÚNICAMENTE cuando el usuario la cambió explícitamente a '-- Sin asignar --' o guardó manualmente
+    const allowResetSucursal = Boolean(
+        !selectedSuc &&
+        (opts.sucursalExplicitChange || !opts.autoSave) &&
+        prevSuc !== ''
     );
 
     if (btn) {
@@ -2589,7 +2813,9 @@ async function _executeSaveProveedorAlias(pId, opts = {}) {
                 alias: newAlias,
                 categoria: selectedCat,
                 subcategoria: selectedSubcat,
-                allow_reset_categoria: allowResetCategoria
+                sucursal: selectedSuc,
+                allow_reset_categoria: allowResetCategoria,
+                allow_reset_sucursal: allowResetSucursal
             })
         });
         const data = await res.json();
@@ -2597,15 +2823,24 @@ async function _executeSaveProveedorAlias(pId, opts = {}) {
             const saved = data.proveedor || {
                 alias: newAlias,
                 categoria: selectedCat,
-                subcategoria: selectedSubcat
+                subcategoria: selectedSubcat,
+                sucursal: selectedSuc
             };
             dirtyAliasIds.delete(pId);
             aliasMap[provObj.nombre] = saved.alias || '';
             provObj.alias = saved.alias || '';
             provObj.categoria = saved.categoria || 'General';
             provObj.subcategoria = saved.subcategoria || '';
+            provObj.sucursal = saved.sucursal || '';
 
-            // Sincronizar los desplegables con el valor autoritativo guardado en SQLite (p. ej. si se infirió categoría padre)
+            // Sincronizar los desplegables con el valor autoritativo guardado en SQLite
+            if (sucSelect) {
+                sucSelect.value = provObj.sucursal;
+                const st = getSucursalSelectStyle(provObj.sucursal);
+                sucSelect.style.borderColor = st.border;
+                sucSelect.style.background = st.bg;
+                sucSelect.style.color = st.color;
+            }
             if (catSelect && catSelect.value !== provObj.categoria) {
                 if (!Array.from(catSelect.options).some(o => o.value.toLowerCase() === provObj.categoria.toLowerCase())) {
                     const opt = document.createElement('option');
@@ -2625,13 +2860,21 @@ async function _executeSaveProveedorAlias(pId, opts = {}) {
                 subcatSelect.value = provObj.subcategoria;
             }
 
-            if (opts.autoSave) {
+            if (opts.sucursalExplicitChange) {
+                showToast(provObj.sucursal ? `Sucursal guardada: ${provObj.sucursal}` : `Sucursal quitada (Sin asignar)`, 'success');
+            } else if (opts.autoSave) {
                 showToast(`Rubro guardado: ${provObj.categoria}${provObj.subcategoria ? ' > ' + provObj.subcategoria : ''}`, 'success');
             } else {
                 showToast(`Datos guardados para ${provObj.nombre}`, 'success');
             }
 
-            renderArcaCloudTable();
+            // Refrescar vistas que dependen de la sucursal o categoría del proveedor
+            if (opts.sucursalExplicitChange || (currentSucursal && currentSucursal !== 'all')) {
+                fetchArcaComprasCloud();
+                loadPagosNoRegistradosCloud();
+            } else {
+                renderArcaCloudTable();
+            }
             fetchCuentasPagarCloud();
             fetchDashboardStats();
         } else {
@@ -2776,7 +3019,7 @@ let pagosNoRegistradosData = [];
 
 async function loadPagosNoRegistradosCloud() {
     try {
-        const param = currentMonth && currentMonth !== 'all' ? '?mes=' + currentMonth : '';
+        const param = buildPeriodSucursalQuery();
         const res = await fetch('/api/pagos_no_registrados' + param);
         const data = await res.json();
         pagosNoRegistradosData = data.pagos || [];
@@ -2840,18 +3083,19 @@ function renderDesgloseMetodosYCategorias(mObj = {}, cObj = {}, totalPagado = 0)
 
     const elBadgePeriodo = document.getElementById('metodos-badge-periodo');
     if (elBadgePeriodo) {
+        let basePeriodo = 'Histórico Consolidado';
         if (currentMonth && currentMonth !== 'all') {
             const parts = currentMonth.split('-');
             if (parts.length === 2) {
                 const dateObj = new Date(parseInt(parts[0]), parseInt(parts[1]) - 1, 1);
                 const mesNombre = dateObj.toLocaleDateString('es-AR', { month: 'long', year: 'numeric' });
-                elBadgePeriodo.textContent = mesNombre.charAt(0).toUpperCase() + mesNombre.slice(1);
+                basePeriodo = mesNombre.charAt(0).toUpperCase() + mesNombre.slice(1);
             } else {
-                elBadgePeriodo.textContent = currentMonth;
+                basePeriodo = currentMonth;
             }
-        } else {
-            elBadgePeriodo.textContent = 'Histórico Consolidado';
         }
+        const sucLabel = (currentSucursal && currentSucursal !== 'all') ? ` · ${currentSucursal}` : '';
+        elBadgePeriodo.textContent = basePeriodo + sucLabel;
     }
 
     // Identificar canal dominante
@@ -3194,6 +3438,10 @@ function onPnrProveedorInput(val) {
         } else if (match.subcategoria) {
             onPnrCategoryChange(match.subcategoria);
         }
+        const sucSelect = document.getElementById('pnr-sucursal');
+        if (sucSelect && !sucSelect.value && match.sucursal) {
+            sucSelect.value = match.sucursal;
+        }
     }
 }
 
@@ -3282,8 +3530,9 @@ function renderPagosNoRegistradosTable(filterTerm = '') {
         const mot = normalizeSearchText(p.motivo || '');
         const cat = normalizeSearchText(p.categoria || '');
         const sub = normalizeSearchText(p.subcategoria || '');
+        const suc = normalizeSearchText(p.sucursal_efectiva || p.sucursal || '');
         const fec = normalizeSearchText(p.fecha || '');
-        return prov.includes(term) || mot.includes(term) || cat.includes(term) || sub.includes(term) || fec.includes(term);
+        return prov.includes(term) || mot.includes(term) || cat.includes(term) || sub.includes(term) || suc.includes(term) || fec.includes(term);
     });
 
     if (filtered.length === 0) {
@@ -3302,6 +3551,8 @@ function renderPagosNoRegistradosTable(filterTerm = '') {
     tbody.innerHTML = filtered.map(p => {
         const catBadge = p.categoria ? getRubroBadge(p.categoria) : '';
         const subBadge = p.subcategoria ? `<span style="font-size: 0.73rem; color: #475569; font-weight: 600; background: #f1f5f9; padding: 2px 7px; border-radius: 4px; border: 1px solid #e2e8f0;"><i class="fa-solid fa-sitemap" style="color: #94a3b8; font-size: 0.68rem;"></i> ${escapeHtml(p.subcategoria)}</span>` : '';
+        const sucVal = p.sucursal_efectiva || p.sucursal || '';
+        const sucBadge = sucVal ? `<div style="margin-top: 3px;">${getCategoryBadge(sucVal)}</div>` : '';
         const motDetail = escapeHtml(p.motivo || '-');
 
         return `
@@ -3310,7 +3561,8 @@ function renderPagosNoRegistradosTable(filterTerm = '') {
                     <i class="fa-solid fa-calendar-day" style="color: #94a3b8; font-size: 0.75rem; margin-right: 4px;"></i> ${escapeHtml(p.fecha || '-')}
                 </td>
                 <td style="padding: 0.75rem 1rem; font-weight: 700; color: #0f172a; font-size: 0.88rem;">
-                    ${escapeHtml(p.proveedor || '-')}
+                    <div>${escapeHtml(p.proveedor || '-')}</div>
+                    ${sucBadge}
                 </td>
                 <td style="padding: 0.75rem 1rem;">
                     <div style="display: flex; flex-direction: column; gap: 4px;">
@@ -3364,11 +3616,13 @@ function openModalPagoNoRegistrado(id = null) {
         const elFecha = document.getElementById('pnr-fecha');
         const elProv = document.getElementById('pnr-proveedor');
         const elMonto = document.getElementById('pnr-monto');
+        const elSuc = document.getElementById('pnr-sucursal');
         const elMotivo = document.getElementById('pnr-motivo');
         if (elId) elId.value = item.id;
         if (elFecha) elFecha.value = item.fecha || todayLocal;
         if (elProv) elProv.value = item.proveedor || '';
         if (elMonto) elMonto.value = item.monto || '';
+        if (elSuc) elSuc.value = item.sucursal || item.sucursal_efectiva || '';
         
         populatePnrCategorias(item.categoria || '');
         onPnrCategoryChange(item.subcategoria || '');
@@ -3378,8 +3632,10 @@ function openModalPagoNoRegistrado(id = null) {
         form.reset();
         const elId = document.getElementById('pnr-id');
         const elFecha = document.getElementById('pnr-fecha');
+        const elSuc = document.getElementById('pnr-sucursal');
         if (elId) elId.value = '';
         if (elFecha) elFecha.value = todayLocal;
+        if (elSuc) elSuc.value = (currentSucursal === 'Pinamar' || currentSucursal === 'Leloir') ? currentSucursal : '';
 
         populatePnrCategorias('');
         onPnrCategoryChange('');
@@ -3402,6 +3658,7 @@ async function handleSavePagoNoRegistrado(e) {
     const monto = parseFloat(document.getElementById('pnr-monto').value);
     const categoria = document.getElementById('pnr-categoria')?.value?.trim() || '';
     const subcategoria = document.getElementById('pnr-subcategoria')?.value?.trim() || '';
+    const sucursal = document.getElementById('pnr-sucursal')?.value?.trim() || '';
     let motivo = document.getElementById('pnr-motivo')?.value?.trim() || '';
 
     if (!motivo) {
@@ -3417,7 +3674,7 @@ async function handleSavePagoNoRegistrado(e) {
         return;
     }
 
-    const payload = { fecha, proveedor, monto, motivo, categoria, subcategoria };
+    const payload = { fecha, proveedor, monto, motivo, categoria, subcategoria, sucursal };
 
     if (btn) {
         btn.disabled = true;
@@ -3473,6 +3730,11 @@ async function handleDeletePagoNoRegistrado(id) {
 }
 
 // Exponer funciones globales para eventos inline en el HTML
+window.onSucursalChange = onSucursalChange;
+window.onSucursalSelectChange = onSucursalSelectChange;
+window.onAliasFilterCategoryChange = onAliasFilterCategoryChange;
+window.applyCurrentAliasFilter = applyCurrentAliasFilter;
+window.resetAliasFilters = resetAliasFilters;
 window.openModalPagoNoRegistrado = openModalPagoNoRegistrado;
 window.closeModalPagoNoRegistrado = closeModalPagoNoRegistrado;
 window.handleSavePagoNoRegistrado = handleSavePagoNoRegistrado;
