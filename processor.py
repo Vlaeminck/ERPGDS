@@ -1447,6 +1447,14 @@ def move_to_processed(file_path, supplier, new_filename, invoice_date=None, invo
                     print(f"  [ALERTA CONFLICTO CAE] El CAE {cae} ya estaba registrado bajo '{prev_conflict['supplier']}'. Queda habilitado en la interfaz para confirmar el correcto y eliminar el error de OCR.", flush=True)
 
             rel_p = os.path.relpath(dest_path, OUTPUT_FOLDER).replace('\\', '/')
+            fiscal_ocr_str = ''
+            try:
+                import fiscal_engine
+                ocr_tax = fiscal_engine.scan_ocr_pdf_fiscal(dest_path, allow_tesseract=False)
+                if ocr_tax:
+                    fiscal_ocr_str = json.dumps(ocr_tax, ensure_ascii=False)
+            except Exception as ex_f:
+                print(f"  [Fiscal OCR] Aviso extrayendo tributos de {unique_filename}: {ex_f}")
             inv_id = db_manager.save_processed_invoice(
                 year=year,
                 month=month_name,
@@ -1457,7 +1465,8 @@ def move_to_processed(file_path, supplier, new_filename, invoice_date=None, invo
                 cuit=cuit or '',
                 cae=cae or '',
                 total=float(total or 0),
-                arca_match=0
+                arca_match=0,
+                fiscal_ocr_json=fiscal_ocr_str
             )
         except Exception as ex_db:
             inv_id = None

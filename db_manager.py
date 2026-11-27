@@ -202,6 +202,35 @@ def init_db(seed_samples=False):
         cursor.execute("ALTER TABLE arca_compras_csv ADD COLUMN categoria_pago TEXT DEFAULT ''")
     except Exception:
         pass
+    try:
+        cursor.execute("ALTER TABLE arca_compras_csv ADD COLUMN fecha_acreditacion TEXT DEFAULT ''")
+    except Exception:
+        pass
+    for _col_def in (
+        "neto_grav_0 REAL DEFAULT 0",
+        "neto_grav_2_5 REAL DEFAULT 0",
+        "iva_2_5 REAL DEFAULT 0",
+        "neto_grav_5 REAL DEFAULT 0",
+        "iva_5 REAL DEFAULT 0",
+        "neto_grav_10_5 REAL DEFAULT 0",
+        "iva_10_5 REAL DEFAULT 0",
+        "neto_grav_21 REAL DEFAULT 0",
+        "iva_21 REAL DEFAULT 0",
+        "neto_grav_27 REAL DEFAULT 0",
+        "iva_27 REAL DEFAULT 0",
+        "neto_gravado_total REAL DEFAULT 0",
+        "neto_no_gravado REAL DEFAULT 0",
+        "op_exentas REAL DEFAULT 0",
+        "otros_tributos REAL DEFAULT 0",
+        "moneda TEXT DEFAULT '$'",
+        "tipo_cambio REAL DEFAULT 1",
+        "fiscal_detalle_cargado INTEGER DEFAULT 0",
+        "otros_tributos_detalle_json TEXT DEFAULT ''",
+    ):
+        try:
+            cursor.execute(f"ALTER TABLE arca_compras_csv ADD COLUMN {_col_def}")
+        except Exception:
+            pass
 
     # Deduplicación automática de comprobantes ARCA
     try:
@@ -257,6 +286,10 @@ def init_db(seed_samples=False):
     ''')
     try:
         cursor.execute("ALTER TABLE proveedores_cuentas_pagar ADD COLUMN categoria_pago TEXT DEFAULT ''")
+    except Exception:
+        pass
+    try:
+        cursor.execute("ALTER TABLE proveedores_cuentas_pagar ADD COLUMN fecha_acreditacion TEXT DEFAULT ''")
     except Exception:
         pass
 
@@ -340,6 +373,10 @@ def init_db(seed_samples=False):
         pass
     try:
         cursor.execute("ALTER TABLE facturas_procesadas ADD COLUMN match_metodo TEXT DEFAULT ''")
+    except Exception:
+        pass
+    try:
+        cursor.execute("ALTER TABLE facturas_procesadas ADD COLUMN fiscal_ocr_json TEXT DEFAULT ''")
     except Exception:
         pass
 
@@ -444,13 +481,28 @@ def init_db(seed_samples=False):
     if 'origen' not in cols:
         cursor.execute("ALTER TABLE retiros_recaudacion ADD COLUMN origen TEXT DEFAULT 'Recaudación'")
 
+    # Tabla 16: Reglas Fiscales por CUIT Proveedor (Nivel 2 - Otros Tributos: Percepciones vs Costo)
+    cursor.execute('''
+    CREATE TABLE IF NOT EXISTS reglas_fiscales_proveedores (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        cuit TEXT UNIQUE NOT NULL,
+        proveedor_nombre TEXT DEFAULT '',
+        reglas_json TEXT DEFAULT '[]',
+        notas TEXT DEFAULT '',
+        uuid TEXT UNIQUE,
+        updated_at TEXT DEFAULT '',
+        sync_status INTEGER DEFAULT 0,
+        is_deleted INTEGER DEFAULT 0
+    )
+    ''')
+
     # Migración de columnas de Sincronización Nube (Firebase Sync Relay)
     sync_tables = [
         'recaudacion_diaria', 'estacionamiento_diario', 'estacionamiento_gastos',
         'caja_chica_movimientos', 'caja_chica_arqueo', 'gastos_fijos',
         'proveedores_cuentas_pagar', 'arca_compras_csv', 'proveedores',
         'facturas_procesadas', 'retiros_recaudacion', 'categorias_gastos',
-        'pagos_no_registrados'
+        'pagos_no_registrados', 'reglas_fiscales_proveedores'
     ]
     import uuid as uuid_mod
     import datetime as dt_mod
@@ -1707,21 +1759,23 @@ def cleanup_and_repair_categories_and_suppliers():
     finally:
         conn.close()
 
-def save_processed_invoice(year, month, supplier, filename, filepath, total=0, cuit='', cae='', fecha='', fecha_procesado='', arca_match=0, arca_id=None, match_metodo='', match_date=''):
+def save_processed_invoice(year, month, supplier, filename, filepath, total=0, cuit='', cae='', fecha='', fecha_procesado='', arca_match=0, arca_id=None, match_metodo='', match_date='', fiscal_ocr_json=''):
+    import uuid as _uuid
     conn = get_connection()
     cursor = conn.cursor()
     now_iso = __import__('datetime').datetime.now().strftime('%Y-%m-%d %H:%M:%S')
     if not fecha_procesado:
         fecha_procesado = now_iso
-        
-    cursor.execute('''
-        INSERT INTO facturas_procesadas (year, month, supplier, filename, filepath, total, cuit, cae, fecha, fecha_procesado, arca_match, arca_id, match_metodo, match_date, updated_at, sync_status)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
-    ''', (year, month, supplier, filename, filepath, total, cuit, cae, fecha, fecha_procesado, arca_match, arca_id, match_metodo, match_date, now_iso))
-    row_id = cursor.lastrowid
-    conn.commit()
-    conn.close()
-    return row_id
+    try:
+        cursor.execute('''
+            INSERT INTO facturas_procesadas (year, month, supplier, filename, filepath, total, cuit, cae, fecha, fecha_procesado, arca_match, arca_id, match_metodo, match_date, fiscal_ocr_json, uuid, updated_at, sync_status)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
+        ''', (year, month, supplier, filename, filepath, total, cuit, cae, fecha, fecha_procesado, arca_match, arca_id, match_metodo, match_date, fiscal_ocr_json or '', _uuid.uuid4().hex, now_iso))
+        row_id = cursor.lastrowid
+        conn.commit()
+        return row_id
+    finally:
+        conn.close()
 
 def marcar_factura_recibida_directa(supplier_name='', pv=None, num=None, cae=None, cuit=None, total=None, fecha=None, filename='', filepath='', conn=None):
     """
@@ -2597,5 +2651,206 @@ def update_pago_no_registrado(pago_id, fecha, proveedor, monto, motivo='', categ
         cursor.execute("SELECT uuid FROM pagos_no_registrados WHERE id = ?", (pago_id,))
         row = cursor.fetchone()
         return row['uuid'] if row else None
+    finally:
+        conn.close()
+
+
+# ==========================================
+# HELPERS FISCALES, CHEQUE & REGLAS POR CUIT
+# ==========================================
+
+def normalize_cuit(raw_cuit):
+    import re as _re
+    return _re.sub(r'\D', '', str(raw_cuit or ''))
+
+
+def format_comprobante_label(punto_venta, nro_comprobante):
+    pv = str(punto_venta or '').strip()
+    nro = str(nro_comprobante or '').strip()
+    if not pv and not nro:
+        return ''
+    pv_p = pv.zfill(4) if pv else '0000'
+    nro_p = nro.zfill(8) if nro else ''
+    return f"{pv_p}-{nro_p}" if nro_p else pv_p
+
+
+def normalize_payment_method(raw_metodo):
+    m = str(raw_metodo or '').strip()
+    ml = m.lower()
+    if not ml:
+        return ''
+    if 'cheq' in ml or 'chq' in ml or 'echeq' in ml:
+        return 'Cheque'
+    if 'efect' in ml or 'caja' in ml or ml == 'm1':
+        return 'Efectivo'
+    if 'gali' in ml or 'banc' in ml or 'transf' in ml:
+        return 'Galicia'
+    if 'mercado' in ml or ml in ('mp', 'm2'):
+        return 'Mercado Pago'
+    if 'tarj' in ml or 'cred' in ml or 'tc' in ml:
+        return 'Tarjeta crédito'
+    return m
+
+
+def get_deterministic_fiscal_rule_uuid(cuit):
+    import uuid as _uuid
+    cuit_d = normalize_cuit(cuit)
+    return _uuid.uuid5(_uuid.NAMESPACE_DNS, f"erpgds.fiscal_rule.{cuit_d}").hex
+
+
+def get_reglas_fiscales_proveedores():
+    import json as _json
+    conn = get_connection()
+    cursor = conn.cursor()
+    try:
+        cursor.execute("""
+            SELECT id, cuit, proveedor_nombre, reglas_json, notas, uuid, updated_at
+            FROM reglas_fiscales_proveedores
+            WHERE COALESCE(is_deleted, 0) = 0
+            ORDER BY proveedor_nombre ASC, cuit ASC
+        """)
+        rows = []
+        for r in cursor.fetchall():
+            rd = dict(r)
+            try:
+                rd['reglas'] = _json.loads(rd.get('reglas_json') or '[]')
+                if not isinstance(rd['reglas'], list):
+                    rd['reglas'] = []
+            except Exception:
+                rd['reglas'] = []
+            rows.append(rd)
+        return rows
+    finally:
+        conn.close()
+
+
+def save_regla_fiscal_proveedor(cuit, proveedor_nombre='', reglas_list=None, notas=''):
+    import json as _json
+    import datetime as _dt
+    cuit_d = normalize_cuit(cuit)
+    if len(cuit_d) < 8:
+        return {"success": False, "message": "CUIT inválido para crear la regla fiscal."}
+    reglas_clean = []
+    for r in (reglas_list or []):
+        tipo = str(r.get('tipo') or '').strip()
+        if tipo not in ('percep_iva', 'percep_iibb', 'percep_ganancias', 'imp_internos_no_recup'):
+            continue
+        modo = str(r.get('modo') or 'porcentaje_otros').strip()
+        if modo not in ('porcentaje_otros', 'alicuota_neto'):
+            modo = 'porcentaje_otros'
+        try:
+            pct = round(float(r.get('porcentaje') or r.get('alicuota') or 0), 4)
+        except (ValueError, TypeError):
+            pct = 0.0
+        if pct <= 0:
+            continue
+        item = {"tipo": tipo, "modo": modo, "porcentaje": pct}
+        if tipo == 'percep_iibb':
+            item["jurisdiccion"] = str(r.get('jurisdiccion') or 'ARBA (Bs. As.)').strip() or 'ARBA (Bs. As.)'
+        reglas_clean.append(item)
+
+    if not reglas_clean:
+        return {"success": False, "message": "Debe definir al menos una regla con porcentaje/alícuota mayor a 0."}
+
+    now_iso = _dt.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+    det_uuid = get_deterministic_fiscal_rule_uuid(cuit_d)
+    reglas_str = _json.dumps(reglas_clean, ensure_ascii=False)
+    prov_nom = str(proveedor_nombre or '').strip()
+    notas_clean = str(notas or '').strip()
+
+    conn = get_connection()
+    cursor = conn.cursor()
+    try:
+        cursor.execute("SELECT id, proveedor_nombre FROM reglas_fiscales_proveedores WHERE cuit = ?", (cuit_d,))
+        existing = cursor.fetchone()
+        if existing:
+            final_nom = prov_nom or existing['proveedor_nombre'] or ''
+            cursor.execute("""
+                UPDATE reglas_fiscales_proveedores
+                SET proveedor_nombre = ?, reglas_json = ?, notas = ?, is_deleted = 0,
+                    uuid = COALESCE(NULLIF(uuid, ''), ?), updated_at = ?, sync_status = 0
+                WHERE id = ?
+            """, (final_nom, reglas_str, notas_clean, det_uuid, now_iso, existing['id']))
+            row_id = existing['id']
+        else:
+            cursor.execute("""
+                INSERT INTO reglas_fiscales_proveedores
+                (cuit, proveedor_nombre, reglas_json, notas, uuid, updated_at, sync_status, is_deleted)
+                VALUES (?, ?, ?, ?, ?, ?, 0, 0)
+            """, (cuit_d, prov_nom, reglas_str, notas_clean, det_uuid, now_iso))
+            row_id = cursor.lastrowid
+        conn.commit()
+        return {
+            "success": True,
+            "regla": {
+                "id": row_id,
+                "cuit": cuit_d,
+                "proveedor_nombre": prov_nom,
+                "reglas": reglas_clean,
+                "notas": notas_clean,
+                "uuid": det_uuid,
+                "updated_at": now_iso
+            }
+        }
+    finally:
+        conn.close()
+
+
+def delete_regla_fiscal_proveedor(rule_id):
+    import datetime as _dt
+    now_iso = _dt.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+    conn = get_connection()
+    cursor = conn.cursor()
+    try:
+        cursor.execute("SELECT id, uuid FROM reglas_fiscales_proveedores WHERE id = ?", (rule_id,))
+        row = cursor.fetchone()
+        if not row:
+            return None
+        doc_uuid = row['uuid']
+        cursor.execute(
+            "UPDATE reglas_fiscales_proveedores SET is_deleted = 1, updated_at = ?, sync_status = 0 WHERE id = ?",
+            (now_iso, rule_id)
+        )
+        conn.commit()
+        return doc_uuid
+    finally:
+        conn.close()
+
+
+def update_arca_otros_tributos_manual(arca_id, detalle_dict=None, reset=False):
+    import json as _json
+    import datetime as _dt
+    now_iso = _dt.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+    conn = get_connection()
+    cursor = conn.cursor()
+    try:
+        cursor.execute("SELECT id FROM arca_compras_csv WHERE id = ?", (arca_id,))
+        if not cursor.fetchone():
+            return {"success": False, "status_code": 404, "message": "Comprobante no encontrado."}
+
+        if reset:
+            cursor.execute(
+                "UPDATE arca_compras_csv SET otros_tributos_detalle_json = '', updated_at = ?, sync_status = 0 WHERE id = ?",
+                (now_iso, arca_id)
+            )
+            conn.commit()
+            return {"success": True, "status_code": 200, "message": "Imputación manual limpiada. Se aplicará OCR o regla CUIT automáticamente."}
+
+        det = detalle_dict or {}
+        clean = {
+            "origen": "manual",
+            "percep_iva": round(abs(float(det.get('percep_iva') or 0)), 2),
+            "percep_iibb": round(abs(float(det.get('percep_iibb') or 0)), 2),
+            "percep_iibb_jurisdiccion": str(det.get('percep_iibb_jurisdiccion') or '').strip(),
+            "percep_ganancias": round(abs(float(det.get('percep_ganancias') or 0)), 2),
+            "imp_internos_no_recup": round(abs(float(det.get('imp_internos_no_recup') or 0)), 2),
+            "notas": str(det.get('notas') or '').strip(),
+        }
+        cursor.execute(
+            "UPDATE arca_compras_csv SET otros_tributos_detalle_json = ?, updated_at = ?, sync_status = 0 WHERE id = ?",
+            (_json.dumps(clean, ensure_ascii=False), now_iso, arca_id)
+        )
+        conn.commit()
+        return {"success": True, "status_code": 200, "detalle": clean, "message": "Imputación impositiva guardada y sincronizada."}
     finally:
         conn.close()

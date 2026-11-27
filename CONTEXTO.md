@@ -141,15 +141,15 @@ La base de datos contiene **14 tablas relacionales**:
 6. **`gastos_fijos`**:
    - `id`, `concepto`, `monto_mensual`, `mes`, `uuid`, `updated_at`, `sync_status`.
 7. **`arca_compras_csv`**:
-   - `id`, `fecha_emision`, `punto_venta`, `nro_doc_emisor`, `denominacion_emisor`, `total_iva`, `imp_total`, `mes`, `estado`, `factura_recibida`, `metodo_pago`, `fecha_pago`, `cae`, `nro_comprobante`, `tipo_comprobante`, `es_retroactiva`, `fecha_importacion`, `categoria_pago`, `uuid`, `updated_at`, `sync_status`.
+   - `id`, `fecha_emision`, `punto_venta`, `nro_doc_emisor`, `denominacion_emisor`, `total_iva`, `imp_total`, `mes`, `estado`, `factura_recibida`, `metodo_pago`, `fecha_pago`, `fecha_acreditacion`, `cae`, `nro_comprobante`, `tipo_comprobante`, `es_retroactiva`, `fecha_importacion`, `categoria_pago`, columnas fiscales ARCA (`neto_grav_0`, `neto_grav_2_5`, `iva_2_5`, `neto_grav_5`, `iva_5`, `neto_grav_10_5`, `iva_10_5`, `neto_grav_21`, `iva_21`, `neto_grav_27`, `iva_27`, `neto_gravado_total`, `neto_no_gravado`, `op_exentas`, `otros_tributos`, `moneda`, `tipo_cambio`, `fiscal_detalle_cargado`, `otros_tributos_detalle_json`), `uuid`, `updated_at`, `sync_status`.
 8. **`arca_compras_snapshots`**:
    - `id`, `timestamp`, `origen`, `total_compras_pre`, `max_fechas_mes_json`, `max_fechas_proveedor_json`.
 9. **`proveedores_cuentas_pagar`**:
-   - `id`, `proveedor_nombre`, `factura_numero`, `fecha`, `monto_total`, `estado`, `monto_pagado`, `fecha_pago`, `medio_pago`, `categoria_pago`, `uuid`, `updated_at`, `sync_status`.
+   - `id`, `proveedor_nombre`, `factura_numero`, `fecha`, `monto_total`, `estado`, `monto_pagado`, `fecha_pago`, `fecha_acreditacion`, `medio_pago`, `categoria_pago`, `uuid`, `updated_at`, `sync_status`.
 10. **`proveedores`**:
     - `id`, `nombre` (TEXT UNIQUE), `cuit`, `categoria`, `keywords`, `detalles`, `alias`, `subcategoria`, `sucursal` (`'Pinamar'`, `'Leloir'` o `''`), `is_deleted`, `uuid`, `updated_at`, `categoria_updated_at`, `sucursal_updated_at`, `sync_status`.
 11. **`facturas_procesadas`**:
-    - `id`, `year`, `month`, `supplier`, `filename`, `filepath`, `total`, `cuit`, `cae`, `fecha`, `fecha_procesado`, `arca_match`, `arca_id`, `match_date`, `match_metodo`, `uuid`, `updated_at`, `sync_status`.
+    - `id`, `year`, `month`, `supplier`, `filename`, `filepath`, `total`, `cuit`, `cae`, `fecha`, `fecha_procesado`, `arca_match`, `arca_id`, `match_date`, `match_metodo`, `fiscal_ocr_json`, `uuid`, `updated_at`, `sync_status`.
 12. **`retiros_recaudacion`**:
     - `id`, `fecha`, `monto`, `medio_pago` ('Efectivo', 'MercadoPago', 'Banco'), `motivo`, `responsable`, `comentario`, `origen`, `uuid`, `updated_at`, `sync_status`.
 13. **`categorias_gastos`**:
@@ -158,6 +158,8 @@ La base de datos contiene **14 tablas relacionales**:
     - `id`, `fecha`, `proveedor`, `monto`, `motivo`, `categoria`, `subcategoria`, `sucursal` (`'Pinamar'`, `'Leloir'` o `''`), `metodo_pago`, `uuid` (UNIQUE), `updated_at`, `sync_status`. Gastos directos o pagos a proveedores en negro / fuera de ARCA que suman al costo total del período.
 15. **`configuraciones`**:
     - `clave` (TEXT PRIMARY KEY), `valor`.
+16. **`reglas_fiscales_proveedores`**:
+    - `id`, `cuit` (TEXT UNIQUE), `proveedor_nombre`, `reglas_json`, `notas`, `uuid` (UNIQUE), `updated_at`, `sync_status`, `is_deleted`.
 
 ---
 

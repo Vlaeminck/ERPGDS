@@ -76,18 +76,19 @@
 
         .nav-tabs-container {
             display: flex;
-            gap: 8px;
+            flex-wrap: wrap;
+            gap: 4px;
             border-bottom: 2px solid #e2e8f0;
             margin-bottom: 1.5rem;
             padding-bottom: 0;
-            overflow-x: auto;
+            overflow: visible;
         }
 
         .nav-tab-btn {
             background: none;
             border: none;
-            padding: 0.65rem 1.25rem;
-            font-size: 0.92rem;
+            padding: 0.6rem 0.92rem;
+            font-size: 0.86rem;
             font-weight: 700;
             color: #64748b;
             cursor: pointer;
@@ -96,8 +97,40 @@
             transition: all 0.2s ease;
             display: flex;
             align-items: center;
-            gap: 8px;
+            gap: 6px;
             white-space: nowrap;
+        }
+
+        /* Drawer lateral de Auditoría Fiscal */
+        .fiscal-drawer-backdrop {
+            position: fixed;
+            inset: 0;
+            background: rgba(15, 23, 42, 0.45);
+            backdrop-filter: blur(3px);
+            z-index: 9998;
+            display: none;
+            justify-content: flex-end;
+        }
+
+        .fiscal-drawer-panel {
+            background: #ffffff;
+            width: 100%;
+            max-width: 720px;
+            height: 100vh;
+            overflow-y: auto;
+            box-shadow: -12px 0 30px rgba(15, 23, 42, 0.16);
+            padding: 1.5rem 1.75rem;
+            box-sizing: border-box;
+            color: #0f172a;
+        }
+
+        .fiscal-audit-row {
+            cursor: pointer;
+            transition: background 0.12s ease;
+        }
+
+        .fiscal-audit-row:hover {
+            background-color: #eff6ff !important;
         }
 
         .nav-tab-btn:hover {
@@ -429,10 +462,13 @@
                 <i class="fa-solid fa-chart-pie"></i> Desglose por Método & Categoría
             </button>
             <button class="nav-tab-btn" onclick="switchTab('tab-dashboard')" id="btn-tab-dashboard">
-                <i class="fa-solid fa-chart-line"></i> 📊 Dashboard de Gastos
+                <i class="fa-solid fa-chart-line"></i> Dashboard de Gastos
+            </button>
+            <button class="nav-tab-btn" onclick="switchTab('tab-impositivo')" id="btn-tab-impositivo">
+                <i class="fa-solid fa-scale-balanced"></i> Apartado Impositivo
             </button>
             <button class="nav-tab-btn" onclick="switchTab('tab-alias')" id="btn-tab-alias">
-                <i class="fa-solid fa-tags"></i> ⚙️ Proveedores & Alias
+                <i class="fa-solid fa-tags"></i> Proveedores & Alias
             </button>
         </nav>
 
@@ -645,6 +681,16 @@
                         <div style="font-size: 1.45rem; font-weight: 800; color: #6d28d9;" id="metodo-val-tarjeta">$ 0</div>
                         <div style="font-size: 0.78rem; color: #581c87; font-weight: 600; margin-top: 4px;">Tarjetas corporativas</div>
                     </div>
+
+                    <!-- Cheque -->
+                    <div style="background: #ecfeff; border: 1px solid #a5f3fc; border-radius: 12px; padding: 1.2rem;">
+                        <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px;">
+                            <span style="font-weight: 800; color: #0e7490; font-size: 0.95rem;">🧾 Cheque</span>
+                            <i class="fa-solid fa-money-check-dollar" style="color: #0891b2; font-size: 1.2rem;"></i>
+                        </div>
+                        <div style="font-size: 1.45rem; font-weight: 800; color: #0e7490;" id="metodo-val-cheque">$ 0</div>
+                        <div id="metodo-cheque-pend-sub" style="font-size: 0.78rem; color: #155e75; font-weight: 600; margin-top: 4px;">Cheques con fecha de acreditación</div>
+                    </div>
                 </div>
 
                 <h3 style="font-size: 1.1rem; font-weight: 800; margin: 0 0 1rem;">Distribución de Gastos por Categoría</h3>
@@ -723,6 +769,7 @@
                             <option value="Galicia">🟧 Galicia</option>
                             <option value="Mercado Pago">🟦 Mercado Pago</option>
                             <option value="Tarjeta crédito">🟪 Tarjeta de Crédito</option>
+                            <option value="Cheque">🧾 Cheque</option>
                         </select>
                     </div>
 
@@ -790,7 +837,7 @@
                 <div class="chart-card">
                     <div class="chart-card-title">
                         <span><i class="fa-solid fa-wallet" style="color: var(--success-accent);"></i> Distribución por Método de Pago</span>
-                        <small style="color: #64748b; font-weight: 600;">Galicia, MP, Efectivo, Tarjeta</small>
+                        <small style="color: #64748b; font-weight: 600;">Galicia, MP, Efectivo, Tarjeta, Cheque</small>
                     </div>
                     <div style="height: 280px; position: relative;">
                         <canvas id="chart-metodo"></canvas>
@@ -975,7 +1022,209 @@
 
         </section>
 
-        <!-- TAB 5: CONFIGURACIÓN DE PROVEEDORES & ALIAS & CATEGORÍAS -->
+        <!-- TAB 5: APARTADO IMPOSITIVO (IVA, PERCEPCIONES & AUDITORÍA FISCAL) -->
+        <section id="tab-impositivo" class="tab-content" style="display: none;">
+
+            <!-- 1. Cabecera Ejecutiva, Acciones y Barra de Filtros Fiscales -->
+            <div class="glass-card" style="background: #ffffff; border: 1px solid #e2e8f0; border-radius: 14px; padding: 1.4rem 1.6rem; margin-bottom: 1.35rem; box-shadow: 0 1px 3px rgba(15, 23, 42, 0.03);">
+                <div style="display: flex; justify-content: space-between; align-items: flex-start; flex-wrap: wrap; gap: 1rem; margin-bottom: 1.15rem;">
+                    <div>
+                        <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap;">
+                            <span style="display: inline-flex; align-items: center; justify-content: center; width: 36px; height: 36px; border-radius: 9px; background: rgba(37, 99, 235, 0.1); color: #2563eb; font-size: 1.05rem;">
+                                <i class="fa-solid fa-scale-balanced"></i>
+                            </span>
+                            <h2 style="font-size: 1.22rem; font-weight: 800; color: #0f172a; margin: 0;">Apartado Impositivo &amp; Auditoría Fiscal</h2>
+                            <span id="imp-badge-periodo" style="background: #eff6ff; color: #1d4ed8; border: 1px solid #bfdbfe; font-size: 0.76rem; font-weight: 700; padding: 3px 10px; border-radius: 999px;">Período Actual</span>
+                            <span id="imp-badge-cobertura" style="background: #f0fdf4; color: #15803d; border: 1px solid #bbf7d0; font-size: 0.76rem; font-weight: 700; padding: 3px 10px; border-radius: 999px;">0% OCR</span>
+                        </div>
+                        <p style="margin: 5px 0 0; font-size: 0.83rem; color: #64748b; font-weight: 500;">
+                            IVA Digital (alícuotas 0% a 27%), Percepciones recuperables (IVA / IIBB / Ganancias), Impuestos Internos, conciliación ARCA vs OCR y Libro IVA Compras.
+                        </p>
+                    </div>
+
+                    <!-- Acciones Impositivas -->
+                    <div style="display: flex; gap: 8px; flex-wrap: wrap; align-items: center;">
+                        <button type="button" class="btn btn-sm" onclick="triggerImportArcaImpositivo()" style="background: #eff6ff; color: #1d4ed8; border: 1px solid #bfdbfe; font-weight: 700; padding: 0.48rem 0.85rem; border-radius: 8px; cursor: pointer; display: inline-flex; align-items: center; gap: 6px;" title="Subir Excel (.xlsx) o CSV de Mis Comprobantes Recibidos de ARCA y correr cruce OCR">
+                            <i class="fa-solid fa-file-arrow-up"></i> Subir ARCA (.xlsx/.csv)
+                        </button>
+                        <input type="file" id="input-impositivo-arca" accept=".xlsx,.xls,.csv" style="display: none;" onchange="handleImportArcaImpositivo(event)">
+
+                        <button type="button" id="btn-imp-cruzar-ocr" class="btn btn-sm" onclick="runImpositivoCruzarOcr()" style="background: #f0fdfa; color: #0f766e; border: 1px solid #99f6e4; font-weight: 700; padding: 0.48rem 0.85rem; border-radius: 8px; cursor: pointer; display: inline-flex; align-items: center; gap: 6px;" title="Cruzar facturas procesadas por OCR y actualizar detalle desde CSV ARCA local">
+                            <i class="fa-solid fa-arrows-rotate"></i> Cruzar OCR / CSV
+                        </button>
+
+                        <button type="button" class="btn btn-sm" onclick="openModalFiscalReglas()" style="background: #faf5ff; color: #6d28d9; border: 1px solid #e9d5ff; font-weight: 700; padding: 0.48rem 0.85rem; border-radius: 8px; cursor: pointer; display: inline-flex; align-items: center; gap: 6px;" title="Configurar reglas de clasificación de Otros Tributos por CUIT proveedor">
+                            <i class="fa-solid fa-sliders"></i> Reglas CUIT (<span id="imp-reglas-count">0</span>)
+                        </button>
+
+                        <button type="button" class="btn btn-sm" onclick="openModalFiscalAsiento()" style="background: #f8fafc; color: #0f172a; border: 1px solid #cbd5e1; font-weight: 700; padding: 0.48rem 0.85rem; border-radius: 8px; cursor: pointer; display: inline-flex; align-items: center; gap: 6px;" title="Ver y copiar Asiento Contable Resumen cuadrado del período">
+                            <i class="fa-solid fa-book"></i> Asiento Contable
+                        </button>
+
+                        <button type="button" class="btn btn-sm" onclick="exportarImpositivoExcel()" style="background: #ecfdf5; color: #047857; border: 1px solid #a7f3d0; font-weight: 700; padding: 0.48rem 0.85rem; border-radius: 8px; cursor: pointer; display: inline-flex; align-items: center; gap: 6px;" title="Exportar Excel multi-pestaña: Resumen DDJJ, Libro IVA Compras, Detalle Percepciones e Inconsistencias">
+                            <i class="fa-solid fa-file-excel"></i> Exportar DDJJ
+                        </button>
+                    </div>
+                </div>
+
+                <!-- Barra de Filtros Fiscales -->
+                <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 10px; padding-top: 1rem; border-top: 1px solid #f1f5f9; align-items: end;">
+                    <div>
+                        <label style="font-size: 0.75rem; font-weight: 700; color: #475569; display: block; margin-bottom: 4px;">Tipo de Comprobante:</label>
+                        <select id="imp-filter-tipo" class="form-control" style="width: 100%; padding: 0.45rem 0.65rem; border-radius: 8px; border: 1px solid #cbd5e1; font-size: 0.84rem; font-weight: 700; color: #0f172a; background: #ffffff;" onchange="fetchImpositivoData()">
+                            <option value="all">-- Todos los Tipos --</option>
+                        </select>
+                    </div>
+                    <div>
+                        <label style="font-size: 0.75rem; font-weight: 700; color: #475569; display: block; margin-bottom: 4px;">Estado de Conciliación:</label>
+                        <select id="imp-filter-estado" class="form-control" style="width: 100%; padding: 0.45rem 0.65rem; border-radius: 8px; border: 1px solid #cbd5e1; font-size: 0.84rem; font-weight: 700; color: #0f172a; background: #ffffff;" onchange="fetchImpositivoData()">
+                            <option value="all">-- Todos los Estados --</option>
+                            <option value="con_ocr">🟢 Con OCR (Conciliado)</option>
+                            <option value="solo_arca">⚪ Solo ARCA</option>
+                            <option value="con_alertas">🔴 Con Alertas / Revisar</option>
+                            <option value="pendiente_otros">🟠 Otros Tributos Pendientes</option>
+                        </select>
+                    </div>
+                    <div>
+                        <label style="font-size: 0.75rem; font-weight: 700; color: #475569; display: block; margin-bottom: 4px;">Buscar Emisor / CUIT / Nro:</label>
+                        <input type="text" id="imp-search-input" class="form-control" placeholder="Razón social, alias, CUIT, CAE..." style="width: 100%; padding: 0.45rem 0.7rem; border-radius: 8px; border: 1px solid #cbd5e1; font-size: 0.84rem; font-weight: 600; color: #0f172a; box-sizing: border-box;" oninput="debounceImpositivoSearch()">
+                    </div>
+                    <div style="display: flex; gap: 8px; align-items: center;">
+                        <button type="button" class="btn btn-sm" onclick="resetImpositivoFilters()" style="background: #f1f5f9; color: #334155; border: 1px solid #cbd5e1; font-weight: 700; padding: 0.48rem 0.85rem; border-radius: 8px; cursor: pointer;">
+                            <i class="fa-solid fa-rotate-left"></i> Limpiar
+                        </button>
+                    </div>
+                </div>
+            </div>
+
+            <!-- 2. Cards de KPIs Fiscales (Resumen Ejecutivo) -->
+            <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 1rem; margin-bottom: 1.35rem;">
+                <!-- KPI 1: Crédito Fiscal IVA Total -->
+                <div class="kpi-card" style="border-left: 4px solid #2563eb;">
+                    <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 4px;">
+                        <span class="kpi-title" style="margin: 0;">Crédito Fiscal IVA Total</span>
+                        <i class="fa-solid fa-percent" style="color: #2563eb;"></i>
+                    </div>
+                    <div class="kpi-value" id="imp-kpi-iva-total" style="color: #1d4ed8; font-size: 1.55rem;">$ 0</div>
+                    <div id="imp-kpi-iva-breakdown" style="display: flex; flex-wrap: wrap; gap: 5px; margin-top: 8px; font-size: 0.72rem; font-weight: 700; color: #334155;">
+                        <span style="background: #eff6ff; border: 1px solid #bfdbfe; color: #1e40af; padding: 2px 6px; border-radius: 5px;">21%: $ 0</span>
+                        <span style="background: #f0f9ff; border: 1px solid #bae6fd; color: #0369a1; padding: 2px 6px; border-radius: 5px;">10,5%: $ 0</span>
+                        <span style="background: #f5f3ff; border: 1px solid #ddd6fe; color: #6d28d9; padding: 2px 6px; border-radius: 5px;">27%: $ 0</span>
+                    </div>
+                </div>
+
+                <!-- KPI 2: Percepciones Recuperables -->
+                <div class="kpi-card" style="border-left: 4px solid #059669;">
+                    <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 4px;">
+                        <span class="kpi-title" style="margin: 0;">Percepciones Recuperables</span>
+                        <i class="fa-solid fa-piggy-bank" style="color: #059669;"></i>
+                    </div>
+                    <div class="kpi-value" id="imp-kpi-percep-total" style="color: #047857; font-size: 1.55rem;">$ 0</div>
+                    <div id="imp-kpi-percep-breakdown" style="font-size: 0.74rem; font-weight: 600; color: #475569; margin-top: 6px; line-height: 1.45;">
+                        IVA: $ 0 · IIBB: $ 0 · Gan.: $ 0
+                    </div>
+                    <div id="imp-kpi-otros-pend-pill" style="display: none; margin-top: 6px;"></div>
+                </div>
+
+                <!-- KPI 3: Costo Neto Deducible -->
+                <div class="kpi-card" style="border-left: 4px solid #4f46e5;">
+                    <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 4px;">
+                        <span class="kpi-title" style="margin: 0;">Costo Neto Deducible</span>
+                        <i class="fa-solid fa-layer-group" style="color: #4f46e5;"></i>
+                    </div>
+                    <div class="kpi-value" id="imp-kpi-costo-neto" style="color: #0f172a; font-size: 1.55rem;">$ 0</div>
+                    <div id="imp-kpi-costo-breakdown" style="font-size: 0.74rem; font-weight: 600; color: #475569; margin-top: 6px; line-height: 1.45;">
+                        Gravado: $ 0 · Exento/NG: $ 0 · B/C: $ 0
+                    </div>
+                </div>
+
+                <!-- KPI 4: Total Facturado Bruto & Conciliación -->
+                <div class="kpi-card" style="border-left: 4px solid #0f172a;">
+                    <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 4px;">
+                        <span class="kpi-title" style="margin: 0;">Total Facturado Bruto</span>
+                        <span id="imp-kpi-alertas-badge" style="font-size: 0.72rem; font-weight: 800; padding: 2px 7px; border-radius: 999px; background: #f1f5f9; color: #475569;">0 alertas</span>
+                    </div>
+                    <div class="kpi-value" id="imp-kpi-bruto" style="color: #0f172a; font-size: 1.55rem;">$ 0</div>
+                    <div id="imp-kpi-neto-sub" style="font-size: 0.75rem; font-weight: 700; color: #475569; margin-top: 4px;">
+                        Neto c/ NC: $ 0 (0 NC)
+                    </div>
+                    <div style="margin-top: 6px;">
+                        <div style="display: flex; justify-content: space-between; font-size: 0.71rem; font-weight: 700; color: #475569; margin-bottom: 3px;">
+                            <span>Conciliación OCR</span>
+                            <span id="imp-kpi-ocr-pct">0% (0/0)</span>
+                        </div>
+                        <div style="height: 5px; background: #e2e8f0; border-radius: 999px; overflow: hidden;">
+                            <div id="imp-kpi-ocr-bar" style="height: 100%; width: 0%; background: #10b981; border-radius: 999px; transition: width 0.4s ease;"></div>
+                        </div>
+                    </div>
+                </div>
+            </div>
+
+            <!-- 3. Gráficos Analíticos Impositivos -->
+            <div class="dashboard-grid" style="margin-bottom: 1.35rem;">
+                <div class="chart-card">
+                    <div class="chart-card-title">
+                        <span><i class="fa-solid fa-chart-pie" style="color: #2563eb;"></i> Distribución de Carga Fiscal por Alícuota y Tributo</span>
+                        <small style="color: #64748b; font-weight: 600;">Costo puro vs. Crédito recuperable</small>
+                    </div>
+                    <div style="height: 270px; position: relative;">
+                        <canvas id="chart-imp-carga-fiscal"></canvas>
+                    </div>
+                </div>
+
+                <div class="chart-card">
+                    <div class="chart-card-title">
+                        <span><i class="fa-solid fa-ranking-star" style="color: #059669;"></i> Top Proveedores por Crédito Fiscal &amp; Percepciones</span>
+                        <small style="color: #64748b; font-weight: 600;">IVA + Percepciones + Pendiente</small>
+                    </div>
+                    <div style="height: 270px; position: relative;">
+                        <canvas id="chart-imp-top-proveedores"></canvas>
+                    </div>
+                </div>
+            </div>
+
+            <!-- 4. Tabla Maestra de Auditoría Fiscal (Interactive Data Grid) -->
+            <div class="glass-card" style="background: #ffffff; border: 1px solid #e2e8f0; border-radius: 14px; padding: 1.4rem; box-shadow: 0 1px 3px rgba(15, 23, 42, 0.03);">
+                <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; margin-bottom: 1rem;">
+                    <div>
+                        <h3 style="margin: 0; font-size: 1.08rem; font-weight: 800; color: #0f172a; display: flex; align-items: center; gap: 8px;">
+                            <i class="fa-solid fa-table-list" style="color: #2563eb;"></i> Tabla Maestra de Auditoría Fiscal (Libro IVA Compras)
+                            <span id="imp-grid-count-badge" style="background: #e0e7ff; color: #3730a3; font-size: 0.76rem; font-weight: 700; padding: 2px 9px; border-radius: 999px;">0 comprobantes</span>
+                        </h3>
+                        <p style="margin: 3px 0 0; font-size: 0.78rem; color: #64748b; font-weight: 500;">
+                            Hacé clic en cualquier comprobante para abrir la auditoría lateral (ARCA vs. OCR) y clasificar <strong>Otros Tributos</strong>. Las Notas de Crédito aplican signo negativo (-1) automáticamente.
+                        </p>
+                    </div>
+                </div>
+
+                <div style="max-height: 540px; overflow: auto; border: 1px solid #e2e8f0; border-radius: 10px;">
+                    <table class="data-table" style="width: 100%; border-collapse: collapse;">
+                        <thead style="position: sticky; top: 0; background: #f1f5f9; z-index: 5;">
+                            <tr>
+                                <th style="cursor: pointer;" onclick="sortImpositivoTable('fecha_emision')">Fecha <i class="fa-solid fa-sort"></i></th>
+                                <th style="cursor: pointer;" onclick="sortImpositivoTable('tipo_label')">Tipo / Nro <i class="fa-solid fa-sort"></i></th>
+                                <th style="cursor: pointer;" onclick="sortImpositivoTable('display_name')">Emisor / CUIT <i class="fa-solid fa-sort"></i></th>
+                                <th style="text-align: right; cursor: pointer;" onclick="sortImpositivoTable('neto_gravado_total')">Neto Grav. / Costo <i class="fa-solid fa-sort"></i></th>
+                                <th style="text-align: right; cursor: pointer;" onclick="sortImpositivoTable('total_iva')">IVA (Alícuotas) <i class="fa-solid fa-sort"></i></th>
+                                <th style="text-align: right; cursor: pointer;" onclick="sortImpositivoTable('percep_recuperables')">Percep. Recup. <i class="fa-solid fa-sort"></i></th>
+                                <th style="text-align: right; cursor: pointer;" onclick="sortImpositivoTable('otros_tributos')">Imp. Int. / Pend. <i class="fa-solid fa-sort"></i></th>
+                                <th style="text-align: right; cursor: pointer;" onclick="sortImpositivoTable('imp_total')">Imp. Total <i class="fa-solid fa-sort"></i></th>
+                                <th style="text-align: center;">Estado Auditoría</th>
+                            </tr>
+                        </thead>
+                        <tbody id="tbl-impositivo-body">
+                            <tr>
+                                <td colspan="9" style="text-align: center; padding: 2.2rem; color: #64748b; font-weight: 600;">
+                                    <i class="fa-solid fa-spinner fa-spin"></i> Cargando auditoría impositiva...
+                                </td>
+                            </tr>
+                        </tbody>
+                    </table>
+                </div>
+            </div>
+        </section>
+
+        <!-- TAB 6: CONFIGURACIÓN DE PROVEEDORES & ALIAS & CATEGORÍAS -->
         <section id="tab-alias" class="tab-content" style="display: none;">
             <!-- Panel Gestor de Categorías y Subcategorías -->
             <div class="glass-card" style="background: #ffffff; border: 1px solid #e2e8f0; border-radius: 12px; padding: 1.25rem; margin-bottom: 1.5rem; box-shadow: 0 1px 3px rgba(0,0,0,0.02);">
@@ -1107,12 +1356,22 @@
                     <label style="font-size: 0.82rem; font-weight: 700; color: #0f172a; display: block; margin-bottom: 5px;">
                         <i class="fa-solid fa-wallet" style="color: var(--success-accent);"></i> Método de Pago <span style="color: var(--danger-accent);">*</span>:
                     </label>
-                    <select id="modal-pago-metodo" class="form-control" style="width: 100%; padding: 0.6rem; border-radius: 8px; border: 1px solid #cbd5e1; font-weight: 700; font-size: 0.92rem;" required>
+                    <select id="modal-pago-metodo" class="form-control" style="width: 100%; padding: 0.6rem; border-radius: 8px; border: 1px solid #cbd5e1; font-weight: 700; font-size: 0.92rem;" required onchange="onSinglePagoMethodChange()">
                         <option value="Galicia">🟧 Banco Galicia</option>
                         <option value="Mercado Pago">🟦 Mercado Pago</option>
                         <option value="Efectivo">🟩 Efectivo / Caja Chica</option>
                         <option value="Tarjeta crédito">🟪 Tarjeta de Crédito</option>
+                        <option value="Cheque">🧾 Cheque</option>
                     </select>
+
+                    <!-- Paso extra obligatorio para Cheque: Fecha de Acreditación al proveedor -->
+                    <div id="modal-pago-single-cheque-step" style="display: none; margin-top: 0.75rem; background: #ecfeff; border: 1.5px solid #67e8f9; border-radius: 10px; padding: 0.75rem 0.9rem;">
+                        <label style="font-size: 0.8rem; font-weight: 800; color: #0e7490; display: block; margin-bottom: 5px;">
+                            <i class="fa-solid fa-money-check-dollar"></i> Paso extra — Fecha de Acreditación al proveedor <span style="color: #dc2626;">*</span>:
+                        </label>
+                        <input type="date" id="modal-pago-single-fecha-acred" class="form-control" style="width: 100%; padding: 0.5rem 0.6rem; border-radius: 8px; border: 1px solid #67e8f9; font-weight: 700; color: #0f172a; background: #ffffff; box-sizing: border-box;">
+                        <small style="font-size: 0.72rem; color: #155e75; font-weight: 600; display: block; margin-top: 4px;">Indique la fecha de vencimiento/acreditación del cheque en la cuenta del proveedor.</small>
+                    </div>
                 </div>
 
                 <!-- 3. Fecha de Pago -->
@@ -1203,6 +1462,213 @@
                     </button>
                 </div>
             </form>
+        </div>
+    </div>
+
+    <!-- Drawer Lateral: Auditoría Fiscal ARCA vs OCR + Imputación Manual de Otros Tributos -->
+    <div id="fiscal-audit-drawer" class="fiscal-drawer-backdrop" onclick="if(event.target===this) closeFiscalAuditDrawer()">
+        <div class="fiscal-drawer-panel">
+            <div style="display: flex; justify-content: space-between; align-items: flex-start; gap: 10px; padding-bottom: 1rem; border-bottom: 1px solid #e2e8f0; margin-bottom: 1rem;">
+                <div>
+                    <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
+                        <h3 id="drawer-fiscal-title" style="margin: 0; font-size: 1.15rem; font-weight: 800; color: #0f172a;">Auditoría de Comprobante</h3>
+                        <span id="drawer-fiscal-badge" style="font-size: 0.74rem; font-weight: 800; padding: 2px 8px; border-radius: 999px;"></span>
+                    </div>
+                    <div id="drawer-fiscal-subtitle" style="font-size: 0.8rem; color: #475569; font-weight: 600; margin-top: 4px;"></div>
+                </div>
+                <button type="button" onclick="closeFiscalAuditDrawer()" style="background: #f1f5f9; border: 1px solid #cbd5e1; border-radius: 8px; width: 34px; height: 34px; font-size: 1.2rem; cursor: pointer; color: #334155;">&times;</button>
+            </div>
+
+            <!-- Alertas y Conciliación Matemática -->
+            <div id="drawer-fiscal-alerts" style="margin-bottom: 1rem;"></div>
+
+            <!-- Comparativa Lado a Lado: ARCA vs OCR -->
+            <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 1rem; margin-bottom: 1.25rem;">
+                <div style="background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 10px; padding: 1rem;">
+                    <div style="font-size: 0.78rem; font-weight: 800; text-transform: uppercase; color: #1e40af; margin-bottom: 0.65rem; display: flex; align-items: center; gap: 6px;">
+                        <i class="fa-solid fa-landmark"></i> Datos Oficiales ARCA
+                    </div>
+                    <div id="drawer-arca-details" style="font-size: 0.82rem; color: #0f172a;"></div>
+                </div>
+
+                <div style="background: #f0fdfa; border: 1px solid #99f6e4; border-radius: 10px; padding: 1rem;">
+                    <div style="font-size: 0.78rem; font-weight: 800; text-transform: uppercase; color: #0f766e; margin-bottom: 0.65rem; display: flex; align-items: center; gap: 6px;">
+                        <i class="fa-solid fa-file-pdf"></i> Datos Extraídos por OCR
+                    </div>
+                    <div id="drawer-ocr-details" style="font-size: 0.82rem; color: #0f172a;"></div>
+                </div>
+            </div>
+
+            <!-- Editor Manual de Otros Tributos -->
+            <div style="background: #ffffff; border: 1.5px solid #cbd5e1; border-radius: 12px; padding: 1.15rem;">
+                <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; margin-bottom: 0.85rem;">
+                    <div>
+                        <h4 style="margin: 0; font-size: 0.96rem; font-weight: 800; color: #0f172a;">
+                            <i class="fa-solid fa-pen-to-square" style="color: #2563eb;"></i> Imputación de "Otros Tributos" (Recuperable vs. Costo)
+                        </h4>
+                        <small id="drawer-otros-target-label" style="color: #475569; font-weight: 600;">Otros Tributos ARCA a clasificar: $ 0</small>
+                    </div>
+                    <button type="button" onclick="openRuleModalForCurrentDrawer()" style="background: #faf5ff; color: #6d28d9; border: 1px solid #e9d5ff; border-radius: 7px; padding: 4px 10px; font-size: 0.75rem; font-weight: 700; cursor: pointer;">
+                        <i class="fa-solid fa-sliders"></i> Crear regla para este CUIT
+                    </button>
+                </div>
+
+                <form id="form-drawer-otros-tributos" onsubmit="handleSaveDrawerOtrosTributos(event)">
+                    <input type="hidden" id="drawer-arca-id" value="">
+                    <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-bottom: 0.85rem;">
+                        <div>
+                            <label style="font-size: 0.77rem; font-weight: 700; color: #047857; display: block; margin-bottom: 4px;">Percepción IVA (Saldo a Favor)</label>
+                            <input type="number" step="0.01" min="0" id="drawer-percep-iva" class="form-control" style="width: 100%; padding: 0.48rem; border-radius: 8px; border: 1px solid #cbd5e1; font-weight: 700; color: #0f172a; box-sizing: border-box;" oninput="updateDrawerOtrosBalance()">
+                        </div>
+                        <div>
+                            <label style="font-size: 0.77rem; font-weight: 700; color: #047857; display: block; margin-bottom: 4px;">Percepción IIBB (Saldo a Favor)</label>
+                            <input type="number" step="0.01" min="0" id="drawer-percep-iibb" class="form-control" style="width: 100%; padding: 0.48rem; border-radius: 8px; border: 1px solid #cbd5e1; font-weight: 700; color: #0f172a; box-sizing: border-box;" oninput="updateDrawerOtrosBalance()">
+                        </div>
+                        <div>
+                            <label style="font-size: 0.77rem; font-weight: 700; color: #334155; display: block; margin-bottom: 4px;">Jurisdicción IIBB</label>
+                            <select id="drawer-iibb-jur" class="form-control" style="width: 100%; padding: 0.48rem; border-radius: 8px; border: 1px solid #cbd5e1; font-weight: 700; color: #0f172a; background: #ffffff;">
+                                <option value="ARBA (Bs. As.)">ARBA (Buenos Aires)</option>
+                                <option value="AGIP (CABA)">AGIP (CABA)</option>
+                                <option value="Convenio Multilateral">Convenio Multilateral</option>
+                                <option value="Santa Fe">Santa Fe</option>
+                                <option value="Córdoba">Córdoba</option>
+                                <option value="Mendoza">Mendoza</option>
+                                <option value="IIBB General">Otra / IIBB General</option>
+                            </select>
+                        </div>
+                        <div>
+                            <label style="font-size: 0.77rem; font-weight: 700; color: #047857; display: block; margin-bottom: 4px;">Percepción Ganancias (Pago a Cta.)</label>
+                            <input type="number" step="0.01" min="0" id="drawer-percep-gan" class="form-control" style="width: 100%; padding: 0.48rem; border-radius: 8px; border: 1px solid #cbd5e1; font-weight: 700; color: #0f172a; box-sizing: border-box;" oninput="updateDrawerOtrosBalance()">
+                        </div>
+                        <div style="grid-column: 1 / -1;">
+                            <label style="font-size: 0.77rem; font-weight: 700; color: #b45309; display: block; margin-bottom: 4px;">Impuestos Internos / Tasas / ICL (Costo No Recuperable)</label>
+                            <input type="number" step="0.01" min="0" id="drawer-imp-internos" class="form-control" style="width: 100%; padding: 0.48rem; border-radius: 8px; border: 1px solid #cbd5e1; font-weight: 700; color: #0f172a; box-sizing: border-box;" oninput="updateDrawerOtrosBalance()">
+                        </div>
+                        <div style="grid-column: 1 / -1;">
+                            <label style="font-size: 0.77rem; font-weight: 700; color: #475569; display: block; margin-bottom: 4px;">Notas de Auditoría (opcional)</label>
+                            <input type="text" id="drawer-otros-notas" class="form-control" placeholder="Ej: Verificado contra PDF, RG 2408 + Percep ARBA 3,5%" style="width: 100%; padding: 0.48rem; border-radius: 8px; border: 1px solid #cbd5e1; font-weight: 600; color: #0f172a; box-sizing: border-box;">
+                        </div>
+                    </div>
+
+                    <div id="drawer-otros-balance" style="padding: 0.6rem 0.85rem; border-radius: 8px; background: #f8fafc; border: 1px solid #e2e8f0; font-size: 0.8rem; font-weight: 700; color: #0f172a; margin-bottom: 1rem; display: flex; justify-content: space-between; align-items: center;">
+                        <span>Imputado: $ 0</span>
+                        <span>Pendiente: $ 0</span>
+                    </div>
+
+                    <div style="display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap;">
+                        <button type="button" onclick="handleResetDrawerOtrosTributos()" style="background: #f1f5f9; color: #475569; border: 1px solid #cbd5e1; border-radius: 8px; padding: 0.55rem 0.9rem; font-weight: 700; font-size: 0.82rem; cursor: pointer;">
+                            <i class="fa-solid fa-rotate-left"></i> Usar automático (OCR / Regla)
+                        </button>
+                        <button type="submit" id="btn-save-drawer-otros" style="background: #2563eb; color: #ffffff; border: none; border-radius: 8px; padding: 0.55rem 1.2rem; font-weight: 700; font-size: 0.86rem; cursor: pointer;">
+                            <i class="fa-solid fa-floppy-disk"></i> Guardar Imputación
+                        </button>
+                    </div>
+                </form>
+            </div>
+        </div>
+    </div>
+
+    <!-- Modal: Reglas Fiscales por CUIT Proveedor (Nivel 2) -->
+    <div id="modal-fiscal-reglas" class="auth-overlay" style="display: none;" onclick="if(event.target===this) closeModalFiscalReglas()">
+        <div class="auth-card" style="max-width: 740px; max-height: 90vh; overflow-y: auto; text-align: left; padding: 1.65rem;">
+            <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 0.85rem;">
+                <div>
+                    <h3 style="margin: 0; font-size: 1.12rem; font-weight: 800; color: #0f172a;">
+                        <i class="fa-solid fa-sliders" style="color: #7c3aed;"></i> Reglas Fiscales por CUIT (Nivel 2 — Otros Tributos)
+                    </h3>
+                    <p style="margin: 3px 0 0; font-size: 0.8rem; color: #64748b;">
+                        Cuando un comprobante no tiene OCR ni edición manual, aplica automáticamente estas reglas para separar Percepciones Recuperables de Costo.
+                    </p>
+                </div>
+                <button type="button" onclick="closeModalFiscalReglas()" style="background: none; border: none; font-size: 1.35rem; cursor: pointer; color: #64748b;">&times;</button>
+            </div>
+
+            <form id="form-fiscal-regla" onsubmit="handleSaveFiscalRegla(event)" style="background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 10px; padding: 1rem; margin-bottom: 1.2rem;">
+                <div style="display: grid; grid-template-columns: 180px 1fr; gap: 10px; margin-bottom: 0.85rem;">
+                    <div>
+                        <label style="font-size: 0.76rem; font-weight: 700; color: #334155; display: block; margin-bottom: 3px;">CUIT Proveedor *</label>
+                        <input type="text" id="regla-cuit" class="form-control" placeholder="30708081112" required style="width: 100%; padding: 0.45rem 0.6rem; border-radius: 8px; border: 1px solid #cbd5e1; font-weight: 700; color: #0f172a; box-sizing: border-box;">
+                    </div>
+                    <div>
+                        <label style="font-size: 0.76rem; font-weight: 700; color: #334155; display: block; margin-bottom: 3px;">Razón Social / Referencia</label>
+                        <input type="text" id="regla-prov-nombre" class="form-control" placeholder="Ej: OLEIROS SA" style="width: 100%; padding: 0.45rem 0.6rem; border-radius: 8px; border: 1px solid #cbd5e1; font-weight: 600; color: #0f172a; box-sizing: border-box;">
+                    </div>
+                </div>
+
+                <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px;">
+                    <span style="font-size: 0.78rem; font-weight: 800; color: #0f172a;">Distribución / Alícuotas:</span>
+                    <button type="button" onclick="addFiscalRuleLine()" style="background: #eff6ff; color: #1d4ed8; border: 1px solid #bfdbfe; border-radius: 6px; padding: 3px 9px; font-size: 0.74rem; font-weight: 700; cursor: pointer;">
+                        <i class="fa-solid fa-plus"></i> Agregar componente
+                    </button>
+                </div>
+                <div id="regla-lines-container" style="display: flex; flex-direction: column; gap: 7px; margin-bottom: 0.8rem;"></div>
+
+                <div style="display: flex; gap: 10px; align-items: center; flex-wrap: wrap;">
+                    <input type="text" id="regla-notas" class="form-control" placeholder="Nota opcional (ej: Agente percepción ARBA 3,5%)" style="flex: 1; min-width: 200px; padding: 0.45rem 0.65rem; border-radius: 8px; border: 1px solid #cbd5e1; font-size: 0.82rem; font-weight: 600; color: #0f172a;">
+                    <button type="submit" style="background: #7c3aed; color: #ffffff; border: none; border-radius: 8px; padding: 0.5rem 1.1rem; font-weight: 700; font-size: 0.85rem; cursor: pointer;">
+                        <i class="fa-solid fa-check"></i> Guardar Regla
+                    </button>
+                </div>
+            </form>
+
+            <h4 style="margin: 0 0 8px; font-size: 0.9rem; font-weight: 800; color: #0f172a;">Reglas Activas</h4>
+            <div style="max-height: 280px; overflow-y: auto; border: 1px solid #e2e8f0; border-radius: 8px;">
+                <table class="data-table" style="width: 100%; border-collapse: collapse;">
+                    <thead>
+                        <tr>
+                            <th>CUIT</th>
+                            <th>Proveedor</th>
+                            <th>Reglas Aplicadas</th>
+                            <th style="text-align: center; width: 70px;">Acción</th>
+                        </tr>
+                    </thead>
+                    <tbody id="tbl-fiscal-reglas-body">
+                        <tr><td colspan="4" style="text-align: center; padding: 1.2rem; color: #64748b;">Sin reglas configuradas.</td></tr>
+                    </tbody>
+                </table>
+            </div>
+        </div>
+    </div>
+
+    <!-- Modal: Asiento Contable Resumen del Período -->
+    <div id="modal-fiscal-asiento" class="auth-overlay" style="display: none;" onclick="if(event.target===this) closeModalFiscalAsiento()">
+        <div class="auth-card" style="max-width: 760px; max-height: 90vh; overflow-y: auto; text-align: left; padding: 1.65rem;">
+            <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 0.85rem;">
+                <div>
+                    <h3 style="margin: 0; font-size: 1.12rem; font-weight: 800; color: #0f172a;">
+                        <i class="fa-solid fa-book" style="color: #2563eb;"></i> Asiento Contable Resumen de Compras
+                    </h3>
+                    <div id="asiento-subtitle" style="font-size: 0.8rem; color: #64748b; font-weight: 600; margin-top: 3px;"></div>
+                </div>
+                <button type="button" onclick="closeModalFiscalAsiento()" style="background: none; border: none; font-size: 1.35rem; cursor: pointer; color: #64748b;">&times;</button>
+            </div>
+
+            <div style="overflow-x: auto; border: 1px solid #e2e8f0; border-radius: 10px; margin-bottom: 1rem;">
+                <table class="data-table" style="width: 100%; border-collapse: collapse;">
+                    <thead>
+                        <tr>
+                            <th style="width: 90px;">Código</th>
+                            <th>Cuenta Contable</th>
+                            <th>Detalle</th>
+                            <th style="text-align: right; width: 140px;">DEBE</th>
+                            <th style="text-align: right; width: 140px;">HABER</th>
+                        </tr>
+                    </thead>
+                    <tbody id="tbl-fiscal-asiento-body"></tbody>
+                </table>
+            </div>
+
+            <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px;">
+                <span id="asiento-status-badge" style="font-size: 0.82rem; font-weight: 800; padding: 4px 10px; border-radius: 8px;"></span>
+                <div style="display: flex; gap: 8px;">
+                    <button type="button" onclick="copyAsientoContable()" style="background: #eff6ff; color: #1d4ed8; border: 1px solid #bfdbfe; border-radius: 8px; padding: 0.5rem 1rem; font-weight: 700; cursor: pointer;">
+                        <i class="fa-solid fa-copy"></i> Copiar para Excel / Contabilidad
+                    </button>
+                    <button type="button" onclick="closeModalFiscalAsiento()" style="background: #f1f5f9; color: #334155; border: 1px solid #cbd5e1; border-radius: 8px; padding: 0.5rem 1rem; font-weight: 700; cursor: pointer;">
+                        Cerrar
+                    </button>
+                </div>
+            </div>
         </div>
     </div>
 
