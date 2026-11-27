@@ -22,21 +22,23 @@ Los archivos procesados se organizan de forma jerárquica en el sistema de archi
 
 Toda la plataforma utiliza la base de datos **SQLite (`control_interno.db`)** como la **Única Fuente de Verdad** (*Single Source of Truth*), garantizando portabilidad, modo WAL de alta concurrencia y persistencia de datos tanto en equipos locales como en la nube.
 
-### Tablas de la Base de Datos (14 Tablas Relacionales):
+### Tablas de la Base de Datos (16 Tablas Relacionales):
 1. `recaudacion_diaria`: Conciliación diaria entre Maxirest, Nave, MercadoPago, Banco, efectivo y comensales (Cubiertos CUB).
 2. `estacionamiento_diario`: Arqueo diario de TicketControl vs cobros en efectivo y MercadoPago.
 3. `estacionamiento_gastos`: Control de gastos operativos fijos del sector estacionamiento.
 4. `caja_chica_movimientos`: Registro de egresos e ingresos de caja chica con categorías y responsables.
 5. `caja_chica_arqueo`: Arqueo físico de billetes ($20.000 a $20) y cálculo de diferencia de caja.
 6. `gastos_fijos`: Dashboard mensual de gastos estructurales y cálculo de rentabilidad neta.
-7. `arca_compras_csv`: Reportes y estado de comprobantes de "Mis Comprobantes Recibidos" de ARCA, notas de crédito y retroactivas.
+7. `arca_compras_csv`: Reportes y estado de comprobantes de "Mis Comprobantes Recibidos" de ARCA, notas de crédito, retroactivas, `fecha_acreditacion` para cheques y columnas fiscales granulares (IVA 0%–27%, No Gravado, Exentas y Otros Tributos).
 8. `arca_compras_snapshots`: Historial de estados previos a sincronizaciones e importaciones masivas.
-9. `proveedores_cuentas_pagar`: Seguimiento de facturas adeudadas y pagos a proveedores.
-10. `proveedores`: Catálogo central de proveedores, CUITs, categorías, subcategorías y nombres de fantasía (Alias).
-11. `facturas_procesadas`: Registro de facturas digitalizadas y comprobantes reconocidos por OCR.
+9. `proveedores_cuentas_pagar`: Seguimiento de facturas adeudadas y pagos a proveedores (incluye `fecha_acreditacion` para cheques).
+10. `proveedores`: Catálogo central de proveedores, CUITs, sucursal de entrega (`Pinamar`/`Leloir`), categorías, subcategorías y nombres de fantasía (Alias).
+11. `facturas_procesadas`: Registro de facturas digitalizadas, vínculo con ARCA y desglose impositivo OCR (`fiscal_ocr_json`).
 12. `retiros_recaudacion`: Salidas de dinero directas de los fondos recaudados (Efectivo, MP, Banco) con impacto contable.
 13. `categorias_gastos`: Estructura jerárquica de rubros y subcategorías de gastos sincronizada bidireccionalmente con la nube.
-14. `configuraciones`: Configuración del sistema (API Keys, CUIT empresa, credenciales ARCA, tours y preferencias).
+14. `pagos_no_registrados`: Gastos directos o pagos a proveedores fuera del circuito ARCA consolidados en los reportes del período (con sucursal).
+15. `configuraciones`: Configuración del sistema (API Keys, CUIT empresa, credenciales ARCA, tours y preferencias).
+16. `reglas_fiscales_proveedores`: Reglas Nivel 2 por CUIT proveedor para clasificar automáticamente `Otros Tributos` (Percepciones IVA/IIBB/Ganancias vs. Impuestos Internos), sincronizadas con Firebase.
 
 ---
 
@@ -45,7 +47,9 @@ Toda la plataforma utiliza la base de datos **SQLite (`control_interno.db`)** co
 1. 🌐 **Portal Cloud para Stakeholders & Directivos (`app_cloud.py`):**
    - Acceso web protegido mediante PIN seguro (`STAKEHOLDER_PIN = '2203'`).
    - **Sincronización Automática con Firebase al Ingresar:** Al acceder al portal, se realiza una verificación liviana de deltas en segundo plano contra el documento testigo de Firestore, sin requerir presionar el botón manual.
-   - **Registro de Pagos Categorizados:** Asignación obligatoria de Categoría de Pago (*Pinamar, Leloir, Socios*) y Método de Pago (*Galicia, Mercado Pago, Efectivo, Tarjeta crédito*).
+   - **Registro de Pagos Categorizados & Cheque Diferido:** Asignación obligatoria de Categoría de Pago (*Pinamar, Leloir, Socios*) y Método de Pago (*Galicia, Mercado Pago, Efectivo, Tarjeta crédito, Cheque*). Al pagar con **Cheque**, el sistema exige un paso extra obligatorio: **Fecha de Acreditación al proveedor** (`Acred. DD/MM/YYYY`).
+   - **Sucursal por Proveedor y Filtro Global:** Asigna sucursal de entrega (*Pinamar / Leloir*) a cada proveedor, habilita filtros por Sucursal/Categoría/Subcategoría en Proveedores y filtro global por sucursal en el portal.
+   - **Apartado Impositivo & Auditoría Fiscal (`fiscal_engine.py`):** Ingesta ARCA `.xlsx`/`.csv`, Notas de Crédito en `-1` automático, alícuotas IVA 0%–27%, comprobantes B/C a costo directo, desglose de `Otros Tributos` (Manual → OCR → Reglas CUIT → Pendiente), conciliación matemática `±$0,05`, Guía Rápida/Wiki integrada, Asiento Contable Resumen cuadrado y exportación Excel **Exportar DDJJ** en 4 hojas (`Resumen DDJJ`, `Libro IVA Compras`, `Detalle Percepciones`, `Inconsistencias`).
    - Exportación e importación directa a planillas Excel (`.xlsx`) mediante `openpyxl`.
 
 2. 🏢 **Gestor de Alias & Rubros de Proveedores:**

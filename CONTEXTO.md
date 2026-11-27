@@ -32,7 +32,7 @@ Este documento sirve como **Guía Completa de Contexto Técnico** para desarroll
    - Acceso seguro mediante PIN configurable (`STAKEHOLDER_PIN = '2203'`).
    - **Sincronización Automática con Firebase al Ingresar**: Al entrar al portal, se ejecuta una sincronización de deltas liviana en segundo plano contra el documento testigo, sin descargar colecciones completas ni requerir pulsar el botón manual.
    - **Modo Privacidad**: Opción de ocultar montos y totales con asteriscos (`$ ***.***`) para visualización discreta en público.
-   - Consulta y control de compras ARCA, estado de pagos y asignación obligatoria de categoría de pago (*Pinamar, Leloir, Socios*) y método (*Galicia, Mercado Pago, Efectivo, Tarjeta crédito*).
+   - Consulta y control de compras ARCA, estado de pagos, **filtro global por Sucursal** (*Todas / Pinamar / Leloir*) y asignación obligatoria de categoría de pago (*Pinamar, Leloir, Socios*) y método (*Galicia, Mercado Pago, Efectivo, Tarjeta crédito, Cheque con Fecha de Acreditación al proveedor obligatoria*).
    - Dashboard analítico con evolución mensual, métodos de pago, top proveedores y distribución por rubros.
 8. **Gestor de Categorías & Subcategorías de Gastos (Rubros)**:
    - Árbol jerárquico de categorías y subcategorías (ej: *Carnes > Vacuno, Limpieza > Químicos*).
@@ -60,6 +60,10 @@ Este documento sirve como **Guía Completa de Contexto Técnico** para desarroll
     - **Caché de Verificación de Escáner (TTL 300s)**: `scanner_helper.py` valida la IP del escáner en caché en memoria para evitar latencias de 2s previas a cada escaneo, con auto-recuperación de IP si cambia por DHCP.
     - **Conciliación $O(1)$ con ARCA**: `reconciliar_facturas_con_arca(factura_id)` reconcilia únicamente la factura recién insertada (< 5ms) en lugar de recorrer toda la base histórica.
     - **Sincronización Total de Interfaz SPA**: Tras completar el escaneo, la interfaz cliente (`static/js/main.js`) refresca automáticamente el historial, estado, facturas procesadas, compras ARCA y dashboard sin necesidad de recargar la página (F5).
+14. **Sucursales por Proveedor, Cheque con Fecha de Acreditación & Apartado Impositivo (`fiscal_engine.py`)**:
+    - **Sucursales por Proveedor & Filtro Global**: Asignación de sucursal (`Pinamar`/`Leloir`) en *Proveedores & Alias* con filtros combinados y selector global en la barra superior del Portal Directivo.
+    - **Cheque Diferido**: Disponible como método de pago con paso extra obligatorio **Fecha de Acreditación al proveedor** (`fecha_acreditacion`), validado en frontend y backend (`400` si falta) y reflejado en badges, Desglose, Dashboard y Excel.
+    - **Apartado Impositivo & Auditoría Fiscal**: Ingesta ARCA `.xlsx`/`.csv`, NC en `-1`, alícuotas IVA 0%–27%, comprobantes B/C sin crédito IVA, desglose de `Otros Tributos` (Manual → OCR → Reglas CUIT → Pendiente), conciliación matemática `±$0,05`, Guía Rápida/Wiki integrada, Asiento Contable Resumen cuadrado y exportación Excel **Exportar DDJJ** en 4 hojas.
 
 ---
 
@@ -92,7 +96,8 @@ Este documento sirve como **Guía Completa de Contexto Técnico** para desarroll
 ERPGDS/
 ├── app.py                     # Servidor Flask principal (Desktop / Local)
 ├── app_cloud.py               # Servidor Flask optimizado para Cloud / Portal Stakeholders
-├── db_manager.py              # Administrador de SQLite (Esquema de 14 tablas, conexión WAL y migraciones)
+├── db_manager.py              # Administrador de SQLite (Esquema de 16 tablas, conexión WAL y migraciones)
+├── fiscal_engine.py           # Motor impositivo argentino (Parser ARCA, IVA 0%-27%, NC -1, OCR, Reglas CUIT, DDJJ Excel)
 ├── firebase_sync.py           # Motor de sincronización bidireccional en tiempo real con Firestore
 ├── processor.py               # Motor OCR, parsing de facturas, OCR Gemini y organización
 ├── arca_bot.py                # Bot Selenium para automatización del portal ARCA (AFIP)
@@ -126,7 +131,7 @@ ERPGDS/
 
 ## 🗄️ 4. Esquema Completo de Base de Datos (`control_interno.db`)
 
-La base de datos contiene **14 tablas relacionales**:
+La base de datos contiene **16 tablas relacionales**:
 
 1. **`recaudacion_diaria`**:
    - `id`, `fecha` (TEXT UNIQUE), `dia_nombre`, `efectivo_cub`, `cubiertos` (INTEGER), `nave_real`, `nave_maxi`, `diff_nave`, `efectivo_real`, `efectivo_maxi`, `diff_efectivo`, `py_real`, `py_maxi`, `diff_py`, `mp_real`, `mp_maxi`, `diff_mp`, `banco_real`, `banco_maxi`, `diff_banco`, `total_diario`, `diferencia_total`, `proyeccion_recaudacion`, `comentario`, `diff_proyeccion`, `lotes_json`, `es_feriado`, `uuid`, `updated_at`, `sync_status`.

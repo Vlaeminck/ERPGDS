@@ -1064,6 +1064,10 @@
                         <button type="button" class="btn btn-sm" onclick="exportarImpositivoExcel()" style="background: #ecfdf5; color: #047857; border: 1px solid #a7f3d0; font-weight: 700; padding: 0.48rem 0.85rem; border-radius: 8px; cursor: pointer; display: inline-flex; align-items: center; gap: 6px;" title="Exportar Excel multi-pestaña: Resumen DDJJ, Libro IVA Compras, Detalle Percepciones e Inconsistencias">
                             <i class="fa-solid fa-file-excel"></i> Exportar DDJJ
                         </button>
+
+                        <button type="button" class="btn btn-sm" onclick="openModalFiscalWiki()" style="background: #f1f5f9; color: #1e293b; border: 1px solid #cbd5e1; font-weight: 700; padding: 0.48rem 0.85rem; border-radius: 8px; cursor: pointer; display: inline-flex; align-items: center; gap: 6px;" title="Abrir Guía Rápida / Wiki de ayuda del Apartado Impositivo">
+                            <i class="fa-solid fa-circle-question" style="color: #2563eb;"></i> Ayuda
+                        </button>
                     </div>
                 </div>
 
@@ -1668,6 +1672,123 @@
                         Cerrar
                     </button>
                 </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- Modal: Guía Rápida / Wiki del Apartado Impositivo -->
+    <div id="modal-fiscal-wiki" class="auth-overlay" style="display: none;" onclick="if(event.target===this) closeModalFiscalWiki()">
+        <div class="auth-card" style="max-width: 840px; max-height: 90vh; overflow-y: auto; text-align: left; padding: 1.75rem; color: #0f172a;">
+            <div style="display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; padding-bottom: 0.9rem; border-bottom: 1px solid #e2e8f0; margin-bottom: 1.15rem;">
+                <div>
+                    <div style="display: flex; align-items: center; gap: 9px;">
+                        <span style="display: inline-flex; align-items: center; justify-content: center; width: 34px; height: 34px; border-radius: 9px; background: #eff6ff; color: #2563eb; border: 1px solid #bfdbfe;">
+                            <i class="fa-solid fa-book-open"></i>
+                        </span>
+                        <h3 style="margin: 0; font-size: 1.16rem; font-weight: 800; color: #0f172a;">Guía Rápida — Apartado Impositivo &amp; Auditoría Fiscal</h3>
+                    </div>
+                    <p style="margin: 5px 0 0; font-size: 0.82rem; color: #475569; font-weight: 500;">
+                        Cómo leer cada indicador, alerta, estado de conciliación y botón de exportación para preparar tu cierre mensual de IVA e Ingresos Brutos.
+                    </p>
+                </div>
+                <button type="button" onclick="closeModalFiscalWiki()" style="background: #f1f5f9; border: 1px solid #cbd5e1; border-radius: 8px; width: 34px; height: 34px; font-size: 1.2rem; cursor: pointer; color: #334155;">&times;</button>
+            </div>
+
+            <!-- 1. Indicadores y Alertas -->
+            <h4 style="margin: 0 0 0.65rem; font-size: 0.92rem; font-weight: 800; color: #1e293b; display: flex; align-items: center; gap: 6px;">
+                <i class="fa-solid fa-chart-column" style="color: #2563eb;"></i> 1. Qué significan los indicadores y alertas
+            </h4>
+            <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 0.85rem; margin-bottom: 1.25rem;">
+                <div style="background: #fffbeb; border: 1px solid #fde68a; border-radius: 10px; padding: 0.9rem 1rem;">
+                    <div style="font-weight: 800; font-size: 0.84rem; color: #92400e; margin-bottom: 4px;">
+                        <i class="fa-solid fa-triangle-exclamation"></i> &ldquo;$ ... sin clasificar (X comp.)&rdquo;
+                    </div>
+                    <p style="margin: 0; font-size: 0.79rem; color: #334155; line-height: 1.48; font-weight: 500;">
+                        ARCA agrupa percepciones e impuestos internos en una sola columna genérica llamada <strong>Otros Tributos</strong> sin indicar si son saldo a favor (Percep. IVA / IIBB / Ganancias) o costo no recuperable (Impuestos Internos). Por seguridad contable, ese monto queda apartado hasta clasificarlo por <strong>OCR</strong>, <strong>Regla CUIT</strong> o edición manual. Hacé clic en el cartel amarillo para filtrar directo esos comprobantes.
+                    </p>
+                </div>
+
+                <div style="background: #fef2f2; border: 1px solid #fecaca; border-radius: 10px; padding: 0.9rem 1rem;">
+                    <div style="font-weight: 800; font-size: 0.84rem; color: #b91c1c; margin-bottom: 4px;">
+                        <i class="fa-solid fa-bell"></i> Badge &ldquo;X alertas&rdquo;
+                    </div>
+                    <p style="margin: 0; font-size: 0.79rem; color: #334155; line-height: 1.48; font-weight: 500;">
+                        Cuenta los comprobantes con algún punto a revisar: incluye avisos <strong>naranjas</strong> (Otros Tributos sin clasificar) y alertas <strong>críticas rojas</strong>: facturas con Importe Total en <strong>$ 0,00</strong> (posibles anulaciones/muestras) o <strong>desvíos matemáticos</strong> donde <code>Neto + Exento + IVA + Otros Tributos ≠ Total</code> (tolerancia ±$0,05).
+                    </p>
+                </div>
+
+                <div style="background: #f0fdf4; border: 1px solid #bbf7d0; border-radius: 10px; padding: 0.9rem 1rem;">
+                    <div style="font-weight: 800; font-size: 0.84rem; color: #166534; margin-bottom: 4px;">
+                        <i class="fa-solid fa-file-circle-check"></i> Conciliación OCR (% y X/Y)
+                    </div>
+                    <p style="margin: 0; font-size: 0.79rem; color: #334155; line-height: 1.48; font-weight: 500;">
+                        Indica cuántos comprobantes de ARCA ya tienen su <strong>PDF digitalizado y vinculado</strong> en <code>Facturas_Procesadas</code> (emparejado por CAE o CUIT + Punto de Venta + Número). A medida que procesás más facturas del mes y ejecutás el cruce, este porcentaje se acerca al 100%.
+                    </p>
+                </div>
+
+                <div style="background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 10px; padding: 0.9rem 1rem;">
+                    <div style="font-weight: 800; font-size: 0.84rem; color: #0f172a; margin-bottom: 4px;">
+                        <i class="fa-solid fa-calculator"></i> Notas de Crédito (-1) y Facturas B / C
+                    </div>
+                    <p style="margin: 0; font-size: 0.79rem; color: #334155; line-height: 1.48; font-weight: 500;">
+                        Aunque ARCA exporta las Notas de Crédito con valores positivos, el motor las multiplica por <strong>-1 automáticamente</strong>. Los comprobantes <strong>Tipo B y C</strong> van directo a <strong>Costo Neto Deducible</strong> sin sumar Crédito Fiscal IVA.
+                    </p>
+                </div>
+            </div>
+
+            <!-- 2. Estados de Conciliación y Columna Imp. Int. / Pend. -->
+            <h4 style="margin: 0 0 0.65rem; font-size: 0.92rem; font-weight: 800; color: #1e293b; display: flex; align-items: center; gap: 6px;">
+                <i class="fa-solid fa-filter" style="color: #059669;"></i> 2. Filtro &ldquo;Estado de Conciliación&rdquo; y columna &ldquo;Imp. Int. / Pend.&rdquo;
+            </h4>
+            <div style="background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 10px; padding: 0.95rem 1.05rem; margin-bottom: 1.25rem; font-size: 0.8rem; color: #334155; line-height: 1.55;">
+                <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 8px; margin-bottom: 0.75rem;">
+                    <div><span style="background: #ecfdf5; color: #047857; border: 1px solid #a7f3d0; font-size: 0.72rem; font-weight: 800; padding: 2px 7px; border-radius: 999px;">🟢 Con OCR (Conciliado)</span> Tiene PDF vinculado y auditado.</div>
+                    <div><span style="background: #ffffff; color: #475569; border: 1px solid #cbd5e1; font-size: 0.72rem; font-weight: 800; padding: 2px 7px; border-radius: 999px;">⚪ Solo ARCA</span> Figura en ARCA, aún sin PDF procesado.</div>
+                    <div><span style="background: #fef2f2; color: #dc2626; border: 1px solid #fecaca; font-size: 0.72rem; font-weight: 800; padding: 2px 7px; border-radius: 999px;">🔴 Con Alertas / Revisar</span> Solo alertas críticas ($ 0 o desvío matemático).</div>
+                    <div><span style="background: #fffbeb; color: #b45309; border: 1px solid #fde68a; font-size: 0.72rem; font-weight: 800; padding: 2px 7px; border-radius: 999px;">🟠 Otros Tributos Pendientes</span> Facturas con percepciones/impuestos sin clasificar.</div>
+                </div>
+                <div style="padding-top: 0.65rem; border-top: 1px dashed #cbd5e1;">
+                    <strong>Columna &ldquo;Imp. Int. / Pend.&rdquo;:</strong> muestra los <strong>Impuestos Internos / Tasas / ICL</strong> ya clasificados (marcados como <em>No recup.</em>, van al costo) o el saldo <strong>Pend: $ ...</strong> todavía sin imputar. <strong>Tip:</strong> hacé clic sobre cualquier fila de la tabla para abrir el panel lateral (ARCA vs. OCR) y clasificarlo manualmente.
+                </div>
+            </div>
+
+            <!-- 3. Para qué sirve cada botón -->
+            <h4 style="margin: 0 0 0.65rem; font-size: 0.92rem; font-weight: 800; color: #1e293b; display: flex; align-items: center; gap: 6px;">
+                <i class="fa-solid fa-toolbox" style="color: #7c3aed;"></i> 3. Para qué sirve cada botón
+            </h4>
+            <div style="display: flex; flex-direction: column; gap: 8px; margin-bottom: 1.25rem; font-size: 0.8rem; color: #334155;">
+                <div style="display: flex; gap: 10px; align-items: flex-start; background: #ffffff; border: 1px solid #e2e8f0; border-radius: 8px; padding: 0.65rem 0.85rem;">
+                    <span style="background: #eff6ff; color: #1d4ed8; border: 1px solid #bfdbfe; font-weight: 800; font-size: 0.74rem; padding: 3px 8px; border-radius: 6px; white-space: nowrap;"><i class="fa-solid fa-file-arrow-up"></i> Subir ARCA</span>
+                    <span>Importa el archivo <code>.xlsx</code> o <code>.csv</code> de <em>Mis Comprobantes Recibidos</em> de ARCA, completa todas las alícuotas de IVA (0% a 27%) <strong>sin sobrescribir tus pagos marcados</strong> y corre el cruce automático con OCR.</span>
+                </div>
+                <div style="display: flex; gap: 10px; align-items: flex-start; background: #ffffff; border: 1px solid #e2e8f0; border-radius: 8px; padding: 0.65rem 0.85rem;">
+                    <span style="background: #f0fdfa; color: #0f766e; border: 1px solid #99f6e4; font-weight: 800; font-size: 0.74rem; padding: 3px 8px; border-radius: 6px; white-space: nowrap;"><i class="fa-solid fa-arrows-rotate"></i> Cruzar OCR / CSV</span>
+                    <span>Vuelve a vincular los PDFs de <code>Facturas_Procesadas</code> contra ARCA para extraer percepciones automáticamente y actualiza el detalle fiscal desde los CSV locales de <code>CSV ARCA/</code>.</span>
+                </div>
+                <div style="display: flex; gap: 10px; align-items: flex-start; background: #ffffff; border: 1px solid #e2e8f0; border-radius: 8px; padding: 0.65rem 0.85rem;">
+                    <span style="background: #faf5ff; color: #6d28d9; border: 1px solid #e9d5ff; font-weight: 800; font-size: 0.74rem; padding: 3px 8px; border-radius: 6px; white-space: nowrap;"><i class="fa-solid fa-sliders"></i> Reglas CUIT</span>
+                    <span>La forma más rápida de bajar el monto sin clasificar: configurás una sola vez cómo te percibe cada proveedor habitual (ej. <em>100% Percep. IIBB ARBA</em> o <em>3% IVA + 5% IIBB s/ Neto</em>) y se aplica automáticamente en este mes y todos los meses futuros cuando no haya OCR.</span>
+                </div>
+                <div style="display: flex; gap: 10px; align-items: flex-start; background: #ffffff; border: 1px solid #e2e8f0; border-radius: 8px; padding: 0.65rem 0.85rem;">
+                    <span style="background: #f8fafc; color: #0f172a; border: 1px solid #cbd5e1; font-weight: 800; font-size: 0.74rem; padding: 3px 8px; border-radius: 6px; white-space: nowrap;"><i class="fa-solid fa-book"></i> Asiento Contable</span>
+                    <span>Genera el <strong>Asiento Contable Resumen de Compras</strong> en partida doble (<code>DEBE = HABER</code>) con todas las cuentas abiertas (Compras, IVA por alícuota, Percepciones vs. Proveedores), listo para copiar y pegar en Excel o en el sistema contable.</span>
+                </div>
+                <div style="display: flex; gap: 10px; align-items: flex-start; background: #ffffff; border: 1px solid #e2e8f0; border-radius: 8px; padding: 0.65rem 0.85rem;">
+                    <span style="background: #ecfdf5; color: #047857; border: 1px solid #a7f3d0; font-weight: 800; font-size: 0.74rem; padding: 3px 8px; border-radius: 6px; white-space: nowrap;"><i class="fa-solid fa-file-excel"></i> Exportar DDJJ</span>
+                    <span>Descarga un Excel profesional de <strong>4 pestañas</strong> listo para enviar al estudio contable para la Declaración Jurada mensual: <strong>Resumen DDJJ</strong> (totales y asiento), <strong>Libro IVA Compras</strong> (detalle con alícuotas y NC en negativo), <strong>Detalle Percepciones</strong> (por jurisdicción) e <strong>Inconsistencias</strong> (alertas a revisar).</span>
+                </div>
+            </div>
+
+            <!-- 4. Flujo recomendado -->
+            <div style="background: #eff6ff; border: 1px solid #bfdbfe; border-radius: 10px; padding: 0.85rem 1rem; margin-bottom: 1.15rem; font-size: 0.79rem; color: #1e3a8a; line-height: 1.5; font-weight: 600;">
+                <i class="fa-solid fa-lightbulb" style="color: #2563eb;"></i> <strong>Flujo recomendado de cierre mensual:</strong>
+                1) Subí el archivo de ARCA &rarr; 2) Corré <em>Cruzar OCR / CSV</em> &rarr; 3) Creá <em>Reglas CUIT</em> para los proveedores con mayor barra naranja &rarr; 4) Revisá el filtro <em>Con Alertas / Revisar</em> &rarr; 5) Descargá <em>Exportar DDJJ</em> y copiá el <em>Asiento Contable</em>.
+            </div>
+
+            <div style="display: flex; justify-content: flex-end;">
+                <button type="button" onclick="closeModalFiscalWiki()" style="background: #2563eb; color: #ffffff; border: none; border-radius: 8px; padding: 0.55rem 1.25rem; font-weight: 700; cursor: pointer;">
+                    Entendido
+                </button>
             </div>
         </div>
     </div>

@@ -3628,11 +3628,23 @@ window.copyAsientoContable = copyAsientoContable;
 window.triggerImportArcaImpositivo = triggerImportArcaImpositivo;
 window.handleImportArcaImpositivo = handleImportArcaImpositivo;
 window.runImpositivoCruzarOcr = runImpositivoCruzarOcr;
+function openModalFiscalWiki() {
+    const m = document.getElementById('modal-fiscal-wiki');
+    if (m) m.style.display = 'flex';
+}
+
+function closeModalFiscalWiki() {
+    const m = document.getElementById('modal-fiscal-wiki');
+    if (m) m.style.display = 'none';
+}
+
+window.openModalFiscalWiki = openModalFiscalWiki;
+window.closeModalFiscalWiki = closeModalFiscalWiki;
 window.exportarImpositivoExcel = exportarImpositivoExcel;
 window.escapeHtml = escapeHtml;
 window.escapeHTML = escapeHtml;
 
-// Cerrar modal al hacer clic en el backdrop oscuro
+// Cerrar modales con clic en backdrop o tecla Escape
 document.addEventListener('DOMContentLoaded', () => {
     const modalPnr = document.getElementById('modal-pago-no-registrado');
     if (modalPnr) {
@@ -3640,5 +3652,10 @@ document.addEventListener('DOMContentLoaded', () => {
             if (e.target === modalPnr) closeModalPagoNoRegistrado();
         });
     }
+    document.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape') {
+            closeModalFiscalWiki();
+        }
+    });
 });
 
