@@ -2064,14 +2064,18 @@ def get_nc_saldo_disponible(row):
     return saldo if saldo > 0.009 else 0.0
 
 
-def get_available_ncs_for_provider(conn, nro_doc_emisor, denominacion_emisor=''):
+def get_available_ncs_for_provider(conn, nro_doc_emisor, denominacion_emisor='', mes=None):
     """
-    Busca TODAS las Notas de Crédito disponibles (stock activo en todos los meses)
-    exclusivamente del MISMO proveedor (emparejado por CUIT limpio o denominación), ordenadas FIFO.
+    Busca Notas de Crédito disponibles exclusivamente del MISMO proveedor (emparejado por CUIT limpio
+    o denominación), ordenadas FIFO (fecha_emision ASC, id ASC).
+    - Si `mes` es un período específico ('YYYY-MM'), devuelve solo las NC de ese mes.
+    - Si `mes` es None, '' o 'all', devuelve las NC disponibles de todos los meses.
     Excluye estrictamente las NC Aplicadas, Pagadas (históricas) o Descartadas.
     Retorna (total_disponible, lista_de_ncs).
     """
     target_key = get_provider_key(nro_doc_emisor, denominacion_emisor)
+    mes_clean = str(mes or '').strip()
+    filter_by_mes = bool(mes_clean and mes_clean != 'all')
     cursor = conn.cursor()
     cursor.execute(f'''
         SELECT * FROM arca_compras_csv
@@ -2085,6 +2089,9 @@ def get_available_ncs_for_provider(conn, nro_doc_emisor, denominacion_emisor='')
         rd = dict(r)
         if get_provider_key(rd.get('nro_doc_emisor'), rd.get('denominacion_emisor')) != target_key:
             continue
+        nc_mes_val = str(rd.get('mes') or '').strip() or str(rd.get('fecha_emision') or '').strip()[:7]
+        if filter_by_mes and nc_mes_val != mes_clean:
+            continue
         saldo = get_nc_saldo_disponible(rd)
         if saldo <= 0.009:
             continue
@@ -2094,7 +2101,7 @@ def get_available_ncs_for_provider(conn, nro_doc_emisor, denominacion_emisor='')
             "id": rd['id'],
             "uuid": rd.get('uuid') or '',
             "fecha_emision": rd.get('fecha_emision') or '',
-            "mes": rd.get('mes') or '',
+            "mes": nc_mes_val,
             "denominacion_emisor": rd.get('denominacion_emisor') or '',
             "nro_doc_emisor": rd.get('nro_doc_emisor') or '',
             "punto_venta": rd.get('punto_venta') or '',
@@ -2108,6 +2115,140 @@ def get_available_ncs_for_provider(conn, nro_doc_emisor, denominacion_emisor='')
         })
         total_stock = round(total_stock + saldo, 2)
     return total_stock, ncs
+
+
+def get_available_ncs_split_by_month(conn, nro_doc_emisor, denominacion_emisor='', mes=None):
+    """
+    Obtiene el stock disponible de NC de un proveedor separado en:
+      - `ncs_mes` / `total_mes`: NC pertenecientes al mes seleccionado (prioritarias por defecto)
+      - `ncs_otros_meses` / `total_otros_meses`: NC de otros períodos (opcionales)
+      - `ncs_priorizadas`: primero las del mes seleccionado (FIFO) y luego las de otros meses (FIFO)
+    Si `mes` es vacío o 'all', todas las NC disponibles figuran en `ncs_mes` y `ncs_otros_meses` queda vacío.
+    """
+    mes_clean = str(mes or '').strip()
+    total_todos, all_ncs = get_available_ncs_for_provider(conn, nro_doc_emisor, denominacion_emisor, mes=None)
+
+    if not mes_clean or mes_clean == 'all':
+        ncs_mes = [dict(nc, es_otro_mes=False) for nc in all_ncs]
+        return {
+            "mes": "all",
+            "total_mes": total_todos,
+            "ncs_mes": ncs_mes,
+            "total_otros_meses": 0.0,
+            "ncs_otros_meses": [],
+            "total_todos": total_todos,
+            "ncs_priorizadas": ncs_mes
+        }
+
+    ncs_mes = []
+    ncs_otros = []
+    total_mes = 0.0
+    total_otros = 0.0
+    for nc in all_ncs:
+        nc_m = str(nc.get('mes') or '').strip() or str(nc.get('fecha_emision') or '').strip()[:7]
+        if nc_m == mes_clean:
+            ncs_mes.append(dict(nc, es_otro_mes=False))
+            total_mes = round(total_mes + float(nc.get('saldo_disponible') or 0), 2)
+        else:
+            ncs_otros.append(dict(nc, es_otro_mes=True))
+            total_otros = round(total_otros + float(nc.get('saldo_disponible') or 0), 2)
+
+    return {
+        "mes": mes_clean,
+        "total_mes": total_mes,
+        "ncs_mes": ncs_mes,
+        "total_otros_meses": total_otros,
+        "ncs_otros_meses": ncs_otros,
+        "total_todos": total_todos,
+        "ncs_priorizadas": ncs_mes + ncs_otros
+    }
+
+
+def get_pending_invoices_for_provider(conn, nro_doc_emisor, denominacion_emisor='', mes=None, sucursal=None):
+    """
+    Obtiene todas las facturas pendientes (no NC, no Pagadas, no Descartadas y con imp_total > 0)
+    exclusivamente del MISMO proveedor (CUIT normalizado prioritario o denominación),
+    filtradas opcionalmente por mes y sucursal, ordenadas estrictamente de más antigua a más actual
+    (fecha_emision ASC, id ASC).
+    Retorna (total_pendiente, lista_de_facturas).
+    """
+    target_key = get_provider_key(nro_doc_emisor, denominacion_emisor)
+    cursor = conn.cursor()
+    where_clauses = [
+        f"NOT {SQL_IS_NC_C}",
+        "COALESCE(c.estado, 'Pendiente') NOT IN ('Pagado', 'Descartada')",
+        "COALESCE(c.imp_total, 0) > 0.009"
+    ]
+    params = []
+    mes_clean = str(mes or '').strip()
+    if mes_clean and mes_clean != 'all':
+        where_clauses.append("c.mes = ?")
+        params.append(mes_clean)
+    suc_clause, suc_params = build_arca_sucursal_filter_sql(sucursal, table_alias='c')
+    if suc_clause:
+        where_clauses.append(suc_clause)
+        params.extend(suc_params)
+    where_sql = " AND ".join(where_clauses)
+    cursor.execute(f'''
+        SELECT c.* FROM arca_compras_csv c
+        WHERE {where_sql}
+        ORDER BY c.fecha_emision ASC, c.id ASC
+    ''', params)
+
+    facturas = []
+    total_pend = 0.0
+    for r in cursor.fetchall():
+        rd = dict(r)
+        if get_provider_key(rd.get('nro_doc_emisor'), rd.get('denominacion_emisor')) != target_key:
+            continue
+        imp = round(float(rd.get('imp_total') or 0), 2)
+        if imp <= 0.009:
+            continue
+        facturas.append({
+            "id": rd['id'],
+            "uuid": rd.get('uuid') or '',
+            "fecha_emision": rd.get('fecha_emision') or '',
+            "mes": rd.get('mes') or '',
+            "denominacion_emisor": rd.get('denominacion_emisor') or '',
+            "nro_doc_emisor": rd.get('nro_doc_emisor') or '',
+            "punto_venta": rd.get('punto_venta') or '',
+            "nro_comprobante": rd.get('nro_comprobante') or '',
+            "comprobante": format_comprobante_label(rd.get('punto_venta'), rd.get('nro_comprobante')),
+            "tipo_comprobante": rd.get('tipo_comprobante') or '',
+            "imp_total": imp,
+            "total_iva": round(float(rd.get('total_iva') or 0), 2),
+            "factura_recibida": int(rd.get('factura_recibida') or 0),
+            "estado": rd.get('estado') or 'Pendiente'
+        })
+        total_pend = round(total_pend + imp, 2)
+    return total_pend, facturas
+
+
+def find_exact_nc_invoice_matches(facturas, ncs):
+    """
+    Detecta emparejamientos 1:1 exactos (al centavo, <= $0.005) entre facturas pendientes y
+    Notas de Crédito disponibles en orden cronológico ASC, evitando fraccionamientos innecesarios.
+    """
+    used_nc_ids = set()
+    matches = []
+    for fc in (facturas or []):
+        fc_imp = round(float(fc.get('imp_total') or 0), 2)
+        if fc_imp <= 0.009:
+            continue
+        for nc in (ncs or []):
+            nc_id = nc.get('id')
+            if nc_id in used_nc_ids:
+                continue
+            nc_saldo = round(float(nc.get('saldo_disponible') or 0), 2)
+            if abs(nc_saldo - fc_imp) <= 0.005:
+                used_nc_ids.add(nc_id)
+                matches.append({
+                    "factura_id": fc.get('id'),
+                    "nc_id": nc_id,
+                    "monto": fc_imp
+                })
+                break
+    return matches
 
 
 def get_all_providers_nc_stock(conn):
@@ -2236,8 +2377,32 @@ def enrich_and_summarize_arca_rows(conn, rows, mes=None, sucursal=None):
             r['monto_aplicado'] = 0.0
             r['saldo_disponible'] = 0.0
             prov_info = stock_map.get(pkey)
-            r['proveedor_nc_stock'] = prov_info['total_disponible'] if prov_info else 0.0
-            r['proveedor_nc_count'] = prov_info['cantidad'] if prov_info else 0
+            if prov_info:
+                stock_global = round(float(prov_info.get('total_disponible') or 0), 2)
+                if mes and mes != 'all':
+                    mes_ncs = [
+                        n for n in (prov_info.get('ncs') or [])
+                        if (str(n.get('mes') or '').strip() or str(n.get('fecha_emision') or '').strip()[:7]) == mes
+                    ]
+                    stock_mes = round(sum(float(n.get('saldo_disponible') or 0) for n in mes_ncs), 2)
+                    stock_otros = round(max(0.0, stock_global - stock_mes), 2)
+                    r['proveedor_nc_stock'] = stock_mes
+                    r['proveedor_nc_count'] = len(mes_ncs)
+                    r['proveedor_nc_stock_otros_meses'] = stock_otros
+                    r['proveedor_nc_count_otros_meses'] = max(0, int(prov_info.get('cantidad') or 0) - len(mes_ncs))
+                    r['proveedor_nc_stock_global'] = stock_global
+                else:
+                    r['proveedor_nc_stock'] = stock_global
+                    r['proveedor_nc_count'] = int(prov_info.get('cantidad') or 0)
+                    r['proveedor_nc_stock_otros_meses'] = 0.0
+                    r['proveedor_nc_count_otros_meses'] = 0
+                    r['proveedor_nc_stock_global'] = stock_global
+            else:
+                r['proveedor_nc_stock'] = 0.0
+                r['proveedor_nc_count'] = 0
+                r['proveedor_nc_stock_otros_meses'] = 0.0
+                r['proveedor_nc_count_otros_meses'] = 0
+                r['proveedor_nc_stock_global'] = 0.0
 
     # Filtrar filas activas en el registro contable (excluir NC en estado 'Descartada')
     active_rows = [r for r in rows if r.get('estado') != 'Descartada']
@@ -2410,11 +2575,12 @@ def enrich_and_summarize_arca_rows(conn, rows, mes=None, sucursal=None):
     }
 
 
-def registrar_pago_arca(item_id, pagos_input=None, metodo_pago='', categoria_pago='', fecha_pago='', require_categoria=True, fecha_acreditacion=''):
+def registrar_pago_arca(item_id, pagos_input=None, metodo_pago='', categoria_pago='', fecha_pago='', require_categoria=True, fecha_acreditacion='', incluir_otros_meses=False, nc_mes=''):
     """
     Registra el pago de una factura ARCA soportando:
       - Pago simple (un método) o múltiple (ej: NC $25.000 + Tarjeta crédito $75.000 o Cheque con Fecha de Acreditación)
-      - Uso de Notas de Crédito acumuladas como STOCK exclusivamente del MISMO proveedor
+      - Uso de Notas de Crédito exclusivamente del MISMO proveedor y por defecto del MISMO mes seleccionado
+        (con opción explícita `incluir_otros_meses=True` para habilitar stock de otros meses, siempre priorizando el mes actual)
       - Transición automática de estado de las NC consumidas a 'Parcial' o 'Aplicada'
       - Paso obligatorio de 'Fecha de Acreditación al proveedor' cuando se abona con Cheque
     Todo dentro de una transacción atómica en SQLite con marcas sync_status=0 para Firebase.
@@ -2510,17 +2676,46 @@ def registrar_pago_arca(item_id, pagos_input=None, metodo_pago='', categoria_pag
         nc_needed = round(method_totals.get('Nota de Crédito', 0.0), 2)
         nc_aplicaciones = []
 
-        # Si se usa Nota de Crédito, consumir estrictamente del stock del MISMO proveedor (FIFO)
+        # Si se usa Nota de Crédito, consumir estrictamente del stock del MISMO proveedor
+        # Por defecto solo del mismo mes (priorizando Match exacto 1:1 en el mes -> FIFO mes -> otros meses si se habilitó)
         if nc_needed > 0:
-            avail_total, avail_ncs = get_available_ncs_for_provider(
-                conn, inv.get('nro_doc_emisor'), inv.get('denominacion_emisor')
+            target_nc_mes = str(nc_mes or '').strip() or str(inv.get('mes') or '').strip() or str(inv.get('fecha_emision') or '').strip()[:7]
+            nc_split = get_available_ncs_split_by_month(
+                conn, inv.get('nro_doc_emisor'), inv.get('denominacion_emisor'), mes=target_nc_mes
             )
+            use_all_months = bool(incluir_otros_meses) or (not target_nc_mes) or (target_nc_mes == 'all')
+            if use_all_months:
+                avail_ncs = list(nc_split['ncs_priorizadas'])
+                avail_total = nc_split['total_todos']
+            else:
+                avail_ncs = list(nc_split['ncs_mes'])
+                avail_total = nc_split['total_mes']
+
             if nc_needed > avail_total + 0.05:
+                if (not use_all_months) and nc_split['total_otros_meses'] > 0.009:
+                    return {
+                        "success": False,
+                        "status_code": 400,
+                        "message": f"Stock insuficiente de Notas de Crédito en {target_nc_mes} para {inv.get('denominacion_emisor')}. Disponible en {target_nc_mes}: $ {avail_total:,.2f} (hay $ {nc_split['total_otros_meses']:,.2f} en otros meses; activá 'Mostrar stock de otros meses' si deseás usarlos)."
+                    }
                 return {
                     "success": False,
                     "status_code": 400,
                     "message": f"Stock insuficiente de Notas de Crédito para {inv.get('denominacion_emisor')}. Disponible: $ {avail_total:,.2f}, solicitado: $ {nc_needed:,.2f}."
                 }
+
+            # Priorizar Match exacto 1:1 dentro del mismo mes (o del pool elegible) antes del FIFO
+            exact_idx = next(
+                (idx for idx, nc in enumerate(avail_ncs) if (not nc.get('es_otro_mes')) and abs(nc['saldo_disponible'] - nc_needed) <= 0.005),
+                None
+            )
+            if exact_idx is None:
+                exact_idx = next(
+                    (idx for idx, nc in enumerate(avail_ncs) if abs(nc['saldo_disponible'] - nc_needed) <= 0.005),
+                    None
+                )
+            if exact_idx is not None and exact_idx > 0:
+                avail_ncs.insert(0, avail_ncs.pop(exact_idx))
 
             inv_comp_label = format_comprobante_label(inv.get('punto_venta'), inv.get('nro_comprobante'))
             remaining = nc_needed
@@ -2658,6 +2853,512 @@ def registrar_pago_arca(item_id, pagos_input=None, metodo_pago='', categoria_pag
         except Exception:
             pass
         return {"success": False, "status_code": 500, "message": f"Error al registrar el pago: {str(e)}"}
+    finally:
+        conn.close()
+
+
+def liquidar_proveedor_arca(
+    factura_ids,
+    usar_stock_nc=False,
+    nc_ids_seleccionadas=None,
+    pagos_input=None,
+    categoria_pago='',
+    fecha_pago='',
+    require_categoria=True,
+    fecha_acreditacion='',
+    incluir_otros_meses=False,
+    nc_mes=''
+):
+    """
+    Liquida en una única transacción atómica una o múltiples facturas pendientes del MISMO proveedor:
+      - Ordena las facturas seleccionadas de más antigua a más actual (fecha_emision ASC, id ASC).
+      - Si usar_stock_nc=True, aplica Notas de Crédito disponibles del proveedor usando estrategia óptima:
+          1) Match exacto 1:1 (al centavo) entre NC elegible y factura tildada
+          2) Cascada FIFO (NC más antigua -> factura más antigua)
+        Respeta opcionalmente `nc_ids_seleccionadas` para tildar/destildar NCs específicas.
+        Las NC consumidas al 100% pasan a estado 'Aplicada' y las parciales a 'Parcial'.
+      - Distribuye los medios de pago reales (Galicia, MP, Efectivo, Tarjeta, Cheque con fecha_acreditacion)
+        en cascada sobre los saldos remanentes de las facturas tildadas.
+      - Mantiene 100% compatibilidad con `desmarcar_pago_arca`, KPIs, Desglose, Dashboard y `proveedores_cuentas_pagar`.
+    """
+    import json as _json
+    import re as _re
+    import uuid as _uuid
+    import datetime as _dt
+
+    now_iso = _dt.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+    fecha_pago = (fecha_pago or _dt.datetime.now().strftime('%Y-%m-%d')).strip()
+    fecha_acreditacion_top = str(fecha_acreditacion or '').strip()
+    categoria_pago = str(categoria_pago or '').strip()
+    usar_stock_nc = bool(usar_stock_nc)
+
+    if require_categoria and categoria_pago not in ('Pinamar', 'Leloir', 'Socios'):
+        return {"success": False, "status_code": 400, "message": "Debe seleccionar una Categoría de Pago obligatoria (Pinamar, Leloir o Socios)."}
+
+    if not factura_ids or not isinstance(factura_ids, list):
+        return {"success": False, "status_code": 400, "message": "Debe seleccionar al menos una factura para liquidar."}
+
+    unique_fc_ids = []
+    seen_fc = set()
+    for fid in factura_ids:
+        try:
+            fid_int = int(fid)
+        except (ValueError, TypeError):
+            return {"success": False, "status_code": 400, "message": "Lista de facturas inválida."}
+        if fid_int not in seen_fc:
+            seen_fc.add(fid_int)
+            unique_fc_ids.append(fid_int)
+
+    if not unique_fc_ids:
+        return {"success": False, "status_code": 400, "message": "Debe seleccionar al menos una factura para liquidar."}
+
+    conn = get_connection()
+    cursor = conn.cursor()
+    try:
+        placeholders = ",".join(["?"] * len(unique_fc_ids))
+        cursor.execute(f"SELECT * FROM arca_compras_csv WHERE id IN ({placeholders})", unique_fc_ids)
+        fetched_rows = [dict(r) for r in cursor.fetchall()]
+
+        if len(fetched_rows) != len(unique_fc_ids):
+            return {"success": False, "status_code": 404, "message": "Una o más facturas seleccionadas no fueron encontradas."}
+
+        provider_keys = set()
+        for inv in fetched_rows:
+            if is_nc_comprobante(inv.get('tipo_comprobante')):
+                return {"success": False, "status_code": 400, "message": "No se pueden seleccionar Notas de Crédito como facturas a pagar en la liquidación."}
+            if inv.get('estado') in ('Pagado', 'Descartada'):
+                comp_lbl = format_comprobante_label(inv.get('punto_venta'), inv.get('nro_comprobante')) or str(inv['id'])
+                return {"success": False, "status_code": 400, "message": f"La factura FC {comp_lbl} ya está marcada como {inv.get('estado')}."}
+            if round(float(inv.get('imp_total') or 0), 2) <= 0.009:
+                return {"success": False, "status_code": 400, "message": "Una de las facturas seleccionadas no tiene un importe válido."}
+            provider_keys.add(get_provider_key(inv.get('nro_doc_emisor'), inv.get('denominacion_emisor')))
+
+        if len(provider_keys) != 1:
+            return {"success": False, "status_code": 400, "message": "Todas las facturas de una liquidación deben pertenecer al mismo proveedor."}
+
+        # Ordenar estrictamente de más antigua a más actual
+        invoices = sorted(fetched_rows, key=lambda x: (str(x.get('fecha_emision') or ''), int(x['id'])))
+        first_inv = invoices[0]
+        total_facturas = round(sum(round(float(inv.get('imp_total') or 0), 2) for inv in invoices), 2)
+
+        # Determinar stock NC disponible del mismo proveedor
+        # Por defecto solo del mes seleccionado; si incluir_otros_meses=True prioriza mes actual y luego otros meses (FIFO)
+        eligible_ncs = []
+        if usar_stock_nc:
+            inv_meses = {
+                (str(inv.get('mes') or '').strip() or str(inv.get('fecha_emision') or '').strip()[:7])
+                for inv in invoices
+            }
+            inv_meses.discard('')
+            target_nc_mes = str(nc_mes or '').strip()
+            if not target_nc_mes:
+                target_nc_mes = next(iter(inv_meses)) if len(inv_meses) == 1 else 'all'
+
+            nc_split = get_available_ncs_split_by_month(
+                conn, first_inv.get('nro_doc_emisor'), first_inv.get('denominacion_emisor'), mes=target_nc_mes
+            )
+            use_all_months = bool(incluir_otros_meses) or (not target_nc_mes) or (target_nc_mes == 'all')
+            pool_ncs = list(nc_split['ncs_priorizadas']) if use_all_months else list(nc_split['ncs_mes'])
+
+            if nc_ids_seleccionadas is not None:
+                if not isinstance(nc_ids_seleccionadas, list):
+                    return {"success": False, "status_code": 400, "message": "La selección de Notas de Crédito no es válida."}
+                req_nc_ids = set()
+                for nid in nc_ids_seleccionadas:
+                    try:
+                        req_nc_ids.add(int(nid))
+                    except (ValueError, TypeError):
+                        return {"success": False, "status_code": 400, "message": "ID de Nota de Crédito inválido."}
+                avail_ids = {int(nc['id']) for nc in pool_ncs}
+                missing_nc = req_nc_ids - avail_ids
+                if missing_nc:
+                    if not use_all_months:
+                        return {
+                            "success": False,
+                            "status_code": 400,
+                            "message": f"Una o más Notas de Crédito seleccionadas no pertenecen al mes {target_nc_mes} o ya no están disponibles. Activá 'Mostrar stock de otros meses' para incluir NC de otros períodos."
+                        }
+                    return {"success": False, "status_code": 400, "message": "Una o más Notas de Crédito seleccionadas ya no están disponibles en stock para este proveedor."}
+                eligible_ncs = [nc for nc in pool_ncs if int(nc['id']) in req_nc_ids]
+            else:
+                eligible_ncs = list(pool_ncs)
+
+        nc_stock_elegido = round(sum(round(float(nc.get('saldo_disponible') or 0), 2) for nc in eligible_ncs), 2)
+        nc_a_aplicar = round(min(nc_stock_elegido, total_facturas), 2) if (usar_stock_nc and nc_stock_elegido > 0.009) else 0.0
+        desembolso_neto = round(max(0.0, total_facturas - nc_a_aplicar), 2)
+        if desembolso_neto <= 0.009:
+            desembolso_neto = 0.0
+            nc_a_aplicar = total_facturas
+
+        # Validar líneas de pago reales (Galicia, MP, Efectivo, Tarjeta crédito, Cheque)
+        real_lines = []
+        consolidated_non_cheque = {}
+        ordered_non_cheque = []
+        cheque_lines = []
+
+        for line in (pagos_input or []):
+            if not isinstance(line, dict):
+                continue
+            m_norm = normalize_payment_method(line.get('metodo') or line.get('metodo_pago'))
+            try:
+                m_val = round(float(line.get('monto') or 0), 2)
+            except (ValueError, TypeError):
+                m_val = 0.0
+            if m_val <= 0:
+                continue
+            if m_norm == 'Nota de Crédito':
+                continue
+            if not m_norm:
+                return {"success": False, "status_code": 400, "message": "Hay una línea de pago sin método seleccionado."}
+            if m_norm == 'Cheque':
+                line_acred = str(line.get('fecha_acreditacion') or fecha_acreditacion_top or '').strip()
+                if not line_acred or not _re.match(r'^\d{4}-\d{2}-\d{2}$', line_acred):
+                    return {
+                        "success": False,
+                        "status_code": 400,
+                        "message": "Para pagos con Cheque debe indicar obligatoriamente la Fecha de Acreditación al proveedor (YYYY-MM-DD)."
+                    }
+                cheque_lines.append({"metodo": "Cheque", "monto": m_val, "fecha_acreditacion": line_acred})
+            else:
+                if m_norm not in consolidated_non_cheque:
+                    ordered_non_cheque.append(m_norm)
+                    consolidated_non_cheque[m_norm] = 0.0
+                consolidated_non_cheque[m_norm] = round(consolidated_non_cheque[m_norm] + m_val, 2)
+
+        for m_norm in ordered_non_cheque:
+            real_lines.append({"metodo": m_norm, "monto": consolidated_non_cheque[m_norm]})
+        real_lines.extend(cheque_lines)
+
+        suma_real = round(sum(l['monto'] for l in real_lines), 2)
+        if desembolso_neto > 0.05:
+            if not real_lines:
+                return {"success": False, "status_code": 400, "message": "Debe especificar al menos un Método de Pago para cubrir el saldo a pagar."}
+            if abs(suma_real - desembolso_neto) > 0.05:
+                return {
+                    "success": False,
+                    "status_code": 400,
+                    "message": f"La suma de los métodos de pago ($ {suma_real:,.2f}) debe coincidir con el saldo neto a pagar ($ {desembolso_neto:,.2f})."
+                }
+            # Reconciliar centavos de redondeo (<= $0.05) sobre la última línea para cuadre exacto
+            diff_real = round(desembolso_neto - suma_real, 2)
+            if abs(diff_real) > 0 and real_lines[-1]['monto'] + diff_real > 0:
+                real_lines[-1]['monto'] = round(real_lines[-1]['monto'] + diff_real, 2)
+        else:
+            if suma_real > 0.05:
+                return {
+                    "success": False,
+                    "status_code": 400,
+                    "message": "El total seleccionado ya se cubre al 100% con Stock de NC; no debe ingresar montos adicionales en otros medios de pago."
+                }
+            real_lines = []
+
+        # Motor de asignación en 3 fases:
+        # 1) Exact Match 1:1 (al centavo)  2) Cascada FIFO de NCs  3) Cascada de medios reales
+        liq_id = f"LIQ-{_uuid.uuid4().hex[:8].upper()}"
+        inv_states = [
+            {
+                "inv": inv,
+                "imp_total": round(float(inv.get('imp_total') or 0), 2),
+                "remaining": round(float(inv.get('imp_total') or 0), 2),
+                "comp_label": format_comprobante_label(inv.get('punto_venta'), inv.get('nro_comprobante')),
+                "nc_apps": [],
+                "real_lines": []
+            }
+            for inv in invoices
+        ]
+        nc_states = [
+            {
+                "nc": nc,
+                "remaining": round(float(nc.get('saldo_disponible') or 0), 2),
+                "apps": []
+            }
+            for nc in eligible_ncs
+        ]
+
+        if nc_a_aplicar > 0.009 and nc_states:
+            # Fase 1: Match exacto 1:1 (al centavo)
+            inv_by_id = {st['inv']['id']: st for st in inv_states}
+            nc_by_id = {st['nc']['id']: st for st in nc_states}
+            exact_pairs = find_exact_nc_invoice_matches(
+                [{"id": st['inv']['id'], "imp_total": st['imp_total']} for st in inv_states],
+                [{"id": st['nc']['id'], "saldo_disponible": st['remaining']} for st in nc_states]
+            )
+            for pair in exact_pairs:
+                ist = inv_by_id.get(pair['factura_id'])
+                nst = nc_by_id.get(pair['nc_id'])
+                if not ist or not nst or ist['remaining'] <= 0.009 or nst['remaining'] <= 0.009:
+                    continue
+                take = round(min(ist['remaining'], nst['remaining']), 2)
+                if take <= 0:
+                    continue
+                ist['nc_apps'].append({
+                    "nc_id": nst['nc']['id'],
+                    "nc_uuid": nst['nc'].get('uuid') or '',
+                    "comprobante": nst['nc']['comprobante'],
+                    "fecha": nst['nc']['fecha_emision'],
+                    "monto": take,
+                    "match_exacto": True
+                })
+                nst['apps'].append({
+                    "factura_id": ist['inv']['id'],
+                    "factura_uuid": ist['inv'].get('uuid') or '',
+                    "comprobante": ist['comp_label'],
+                    "fecha": ist['inv'].get('fecha_emision') or '',
+                    "fecha_aplicacion": fecha_pago,
+                    "monto": take,
+                    "liquidacion_id": liq_id
+                })
+                ist['remaining'] = round(ist['remaining'] - take, 2)
+                nst['remaining'] = round(nst['remaining'] - take, 2)
+
+            # Fase 2: Cascada FIFO (NC más antigua -> factura más antigua)
+            for ist in inv_states:
+                if ist['remaining'] <= 0.009:
+                    continue
+                for nst in nc_states:
+                    if ist['remaining'] <= 0.009:
+                        break
+                    if nst['remaining'] <= 0.009:
+                        continue
+                    take = round(min(ist['remaining'], nst['remaining']), 2)
+                    if take <= 0:
+                        continue
+                    ist['nc_apps'].append({
+                        "nc_id": nst['nc']['id'],
+                        "nc_uuid": nst['nc'].get('uuid') or '',
+                        "comprobante": nst['nc']['comprobante'],
+                        "fecha": nst['nc']['fecha_emision'],
+                        "monto": take
+                    })
+                    nst['apps'].append({
+                        "factura_id": ist['inv']['id'],
+                        "factura_uuid": ist['inv'].get('uuid') or '',
+                        "comprobante": ist['comp_label'],
+                        "fecha": ist['inv'].get('fecha_emision') or '',
+                        "fecha_aplicacion": fecha_pago,
+                        "monto": take,
+                        "liquidacion_id": liq_id
+                    })
+                    ist['remaining'] = round(ist['remaining'] - take, 2)
+                    nst['remaining'] = round(nst['remaining'] - take, 2)
+
+        # Fase 3: Cascada de medios reales sobre saldos restantes
+        pay_queue = [dict(l, remaining=round(float(l['monto']), 2)) for l in real_lines]
+        for ist in inv_states:
+            while ist['remaining'] > 0.009 and pay_queue:
+                head = pay_queue[0]
+                if head['remaining'] <= 0.009:
+                    pay_queue.pop(0)
+                    continue
+                take = round(min(ist['remaining'], head['remaining']), 2)
+                if take <= 0:
+                    break
+                if head['metodo'] == 'Cheque':
+                    ist['real_lines'].append({
+                        "metodo": "Cheque",
+                        "monto": take,
+                        "fecha_acreditacion": head['fecha_acreditacion'],
+                        "liquidacion_id": liq_id
+                    })
+                else:
+                    existing_line = next((x for x in ist['real_lines'] if x['metodo'] == head['metodo']), None)
+                    if existing_line:
+                        existing_line['monto'] = round(existing_line['monto'] + take, 2)
+                    else:
+                        ist['real_lines'].append({
+                            "metodo": head['metodo'],
+                            "monto": take,
+                            "liquidacion_id": liq_id
+                        })
+                ist['remaining'] = round(ist['remaining'] - take, 2)
+                head['remaining'] = round(head['remaining'] - take, 2)
+                if head['remaining'] <= 0.009:
+                    pay_queue.pop(0)
+
+        # Verificación estricta de cuadre por factura
+        for ist in inv_states:
+            if abs(ist['remaining']) > 0.05:
+                conn.rollback()
+                return {
+                    "success": False,
+                    "status_code": 400,
+                    "message": "No se pudo distribuir exactamente el pago sobre todas las facturas seleccionadas."
+                }
+            if abs(ist['remaining']) > 0 and ist['real_lines']:
+                ist['real_lines'][-1]['monto'] = round(ist['real_lines'][-1]['monto'] + ist['remaining'], 2)
+                ist['remaining'] = 0.0
+
+        # 1. Persistir NCs consumidas (una sola actualización por NC tocada)
+        nc_final_estado = {}
+        ncs_aplicadas_count = 0
+        ncs_parciales_count = 0
+        nc_resumen_list = []
+
+        for nst in nc_states:
+            if not nst['apps']:
+                continue
+            nc_id = nst['nc']['id']
+            cursor.execute("SELECT * FROM arca_compras_csv WHERE id = ?", (nc_id,))
+            nc_db = dict(cursor.fetchone())
+            nc_hist = []
+            if nc_db.get('pagos_detalle_json'):
+                try:
+                    parsed_h = _json.loads(nc_db['pagos_detalle_json'])
+                    if isinstance(parsed_h, list):
+                        nc_hist = parsed_h
+                except Exception:
+                    nc_hist = []
+
+            nc_hist.extend(nst['apps'])
+            new_applied = round(sum(float(x.get('monto') or 0) for x in nc_hist), 2)
+            nc_total_imp = round(float(nc_db.get('imp_total') or 0), 2)
+            if nc_total_imp - new_applied <= 0.01:
+                new_applied = nc_total_imp
+                new_nc_estado = 'Aplicada'
+                new_nc_metodo = 'Aplicada'
+                ncs_aplicadas_count += 1
+            else:
+                new_nc_estado = 'Parcial'
+                new_nc_metodo = 'Parcial'
+                ncs_parciales_count += 1
+
+            nc_final_estado[nc_id] = new_nc_estado
+            nc_cat = categoria_pago or (nc_db.get('categoria_pago') or '')
+            cursor.execute('''
+                UPDATE arca_compras_csv
+                SET estado = ?, metodo_pago = ?, categoria_pago = ?, fecha_pago = ?,
+                    monto_aplicado = ?, pagos_detalle_json = ?, updated_at = ?, sync_status = 0
+                WHERE id = ?
+            ''', (
+                new_nc_estado, new_nc_metodo, nc_cat, fecha_pago,
+                new_applied, _json.dumps(nc_hist, ensure_ascii=False), now_iso, nc_id
+            ))
+            nc_resumen_list.append({
+                "nc_id": nc_id,
+                "comprobante": nst['nc']['comprobante'],
+                "monto_usado": round(sum(a['monto'] for a in nst['apps']), 2),
+                "estado_resultante": new_nc_estado
+            })
+
+        # Precargar cuentas por pagar una sola vez para sincronizar por PV-Nro
+        cp_by_pv_nro = {}
+        cursor.execute("SELECT id, factura_numero FROM proveedores_cuentas_pagar")
+        for cp_row in cursor.fetchall():
+            match = _re.search(r'(\d+)\s*-\s*(\d+)', str(cp_row['factura_numero'] or ''))
+            if match:
+                key_cp = (int(match.group(1)), int(match.group(2)))
+                cp_by_pv_nro.setdefault(key_cp, []).append(cp_row['id'])
+
+        # 2. Persistir facturas liquidadas -> estado 'Pagado'
+        facturas_resumen = []
+        for ist in inv_states:
+            inv = ist['inv']
+            final_pagos = []
+            ordered_methods = []
+
+            nc_inv_total = round(sum(a['monto'] for a in ist['nc_apps']), 2)
+            if nc_inv_total > 0.009:
+                nc_apps_with_state = [
+                    dict(a, estado_resultante=nc_final_estado.get(a['nc_id'], 'Aplicada'))
+                    for a in ist['nc_apps']
+                ]
+                final_pagos.append({
+                    "metodo": "Nota de Crédito",
+                    "monto": nc_inv_total,
+                    "nc_aplicaciones": nc_apps_with_state,
+                    "liquidacion_id": liq_id
+                })
+                ordered_methods.append("Nota de Crédito")
+
+            inv_cheque_dates = []
+            for rl in ist['real_lines']:
+                final_pagos.append(rl)
+                if rl['metodo'] not in ordered_methods:
+                    ordered_methods.append(rl['metodo'])
+                if rl['metodo'] == 'Cheque' and rl.get('fecha_acreditacion'):
+                    inv_cheque_dates.append(rl['fecha_acreditacion'])
+
+            metodo_summary = " + ".join(ordered_methods)
+            primary_fecha_acred = inv_cheque_dates[0] if inv_cheque_dates else ''
+
+            cursor.execute('''
+                UPDATE arca_compras_csv
+                SET estado = 'Pagado', metodo_pago = ?, categoria_pago = ?, fecha_pago = ?,
+                    fecha_acreditacion = ?, pagos_detalle_json = ?, nc_monto_aplicado = ?, updated_at = ?, sync_status = 0
+                WHERE id = ?
+            ''', (
+                metodo_summary, categoria_pago, fecha_pago, primary_fecha_acred,
+                _json.dumps(final_pagos, ensure_ascii=False), nc_inv_total, now_iso, inv['id']
+            ))
+
+            # Sincronizar con proveedores_cuentas_pagar
+            pv_str = str(inv.get('punto_venta') or '').strip()
+            nro_str = str(inv.get('nro_comprobante') or '').strip()
+            pv = int(pv_str) if pv_str.isdigit() else 0
+            nro = int(nro_str) if nro_str.isdigit() else 0
+            if pv > 0 and nro > 0 and (pv, nro) in cp_by_pv_nro:
+                cp_metodo = metodo_summary
+                if len(ordered_methods) == 1:
+                    m0 = ordered_methods[0]
+                    if m0 == 'Efectivo': cp_metodo = 'Caja Chica'
+                    elif m0 == 'Galicia': cp_metodo = 'Banco'
+                    elif m0 == 'Mercado Pago': cp_metodo = 'MercadoPago'
+                    elif m0 == 'Tarjeta crédito': cp_metodo = 'Tarjeta'
+                    elif m0 == 'Cheque': cp_metodo = 'Cheque'
+                    elif m0 == 'Nota de Crédito': cp_metodo = 'Nota de Crédito'
+                for cp_id in cp_by_pv_nro[(pv, nro)]:
+                    cursor.execute('''
+                        UPDATE proveedores_cuentas_pagar
+                        SET estado='Pagado', monto_pagado=monto_total, fecha_pago=?, medio_pago=?, categoria_pago=?, fecha_acreditacion=?, updated_at=?, sync_status=0
+                        WHERE id=?
+                    ''', (fecha_pago, cp_metodo, categoria_pago, primary_fecha_acred, now_iso, cp_id))
+
+            facturas_resumen.append({
+                "id": inv['id'],
+                "comprobante": ist['comp_label'],
+                "imp_total": ist['imp_total'],
+                "nc_monto_aplicado": nc_inv_total,
+                "metodo_pago": metodo_summary
+            })
+
+        conn.commit()
+
+        parts = [f"{len(inv_states)} factura(s) pagada(s)"]
+        if nc_a_aplicar > 0.009:
+            nc_msg = f"NC aplicadas: $ {nc_a_aplicar:,.2f}"
+            if ncs_aplicadas_count > 0:
+                nc_msg += f" ({ncs_aplicadas_count} Aplicada(s)"
+                if ncs_parciales_count > 0:
+                    nc_msg += f", {ncs_parciales_count} Parcial(es)"
+                nc_msg += ")"
+            elif ncs_parciales_count > 0:
+                nc_msg += f" ({ncs_parciales_count} Parcial(es))"
+            parts.append(nc_msg)
+        if desembolso_neto > 0.009:
+            parts.append(f"Desembolso: $ {desembolso_neto:,.2f}")
+        else:
+            parts.append("Cubierto 100% con NC")
+
+        return {
+            "success": True,
+            "status_code": 200,
+            "liquidacion_id": liq_id,
+            "facturas_pagadas_count": len(inv_states),
+            "total_facturas": total_facturas,
+            "nc_aplicada_total": nc_a_aplicar,
+            "desembolso_neto": desembolso_neto,
+            "ncs_aplicadas_count": ncs_aplicadas_count,
+            "ncs_parciales_count": ncs_parciales_count,
+            "nc_aplicaciones_resumen": nc_resumen_list,
+            "facturas": facturas_resumen,
+            "message": f"Liquidación {liq_id} registrada: " + " · ".join(parts)
+        }
+    except Exception as e:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        return {"success": False, "status_code": 500, "message": f"Error al registrar la liquidación: {str(e)}"}
     finally:
         conn.close()
 

@@ -366,6 +366,120 @@
                 grid-template-columns: 1fr !important;
             }
         }
+
+        /* --- Modal de Liquidación Total o Parcial de Proveedor --- */
+        .btn-liquidar-prov {
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+            background: #16a34a;
+            color: #ffffff;
+            border: none;
+            border-radius: 9999px;
+            padding: 0.42rem 0.85rem;
+            font-size: 0.72rem;
+            font-weight: 800;
+            letter-spacing: 0.3px;
+            text-transform: uppercase;
+            cursor: pointer;
+            box-shadow: 0 4px 12px rgba(22, 163, 74, 0.25);
+            transition: all 0.16s ease;
+            white-space: nowrap;
+        }
+
+        .btn-liquidar-prov:hover {
+            background: #15803d;
+            transform: translateY(-1px);
+            box-shadow: 0 6px 14px rgba(21, 128, 61, 0.32);
+        }
+
+        .liq-invoice-row {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 10px;
+            padding: 0.55rem 0.75rem;
+            border-bottom: 1px solid #e2e8f0;
+            background: #ffffff;
+            color: #0f172a;
+            cursor: pointer;
+            transition: background 0.12s ease;
+        }
+
+        .liq-invoice-row:last-child {
+            border-bottom: none;
+        }
+
+        .liq-invoice-row:hover {
+            background: #f8fafc;
+        }
+
+        .liq-invoice-row.selected {
+            background: #eff6ff;
+        }
+
+        .liq-compare-grid {
+            display: grid;
+            grid-template-columns: 1fr 1fr;
+            gap: 10px;
+            margin-bottom: 0.85rem;
+        }
+
+        .liq-option-card {
+            border-radius: 11px;
+            padding: 0.85rem 0.95rem;
+            border: 2px solid #e2e8f0;
+            background: #ffffff;
+            color: #0f172a;
+            cursor: pointer;
+            transition: all 0.15s ease;
+            text-align: left;
+            position: relative;
+        }
+
+        .liq-option-card:hover:not(.disabled-card) {
+            border-color: #94a3b8;
+        }
+
+        .liq-option-card.active-plain {
+            border-color: #2563eb;
+            background: #eff6ff;
+            box-shadow: 0 4px 12px rgba(37, 99, 235, 0.12);
+        }
+
+        .liq-option-card.active-nc {
+            border-color: #0d9488;
+            background: #f0fdfa;
+            box-shadow: 0 4px 12px rgba(13, 148, 136, 0.14);
+        }
+
+        .liq-option-card.disabled-card {
+            opacity: 0.62;
+            cursor: not-allowed;
+            background: #f8fafc;
+        }
+
+        .liq-nc-item {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 8px;
+            padding: 0.45rem 0.65rem;
+            border-top: 1px dashed #99f6e4;
+            font-size: 0.76rem;
+            color: #0f172a;
+            cursor: pointer;
+        }
+
+        .liq-nc-item:hover {
+            background: rgba(13, 148, 136, 0.06);
+        }
+
+        @media (max-width: 640px) {
+            .liq-compare-grid {
+                grid-template-columns: 1fr;
+            }
+        }
     </style>
 </head>
 
@@ -1676,8 +1790,13 @@
                 <button type="button" onclick="closeModalPagoGeneral()" style="background: none; border: none; font-size: 1.35rem; cursor: pointer; color: #64748b;">&times;</button>
             </div>
             
-            <p id="modal-pago-desc" style="font-weight: 700; color: #0f172a; margin: 0 0 4px; font-size: 0.95rem;"></p>
-            <p id="modal-pago-monto" style="font-size: 1.25rem; font-weight: 800; color: var(--primary-accent); margin: 0 0 1rem;"></p>
+            <p id="modal-pago-desc" style="font-weight: 700; color: #0f172a; margin: 0 0 6px; font-size: 0.95rem;"></p>
+            <div style="display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; margin: 0 0 1rem;">
+                <p id="modal-pago-monto" style="font-size: 1.25rem; font-weight: 800; color: var(--primary-accent); margin: 0;"></p>
+                <button type="button" id="btn-abrir-liquidacion-prov" class="btn-liquidar-prov" onclick="openModalLiquidarProveedor()" style="display: none;" title="Pagar varias facturas de este proveedor juntas o seleccionar cuáles liquidar">
+                    <i class="fa-solid fa-layer-group"></i> Liquidar Total o Parcial
+                </button>
+            </div>
 
             <!-- Panel de Stock de Notas de Crédito del mismo proveedor (solo pago de factura ARCA) -->
             <div id="modal-nc-stock-panel" style="display: none; margin-bottom: 1rem;"></div>
@@ -1753,6 +1872,162 @@
 
                 <button type="submit" class="btn-portal-primary" id="btn-confirmar-pago-gen" style="width: 100%; padding: 0.8rem; font-size: 1rem;">
                     <i class="fa-solid fa-check"></i> Confirmar y Registrar Pago
+                </button>
+            </form>
+        </div>
+    </div>
+
+    <!-- Modal: Liquidar Proveedor (Total o Parcial — Selección de Facturas + Stock NC) -->
+    <div id="modal-liquidacion-proveedor" class="auth-overlay" style="display: none; z-index: 10002;">
+        <div class="auth-card" style="max-width: 740px; width: 96vw; max-height: 92vh; overflow-y: auto; text-align: left; padding: 1.5rem 1.75rem;">
+            <div style="display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 0.75rem; border-bottom: 1px solid #e2e8f0; padding-bottom: 0.7rem;">
+                <h3 style="margin: 0; font-size: 1.15rem; font-weight: 800; color: #0f172a; display: flex; align-items: center; gap: 8px;">
+                    <i class="fa-solid fa-layer-group" style="color: #16a34a;"></i> Liquidar Proveedor (Total o Parcial)
+                </h3>
+                <div style="display: flex; align-items: center; gap: 8px;">
+                    <button type="button" onclick="volverAPagoIndividualDesdeLiquidacion()" style="background: #f1f5f9; color: #334155; border: 1px solid #cbd5e1; border-radius: 7px; padding: 4px 10px; font-size: 0.76rem; font-weight: 700; cursor: pointer;">
+                        <i class="fa-solid fa-arrow-left"></i> Pago individual
+                    </button>
+                    <button type="button" onclick="closeModalLiquidarProveedor()" style="background: none; border: none; font-size: 1.35rem; cursor: pointer; color: #64748b; line-height: 1;">&times;</button>
+                </div>
+            </div>
+
+            <!-- Cabecera del Proveedor y Período -->
+            <div style="background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 10px; padding: 0.7rem 0.9rem; margin-bottom: 0.95rem; display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap;">
+                <div>
+                    <div id="liq-prov-nombre" style="font-weight: 800; color: #0f172a; font-size: 0.96rem;"></div>
+                    <div id="liq-prov-meta" style="font-size: 0.76rem; color: #475569; font-weight: 600; margin-top: 2px;"></div>
+                </div>
+                <span id="liq-periodo-badge" style="background: #eff6ff; color: #1d4ed8; border: 1px solid #bfdbfe; border-radius: 9999px; padding: 3px 10px; font-size: 0.74rem; font-weight: 800;"></span>
+            </div>
+
+            <!-- Estado de carga o sin facturas -->
+            <div id="liq-loading-box" style="display: none; padding: 1.5rem; text-align: center; color: #475569; font-weight: 600; font-size: 0.88rem;"></div>
+
+            <form id="form-liquidacion-proveedor" onsubmit="handleConfirmarLiquidacionProveedor(event)" style="display: none;">
+                <!-- 1. Lista de Facturas Pendientes (de más antigua a más actual) -->
+                <div style="margin-bottom: 1rem;">
+                    <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; margin-bottom: 6px;">
+                        <label style="font-size: 0.82rem; font-weight: 800; color: #0f172a; margin: 0;">
+                            <i class="fa-solid fa-list-check" style="color: var(--primary-accent);"></i> Facturas pendientes <span style="font-weight: 600; color: #64748b;">(más antigua → más actual)</span>
+                        </label>
+                        <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap;">
+                            <button type="button" onclick="selectAllLiquidacionFacturas()" style="background: #ecfdf5; color: #047857; border: 1px solid #a7f3d0; border-radius: 6px; padding: 2px 8px; font-size: 0.72rem; font-weight: 700; cursor: pointer;">Todas</button>
+                            <button type="button" onclick="selectOnlyOriginLiquidacionFactura()" style="background: #eff6ff; color: #1d4ed8; border: 1px solid #bfdbfe; border-radius: 6px; padding: 2px 8px; font-size: 0.72rem; font-weight: 700; cursor: pointer;">Solo actual</button>
+                            <button type="button" onclick="clearLiquidacionFacturas()" style="background: #f8fafc; color: #475569; border: 1px solid #cbd5e1; border-radius: 6px; padding: 2px 8px; font-size: 0.72rem; font-weight: 700; cursor: pointer;">Ninguna</button>
+                            <span id="liq-selected-counter" style="font-size: 0.74rem; font-weight: 800; color: #0f172a; background: #f1f5f9; padding: 2px 8px; border-radius: 6px;">0 seleccionadas</span>
+                        </div>
+                    </div>
+                    <div id="liq-facturas-list" style="max-height: 210px; overflow-y: auto; border: 1.5px solid #cbd5e1; border-radius: 10px; background: #ffffff;"></div>
+                </div>
+
+                <!-- 2. Comparativa explícita: Total SIN Stock NC vs. Total USANDO Stock NC -->
+                <div style="margin-bottom: 1rem;">
+                    <label style="font-size: 0.82rem; font-weight: 800; color: #0f172a; display: block; margin-bottom: 6px;">
+                        <i class="fa-solid fa-scale-balanced" style="color: #0d9488;"></i> Elegí cómo liquidar el total seleccionado:
+                    </label>
+                    <div class="liq-compare-grid">
+                        <!-- Opción A: SIN Stock NC -->
+                        <div id="liq-card-sin-nc" class="liq-option-card" onclick="setLiquidacionUsarNc(false)">
+                            <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 4px;">
+                                <span style="font-size: 0.74rem; font-weight: 800; text-transform: uppercase; color: #334155;">
+                                    <i id="liq-radio-sin-nc" class="fa-regular fa-circle" style="color: #2563eb;"></i> Sin usar Stock NC
+                                </span>
+                            </div>
+                            <div id="liq-total-sin-nc" style="font-size: 1.32rem; font-weight: 800; color: #0f172a;">$ 0</div>
+                            <div id="liq-sub-sin-nc" style="font-size: 0.73rem; font-weight: 600; color: #475569; margin-top: 3px;">Las NC quedan disponibles en stock</div>
+                        </div>
+
+                        <!-- Opción B: USANDO Stock NC -->
+                        <div id="liq-card-con-nc" class="liq-option-card" onclick="setLiquidacionUsarNc(true)">
+                            <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 4px; gap: 6px;">
+                                <span style="font-size: 0.74rem; font-weight: 800; text-transform: uppercase; color: #0f766e;">
+                                    <i id="liq-radio-con-nc" class="fa-regular fa-circle" style="color: #0d9488;"></i> <span id="liq-label-con-nc">Usando Stock de NC</span>
+                                </span>
+                                <span id="liq-nc-ahorro-pill" style="display: none; background: #ccfbf1; color: #0f766e; border: 1px solid #5eead4; border-radius: 6px; padding: 1px 6px; font-size: 0.68rem; font-weight: 800;"></span>
+                            </div>
+                            <div id="liq-total-con-nc" style="font-size: 1.32rem; font-weight: 800; color: #0f766e;">$ 0</div>
+                            <div id="liq-sub-con-nc" style="font-size: 0.73rem; font-weight: 600; color: #134e4a; margin-top: 3px;">Sin stock de NC disponible</div>
+                        </div>
+                    </div>
+
+                    <!-- Opción explícita para mostrar e incluir stock de NC de otros meses -->
+                    <div id="liq-otros-meses-bar" style="display: none; margin-bottom: 0.65rem;"></div>
+
+                    <!-- Acordeón desplegable de NCs (FIFO + Match exacto 1:1 + selección opcional) -->
+                    <div id="liq-nc-accordion-wrap" style="display: none; background: #f0fdfa; border: 1.5px solid #5eead4; border-radius: 10px; overflow: hidden;">
+                        <button type="button" onclick="toggleLiquidacionNcPanel()" style="width: 100%; background: transparent; border: none; padding: 0.6rem 0.85rem; display: flex; justify-content: space-between; align-items: center; gap: 8px; cursor: pointer; text-align: left; color: #0f172a;">
+                            <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
+                                <span style="font-size: 0.76rem; font-weight: 800; color: #0f766e;">
+                                    <i class="fa-solid fa-boxes-stacked"></i> <span id="liq-nc-accordion-title">Detalle Stock NC a aplicar</span>
+                                </span>
+                                <span id="liq-nc-state-summary" style="font-size: 0.71rem; font-weight: 700; color: #134e4a;"></span>
+                            </div>
+                            <i id="liq-nc-accordion-chevron" class="fa-solid fa-chevron-down" style="color: #0f766e; font-size: 0.82rem;"></i>
+                        </button>
+                        <div id="liq-nc-list-body" style="display: none; padding: 0 0.75rem 0.65rem;">
+                            <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 6px; padding: 4px 0 6px; font-size: 0.71rem; color: #115e59; font-weight: 600;">
+                                <span><i class="fa-solid fa-wand-magic-sparkles"></i> Orden óptimo: Match exacto 1:1 → FIFO (más antigua primero). Podés tildar/destildar NCs:</span>
+                                <div style="display: flex; gap: 6px;">
+                                    <button type="button" onclick="selectAllLiquidacionNcs()" style="background: #ffffff; color: #0f766e; border: 1px solid #5eead4; border-radius: 5px; padding: 1px 7px; font-size: 0.7rem; font-weight: 700; cursor: pointer;">Todas</button>
+                                    <button type="button" onclick="clearLiquidacionNcs()" style="background: #ffffff; color: #475569; border: 1px solid #cbd5e1; border-radius: 5px; padding: 1px 7px; font-size: 0.7rem; font-weight: 700; cursor: pointer;">Ninguna</button>
+                                </div>
+                            </div>
+                            <div id="liq-nc-items" style="max-height: 155px; overflow-y: auto; background: #ffffff; border: 1px solid #99f6e4; border-radius: 8px;"></div>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- 3. Categoría Obligatoria -->
+                <div style="margin-bottom: 0.9rem;">
+                    <label style="font-size: 0.82rem; font-weight: 700; color: #0f172a; display: block; margin-bottom: 5px;">
+                        <i class="fa-solid fa-tag" style="color: var(--primary-accent);"></i> Categoría para Pago <span style="color: var(--danger-accent);">* (Obligatorio)</span>:
+                    </label>
+                    <select id="liq-categoria" class="form-control" style="width: 100%; padding: 0.55rem 0.65rem; border-radius: 8px; border: 2px solid #93c5fd; font-weight: 700; font-size: 0.9rem; background: #eff6ff; color: #0f172a;" required>
+                        <option value="" disabled selected>Seleccione la categoría...</option>
+                        <option value="Pinamar">🏖️ Pinamar</option>
+                        <option value="Leloir">🌳 Leloir</option>
+                        <option value="Socios">🤝 Socios</option>
+                    </select>
+                </div>
+
+                <!-- 4A. Banner cuando está 100% cubierto con Stock NC -->
+                <div id="liq-covered-by-nc-banner" style="display: none; margin-bottom: 0.95rem; background: #f0fdfa; border: 1.5px solid #2dd4bf; border-radius: 10px; padding: 0.75rem 0.95rem; color: #0f766e; font-size: 0.82rem; font-weight: 700;">
+                    <i class="fa-solid fa-circle-check"></i> Total cubierto al 100% con Stock de Notas de Crédito — No se requiere desembolso en otros medios de pago.
+                </div>
+
+                <!-- 4B. Métodos de Pago Múltiples para el saldo a desembolsar -->
+                <div id="liq-payment-methods-box" style="margin-bottom: 0.95rem;">
+                    <div style="display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 6px;">
+                        <label style="font-size: 0.82rem; font-weight: 700; color: #0f172a; margin: 0;">
+                            <i class="fa-solid fa-wallet" style="color: var(--success-accent);"></i> Métodos de Pago del Saldo a Desembolsar <span style="color: var(--danger-accent);">*</span>:
+                        </label>
+                        <div style="display: flex; gap: 6px;">
+                            <button type="button" id="btn-liq-auto-balance" onclick="autoBalanceLastLiqLine()" style="display: none; background: #f0fdf4; color: #15803d; border: 1px solid #bbf7d0; border-radius: 6px; padding: 3px 9px; font-size: 0.74rem; font-weight: 700; cursor: pointer;">
+                                <i class="fa-solid fa-equals"></i> Ajustar último
+                            </button>
+                            <button type="button" onclick="addLiqPaymentLine()" style="background: #eff6ff; color: #1d4ed8; border: 1px solid #bfdbfe; border-radius: 6px; padding: 3px 9px; font-size: 0.76rem; font-weight: 700; cursor: pointer;">
+                                <i class="fa-solid fa-plus"></i> Agregar método
+                            </button>
+                        </div>
+                    </div>
+                    <div id="liq-pago-lines" style="display: flex; flex-direction: column; gap: 8px;"></div>
+                    <div id="liq-balance-bar" style="margin-top: 8px; padding: 0.58rem 0.8rem; border-radius: 8px; background: #f8fafc; border: 1px solid #e2e8f0; font-size: 0.8rem; font-weight: 700; color: #0f172a; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 6px;">
+                        <span>Asignado: <strong id="liq-sum-asignado">$ 0</strong></span>
+                        <span id="liq-restante-badge">Exacto ($ 0)</span>
+                    </div>
+                </div>
+
+                <!-- 5. Fecha de Pago -->
+                <div style="margin-bottom: 1.1rem;">
+                    <label style="font-size: 0.82rem; font-weight: 700; color: #0f172a; display: block; margin-bottom: 5px;">
+                        <i class="fa-solid fa-calendar" style="color: #64748b;"></i> Fecha de Pago:
+                    </label>
+                    <input type="date" id="liq-fecha-pago" class="form-control" style="width: 100%; padding: 0.55rem; border-radius: 8px; border: 1px solid #cbd5e1; font-weight: 600; color: #0f172a; box-sizing: border-box;" required>
+                </div>
+
+                <button type="submit" class="btn-portal-primary" id="btn-confirmar-liquidacion" style="width: 100%; padding: 0.82rem; font-size: 0.96rem; background: #16a34a;">
+                    <i class="fa-solid fa-check-double"></i> Confirmar Liquidación
                 </button>
             </form>
         </div>

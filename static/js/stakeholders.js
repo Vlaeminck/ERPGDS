@@ -668,9 +668,13 @@ function renderArcaCloudTable() {
 
             if (c.estado !== 'Pagado') {
                 const provStock = Number(c.proveedor_nc_stock || 0);
-                const stockPill = provStock > 0.01
-                    ? `<div style="margin-top: 3px;"><span class="badge" style="background: #f0fdfa; color: #0f766e; border: 1px solid #99f6e4; font-weight: 700; font-size: 0.68rem; padding: 1px 6px; border-radius: 5px;" title="Este proveedor tiene stock de Nota de Crédito disponible para usar al pagar esta factura">🏷️ NC disp: ${formatCurrency(provStock)}</span></div>`
-                    : '';
+                const provStockOtros = Number(c.proveedor_nc_stock_otros_meses || 0);
+                let stockPill = '';
+                if (provStock > 0.01) {
+                    stockPill = `<div style="margin-top: 3px;"><span class="badge" style="background: #f0fdfa; color: #0f766e; border: 1px solid #99f6e4; font-weight: 700; font-size: 0.68rem; padding: 1px 6px; border-radius: 5px;" title="Stock de Nota de Crédito disponible en este mes para este proveedor">🏷️ NC disp: ${formatCurrency(provStock)}</span></div>`;
+                } else if (provStockOtros > 0.01) {
+                    stockPill = `<div style="margin-top: 3px;"><span class="badge" style="background: #f8fafc; color: #475569; border: 1px solid #cbd5e1; font-weight: 700; font-size: 0.66rem; padding: 1px 6px; border-radius: 5px;" title="Sin NC en este mes; tiene stock disponible en otros meses (activable en el modal de pago)">🏷️ NC otros meses: ${formatCurrency(provStockOtros)}</span></div>`;
+                }
 
                 accionColContent = `
                     <div style="display: flex; flex-direction: column; align-items: center;">
@@ -778,14 +782,23 @@ async function openModalPagarArca(id, denomFallback = '', totalFallback = 0) {
 
     const round2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
     const totalRounded = round2(total);
+    const targetMes = (currentMonth && currentMonth !== 'all')
+        ? currentMonth
+        : (comp && comp.mes ? comp.mes : '');
 
     modalPagoState = {
         invoiceId: id,
         invoiceTotal: totalRounded,
         supplierName: denom,
         comprobante: compFmt,
+        ncMes: targetMes || 'all',
         ncStockTotal: comp ? round2(comp.proveedor_nc_stock || 0) : 0,
         ncStockList: [],
+        ncStockMesTotal: comp ? round2(comp.proveedor_nc_stock || 0) : 0,
+        ncStockMesList: [],
+        ncOtrosMesesTotal: comp ? round2(comp.proveedor_nc_stock_otros_meses || 0) : 0,
+        ncOtrosMesesList: [],
+        showOtrosMesesNc: false,
         lines: [{ metodo: 'Galicia', monto: totalRounded }]
     };
 
@@ -804,8 +817,10 @@ async function openModalPagarArca(id, denomFallback = '', totalFallback = 0) {
     const singleBox = document.getElementById('modal-pago-single-container');
     const multiBox = document.getElementById('modal-pago-multi-container');
     const ncPanel = document.getElementById('modal-nc-stock-panel');
+    const btnLiq = document.getElementById('btn-abrir-liquidacion-prov');
     if (singleBox) singleBox.style.display = 'none';
     if (multiBox) multiBox.style.display = 'block';
+    if (btnLiq) btnLiq.style.display = 'inline-flex';
     if (ncPanel) {
         ncPanel.style.display = 'block';
         ncPanel.innerHTML = `<div style="background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px; padding: 0.6rem 0.85rem; font-size: 0.8rem; color: #475569; font-weight: 600;">
@@ -816,13 +831,19 @@ async function openModalPagarArca(id, denomFallback = '', totalFallback = 0) {
     renderPaymentSplitLines();
     document.getElementById('modal-pago-general').style.display = 'flex';
 
-    // Consultar stock en vivo exclusivo del mismo proveedor desde el backend
+    // Consultar stock en vivo exclusivo del mismo proveedor (filtrado por mes seleccionado + detalle de otros meses)
     try {
-        const res = await fetch(`/api/arca_compras/${id}/nc_disponibles`);
+        const mesQuery = targetMes ? `?mes=${encodeURIComponent(targetMes)}` : '';
+        const res = await fetch(`/api/arca_compras/${id}/nc_disponibles${mesQuery}`);
         const data = await res.json();
         if (data && data.success && modalPagoState.invoiceId === id) {
-            modalPagoState.ncStockTotal = round2(data.total_disponible || 0);
-            modalPagoState.ncStockList = Array.isArray(data.ncs) ? data.ncs : [];
+            modalPagoState.ncMes = data.mes || targetMes || 'all';
+            modalPagoState.ncStockMesTotal = round2(data.total_disponible || 0);
+            modalPagoState.ncStockMesList = Array.isArray(data.ncs) ? data.ncs : [];
+            modalPagoState.ncOtrosMesesTotal = round2(data.otros_meses_total || 0);
+            modalPagoState.ncOtrosMesesList = Array.isArray(data.ncs_otros_meses) ? data.ncs_otros_meses : [];
+            modalPagoState.showOtrosMesesNc = false;
+            syncModalPagoActiveNcStock();
             renderModalNcStockPanel();
             renderPaymentSplitLines();
         }
@@ -832,6 +853,57 @@ async function openModalPagarArca(id, denomFallback = '', totalFallback = 0) {
     }
 }
 
+function syncModalPagoActiveNcStock() {
+    const round2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
+    if (modalPagoState.showOtrosMesesNc) {
+        modalPagoState.ncStockList = [
+            ...(modalPagoState.ncStockMesList || []),
+            ...(modalPagoState.ncOtrosMesesList || [])
+        ];
+        modalPagoState.ncStockTotal = round2(
+            Number(modalPagoState.ncStockMesTotal || 0) + Number(modalPagoState.ncOtrosMesesTotal || 0)
+        );
+    } else {
+        modalPagoState.ncStockList = [...(modalPagoState.ncStockMesList || [])];
+        modalPagoState.ncStockTotal = round2(modalPagoState.ncStockMesTotal || 0);
+    }
+}
+
+function toggleModalOtrosMesesNc() {
+    const round2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
+    if (!modalPagoState.ncOtrosMesesList || modalPagoState.ncOtrosMesesList.length === 0) return;
+
+    modalPagoState.showOtrosMesesNc = !modalPagoState.showOtrosMesesNc;
+    syncModalPagoActiveNcStock();
+
+    // Si desactivó otros meses y tenía asignada NC por encima del stock del mes, ajustar la línea limpiamente
+    if (!modalPagoState.showOtrosMesesNc) {
+        const stockNow = round2(modalPagoState.ncStockTotal || 0);
+        const invTot = round2(modalPagoState.invoiceTotal || 0);
+        const ncUsed = round2((modalPagoState.lines || [])
+            .filter(l => l.metodo === 'Nota de Crédito')
+            .reduce((acc, l) => acc + (Number(l.monto) || 0), 0));
+        if (ncUsed > stockNow + 0.01) {
+            const otherLines = (modalPagoState.lines || []).filter(l => l.metodo !== 'Nota de Crédito');
+            if (stockNow <= 0.009) {
+                modalPagoState.lines = otherLines.length > 0
+                    ? otherLines
+                    : [{ metodo: 'Galicia', monto: invTot }];
+                if (modalPagoState.lines.length === 1) modalPagoState.lines[0].monto = invTot;
+            } else {
+                const rem = round2(Math.max(0, invTot - stockNow));
+                const secMetodo = (otherLines[0] && otherLines[0].metodo) || 'Galicia';
+                modalPagoState.lines = rem > 0.01
+                    ? [{ metodo: 'Nota de Crédito', monto: stockNow }, { metodo: secMetodo, monto: rem }]
+                    : [{ metodo: 'Nota de Crédito', monto: invTot }];
+            }
+        }
+    }
+
+    renderModalNcStockPanel();
+    renderPaymentSplitLines();
+}
+
 function renderModalNcStockPanel() {
     const ncPanel = document.getElementById('modal-nc-stock-panel');
     if (!ncPanel) return;
@@ -839,6 +911,21 @@ function renderModalNcStockPanel() {
     const stock = Number(modalPagoState.ncStockTotal || 0);
     const list = modalPagoState.ncStockList || [];
     const invTotal = Number(modalPagoState.invoiceTotal || 0);
+    const otrosList = modalPagoState.ncOtrosMesesList || [];
+    const otrosTotal = Number(modalPagoState.ncOtrosMesesTotal || 0);
+    const hasOtros = otrosList.length > 0 && otrosTotal > 0.009;
+    const showOtros = Boolean(modalPagoState.showOtrosMesesNc);
+    const mesLabel = (modalPagoState.ncMes && modalPagoState.ncMes !== 'all') ? modalPagoState.ncMes : 'Todos los meses';
+
+    const otrosToggleHtml = hasOtros ? `
+        <div onclick="toggleModalOtrosMesesNc()" style="margin-top: 8px; padding: 0.45rem 0.65rem; border-radius: 8px; background: ${showOtros ? '#fef3c7' : '#ffffff'}; border: 1px solid ${showOtros ? '#f59e0b' : '#99f6e4'}; display: flex; align-items: center; justify-content: space-between; gap: 8px; cursor: pointer; font-size: 0.75rem; color: #0f172a; font-weight: 700;">
+            <span style="display: flex; align-items: center; gap: 7px;">
+                <input type="checkbox" ${showOtros ? 'checked' : ''} onclick="event.stopPropagation(); toggleModalOtrosMesesNc()" style="width: 15px; height: 15px; accent-color: #0d9488; cursor: pointer;">
+                <span>${showOtros ? 'Mostrando también stock de otros meses' : 'Mostrar stock de otros meses'}</span>
+            </span>
+            <span style="color: ${showOtros ? '#b45309' : '#0f766e'}; font-weight: 800; white-space: nowrap;">+${otrosList.length} NC · ${formatCurrency(otrosTotal)}</span>
+        </div>
+    ` : '';
 
     if (stock > 0.009) {
         const usable = Math.min(stock, invTotal);
@@ -846,20 +933,28 @@ function renderModalNcStockPanel() {
         const btnLabel = coversAll
             ? `Cubrir 100% con NC (${formatCurrency(usable)})`
             : `Usar stock NC (${formatCurrency(usable)}) + Resto`;
+        const scopeTag = (modalPagoState.ncMes && modalPagoState.ncMes !== 'all')
+            ? (showOtros ? `${mesLabel} + OTROS MESES` : `MES ${mesLabel}`)
+            : 'TODOS LOS MESES';
 
-        const ncItemsHtml = list.map(nc => `
-            <div style="display: flex; justify-content: space-between; align-items: center; font-size: 0.74rem; color: #134e4a; padding: 2px 0; border-top: 1px dashed #99f6e4;">
-                <span><strong>${escapeHtml(nc.fecha_emision || '-')}</strong> · NC ${escapeHtml(nc.comprobante || nc.id)} ${nc.estado === 'Parcial' ? '(Parcial)' : ''}</span>
-                <strong>${formatCurrency(nc.saldo_disponible)}</strong>
-            </div>
-        `).join('');
+        const ncItemsHtml = list.map(nc => {
+            const otroTag = nc.es_otro_mes
+                ? ` <span style="background: #fef3c7; color: #b45309; border: 1px solid #fcd34d; border-radius: 4px; padding: 0 4px; font-size: 0.64rem; font-weight: 800;">Otro mes · ${escapeHtml(nc.mes || '')}</span>`
+                : '';
+            return `
+                <div style="display: flex; justify-content: space-between; align-items: center; gap: 6px; font-size: 0.74rem; color: #134e4a; padding: 3px 0; border-top: 1px dashed #99f6e4;">
+                    <span><strong>${escapeHtml(nc.fecha_emision || '-')}</strong> · NC ${escapeHtml(nc.comprobante || nc.id)} ${nc.estado === 'Parcial' ? '(Parcial)' : ''}${otroTag}</span>
+                    <strong>${formatCurrency(nc.saldo_disponible)}</strong>
+                </div>
+            `;
+        }).join('');
 
         ncPanel.innerHTML = `
             <div style="background: #f0fdfa; border: 1.5px solid #5eead4; border-radius: 10px; padding: 0.75rem 0.9rem;">
                 <div style="display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 6px;">
                     <div>
-                        <div style="font-size: 0.74rem; font-weight: 800; text-transform: uppercase; color: #0f766e;">
-                            <i class="fa-solid fa-boxes-stacked"></i> Stock de NC del Proveedor (${list.length} disp.)
+                        <div style="font-size: 0.72rem; font-weight: 800; text-transform: uppercase; color: #0f766e;">
+                            <i class="fa-solid fa-boxes-stacked"></i> Stock NC · ${escapeHtml(scopeTag)} (${list.length} disp.)
                         </div>
                         <div style="font-size: 1.15rem; font-weight: 800; color: #0f172a;">
                             ${formatCurrency(stock)}
@@ -869,9 +964,19 @@ function renderModalNcStockPanel() {
                         <i class="fa-solid fa-wand-magic-sparkles"></i> ${btnLabel}
                     </button>
                 </div>
-                <div style="max-height: 92px; overflow-y: auto; margin-top: 4px;">
+                <div style="max-height: 98px; overflow-y: auto; margin-top: 4px;">
                     ${ncItemsHtml}
                 </div>
+                ${otrosToggleHtml}
+            </div>
+        `;
+    } else if (hasOtros) {
+        ncPanel.innerHTML = `
+            <div style="background: #f8fafc; border: 1.5px solid #cbd5e1; border-radius: 10px; padding: 0.65rem 0.85rem;">
+                <div style="font-size: 0.78rem; color: #334155; font-weight: 700;">
+                    <i class="fa-solid fa-calendar-xmark" style="color: #64748b;"></i> Este proveedor no tiene Notas de Crédito disponibles en <strong>${escapeHtml(mesLabel)}</strong>.
+                </div>
+                ${otrosToggleHtml}
             </div>
         `;
     } else {
@@ -990,13 +1095,19 @@ function renderPaymentSplitLines() {
     if (!container) return;
 
     const hasStock = Number(modalPagoState.ncStockTotal || 0) > 0.009;
+    const hasOtrosOnly = !hasStock && Number(modalPagoState.ncOtrosMesesTotal || 0) > 0.009;
     const stockFmt = formatCurrency(modalPagoState.ncStockTotal || 0);
+    const mesScopeTxt = (modalPagoState.ncMes && modalPagoState.ncMes !== 'all')
+        ? (modalPagoState.showOtrosMesesNc ? `${modalPagoState.ncMes} + otros` : modalPagoState.ncMes)
+        : '';
     const canRemove = modalPagoState.lines.length > 1;
 
     container.innerHTML = modalPagoState.lines.map((line, idx) => {
         const ncOptLabel = hasStock
-            ? `🏷️ Nota de Crédito (Stock: ${stockFmt})`
-            : `🏷️ Nota de Crédito (Sin stock para este proveedor)`;
+            ? `🏷️ Nota de Crédito (Stock${mesScopeTxt ? ' ' + mesScopeTxt : ''}: ${stockFmt})`
+            : (hasOtrosOnly
+                ? `🏷️ Nota de Crédito (Sin stock en ${modalPagoState.ncMes} · activá otros meses)`
+                : `🏷️ Nota de Crédito (Sin stock para este proveedor)`);
         const isCheque = line.metodo === 'Cheque';
 
         return `
@@ -1069,7 +1180,10 @@ function updatePaymentSplitBalance() {
 
     if (elWarn) {
         if (ncUsado > modalPagoState.ncStockTotal + 0.05) {
-            elWarn.innerHTML = `<i class="fa-solid fa-triangle-exclamation"></i> El monto de Nota de Crédito (${formatCurrency(ncUsado)}) supera el stock disponible de este proveedor (${formatCurrency(modalPagoState.ncStockTotal)}).`;
+            const otrosHint = (!modalPagoState.showOtrosMesesNc && Number(modalPagoState.ncOtrosMesesTotal || 0) > 0.009)
+                ? ` Podés tildar "Mostrar stock de otros meses" arriba (+${formatCurrency(modalPagoState.ncOtrosMesesTotal)}).`
+                : '';
+            elWarn.innerHTML = `<i class="fa-solid fa-triangle-exclamation"></i> El monto de Nota de Crédito (${formatCurrency(ncUsado)}) supera el stock disponible (${formatCurrency(modalPagoState.ncStockTotal)}).${otrosHint}`;
             elWarn.style.display = 'block';
             elWarn.style.background = '#fef2f2';
             elWarn.style.borderColor = '#fecaca';
@@ -1120,9 +1234,11 @@ function openModalPagarMes() {
     const singleBox = document.getElementById('modal-pago-single-container');
     const multiBox = document.getElementById('modal-pago-multi-container');
     const ncPanel = document.getElementById('modal-nc-stock-panel');
+    const btnLiq = document.getElementById('btn-abrir-liquidacion-prov');
     if (singleBox) singleBox.style.display = 'block';
     if (multiBox) multiBox.style.display = 'none';
     if (ncPanel) ncPanel.style.display = 'none';
+    if (btnLiq) btnLiq.style.display = 'none';
 
     document.getElementById('modal-pago-general').style.display = 'flex';
 }
@@ -1141,15 +1257,876 @@ function openModalPagarCuenta(id, prov, monto) {
     const singleBox = document.getElementById('modal-pago-single-container');
     const multiBox = document.getElementById('modal-pago-multi-container');
     const ncPanel = document.getElementById('modal-nc-stock-panel');
+    const btnLiq = document.getElementById('btn-abrir-liquidacion-prov');
     if (singleBox) singleBox.style.display = 'block';
     if (multiBox) multiBox.style.display = 'none';
     if (ncPanel) ncPanel.style.display = 'none';
+    if (btnLiq) btnLiq.style.display = 'none';
 
     document.getElementById('modal-pago-general').style.display = 'flex';
 }
 
 function closeModalPagoGeneral() {
     document.getElementById('modal-pago-general').style.display = 'none';
+}
+
+// ==========================================
+// MODAL: LIQUIDAR PROVEEDOR (TOTAL O PARCIAL + STOCK NC)
+// ==========================================
+
+let liquidacionState = {
+    originInvoiceId: null,
+    supplierName: '',
+    supplierAlias: '',
+    supplierCuit: '',
+    supplierSucursal: '',
+    mes: '',
+    facturas: [],           // ordenadas de más antigua a más actual
+    selectedFacturaIds: new Set(),
+    ncsMes: [],             // stock disponible del mes seleccionado (default)
+    ncsOtrosMeses: [],      // stock disponible de otros meses (opcional)
+    incluirOtrosMesesNc: false,
+    selectedNcIds: new Set(),
+    usarStockNc: false,
+    ncPanelOpen: false,
+    lines: []               // [{ metodo: 'Galicia', monto: ..., fecha_acreditacion?: '' }]
+};
+
+function _liqRound2(n) {
+    return Math.round((Number(n) || 0) * 100) / 100;
+}
+
+function getActiveLiquidacionNcs() {
+    if (liquidacionState.incluirOtrosMesesNc) {
+        return [...(liquidacionState.ncsMes || []), ...(liquidacionState.ncsOtrosMeses || [])];
+    }
+    return [...(liquidacionState.ncsMes || [])];
+}
+
+async function openModalLiquidarProveedor() {
+    const originId = modalPagoState && modalPagoState.invoiceId ? Number(modalPagoState.invoiceId) : null;
+    if (!originId) return;
+
+    // Preservar categoría y fecha que el usuario ya haya elegido en el modal individual
+    const prevCat = document.getElementById('modal-pago-categoria')?.value || '';
+    const prevFecha = document.getElementById('modal-pago-fecha')?.value || new Date().toISOString().split('T')[0];
+
+    closeModalPagoGeneral();
+
+    const modal = document.getElementById('modal-liquidacion-proveedor');
+    const loadingBox = document.getElementById('liq-loading-box');
+    const formEl = document.getElementById('form-liquidacion-proveedor');
+    if (!modal) return;
+
+    liquidacionState = {
+        originInvoiceId: originId,
+        supplierName: modalPagoState.supplierName || '',
+        supplierAlias: '',
+        supplierCuit: '',
+        supplierSucursal: '',
+        mes: currentMonth || 'all',
+        facturas: [],
+        selectedFacturaIds: new Set(),
+        ncsMes: [],
+        ncsOtrosMeses: [],
+        incluirOtrosMesesNc: false,
+        selectedNcIds: new Set(),
+        usarStockNc: false,
+        ncPanelOpen: false,
+        lines: []
+    };
+
+    document.getElementById('liq-prov-nombre').textContent = liquidacionState.supplierName || 'Cargando proveedor...';
+    document.getElementById('liq-prov-meta').textContent = 'Consultando facturas pendientes y stock de NC...';
+    const mesLabel = (currentMonth && currentMonth !== 'all') ? `Período: ${currentMonth}` : 'Todos los meses';
+    const sucSuffix = (currentSucursal === 'Pinamar' || currentSucursal === 'Leloir') ? ` · ${currentSucursal}` : '';
+    document.getElementById('liq-periodo-badge').textContent = `${mesLabel}${sucSuffix}`;
+
+    if (formEl) formEl.style.display = 'none';
+    if (loadingBox) {
+        loadingBox.style.display = 'block';
+        loadingBox.innerHTML = `<i class="fa-solid fa-spinner fa-spin" style="color: var(--primary-accent);"></i> Cargando facturas pendientes y stock de Notas de Crédito...`;
+    }
+    modal.style.display = 'flex';
+
+    try {
+        const qp = new URLSearchParams();
+        if (currentMonth) qp.set('mes', currentMonth);
+        if (currentSucursal && currentSucursal !== 'all') qp.set('sucursal', currentSucursal);
+        const queryStr = qp.toString() ? `?${qp.toString()}` : '';
+
+        const res = await fetch(`/api/arca_compras/${originId}/liquidacion_proveedor${queryStr}`);
+        const data = await res.json();
+
+        if (!data || !data.success) {
+            if (loadingBox) {
+                loadingBox.innerHTML = `<span style="color: #dc2626;"><i class="fa-solid fa-triangle-exclamation"></i> ${escapeHtml(data?.message || 'No se pudo cargar la liquidación del proveedor.')}</span>`;
+            }
+            return;
+        }
+
+        if (liquidacionState.originInvoiceId !== originId) return;
+
+        liquidacionState.supplierName = data.denominacion_emisor || liquidacionState.supplierName;
+        liquidacionState.supplierAlias = data.alias || '';
+        liquidacionState.supplierCuit = data.nro_doc_emisor || '';
+        liquidacionState.supplierSucursal = data.proveedor_sucursal || '';
+        liquidacionState.mes = data.mes || currentMonth || 'all';
+        liquidacionState.facturas = Array.isArray(data.facturas) ? data.facturas : [];
+        liquidacionState.ncsMes = Array.isArray(data.ncs) ? data.ncs : [];
+        liquidacionState.ncsOtrosMeses = Array.isArray(data.ncs_otros_meses) ? data.ncs_otros_meses : [];
+        liquidacionState.incluirOtrosMesesNc = false;
+
+        // Tildar todas las facturas pendientes del mes por defecto (Liquidación Total; destildar para Parcial)
+        liquidacionState.selectedFacturaIds = new Set(liquidacionState.facturas.map(f => Number(f.id)));
+        // Por defecto tildar solo las NCs del mes seleccionado
+        liquidacionState.selectedNcIds = new Set(liquidacionState.ncsMes.map(nc => Number(nc.id)));
+        // Si hay stock NC en el mes seleccionado, preseleccionar "Usando Stock de NC"
+        liquidacionState.usarStockNc = liquidacionState.ncsMes.length > 0 && Number(data.nc_stock_total || 0) > 0.009;
+        liquidacionState.ncPanelOpen = false;
+
+        const displayProv = liquidacionState.supplierAlias
+            ? `${liquidacionState.supplierAlias} (${liquidacionState.supplierName})`
+            : liquidacionState.supplierName;
+        const otrosMeta = liquidacionState.ncsOtrosMeses.length > 0
+            ? ` (+${liquidacionState.ncsOtrosMeses.length} en otros meses)`
+            : '';
+        document.getElementById('liq-prov-nombre').textContent = displayProv;
+        document.getElementById('liq-prov-meta').textContent = `CUIT: ${liquidacionState.supplierCuit || '-'} · ${liquidacionState.facturas.length} factura(s) pendiente(s) · ${liquidacionState.ncsMes.length} NC del mes${otrosMeta}`;
+        const pLbl = (liquidacionState.mes && liquidacionState.mes !== 'all') ? `Período: ${liquidacionState.mes}` : 'Todos los meses';
+        document.getElementById('liq-periodo-badge').textContent = `${pLbl}${sucSuffix}`;
+
+        if (liquidacionState.facturas.length === 0) {
+            if (loadingBox) {
+                loadingBox.innerHTML = `<i class="fa-solid fa-circle-info" style="color: #64748b;"></i> Este proveedor no tiene facturas pendientes en el período seleccionado.`;
+            }
+            return;
+        }
+
+        const suggestedCat = prevCat
+            || ((liquidacionState.supplierSucursal === 'Pinamar' || liquidacionState.supplierSucursal === 'Leloir') ? liquidacionState.supplierSucursal : '')
+            || ((currentSucursal === 'Pinamar' || currentSucursal === 'Leloir') ? currentSucursal : '');
+        document.getElementById('liq-categoria').value = suggestedCat;
+        document.getElementById('liq-fecha-pago').value = prevFecha;
+
+        const simInit = simulateLiquidacionAllocation();
+        liquidacionState.lines = simInit.activeTotalToPay > 0.01
+            ? [{ metodo: 'Galicia', monto: simInit.activeTotalToPay }]
+            : [];
+
+        if (loadingBox) loadingBox.style.display = 'none';
+        if (formEl) formEl.style.display = 'block';
+
+        renderLiquidacionUI(false);
+    } catch (err) {
+        console.error('Error cargando liquidación de proveedor:', err);
+        if (loadingBox) {
+            loadingBox.innerHTML = `<span style="color: #dc2626;"><i class="fa-solid fa-triangle-exclamation"></i> Error de conexión al cargar los comprobantes del proveedor.</span>`;
+        }
+    }
+}
+
+function closeModalLiquidarProveedor() {
+    const modal = document.getElementById('modal-liquidacion-proveedor');
+    if (modal) modal.style.display = 'none';
+}
+
+function volverAPagoIndividualDesdeLiquidacion() {
+    const id = liquidacionState.originInvoiceId;
+    closeModalLiquidarProveedor();
+    if (id) openModalPagarArca(id);
+}
+
+/**
+ * Simula en vivo exactamente el algoritmo del backend:
+ *   1) Match exacto 1:1 (al centavo <= $0.005) entre NC elegible y factura seleccionada
+ *   2) Cascada FIFO (NC más antigua -> factura más antigua)
+ * Retorna totales SIN NC, CON NC, y el estado proyectado de cada NC ('Aplicada' / 'Parcial' / 'En stock').
+ */
+function simulateLiquidacionAllocation() {
+    const selectedInvoices = (liquidacionState.facturas || [])
+        .filter(f => liquidacionState.selectedFacturaIds.has(Number(f.id)))
+        .sort((a, b) => {
+            const cmp = String(a.fecha_emision || '').localeCompare(String(b.fecha_emision || ''));
+            return cmp !== 0 ? cmp : (Number(a.id) - Number(b.id));
+        });
+
+    const totalSinNc = _liqRound2(selectedInvoices.reduce((acc, f) => acc + Number(f.imp_total || 0), 0));
+
+    const allNcs = getActiveLiquidacionNcs();
+    const allStockTotal = _liqRound2(allNcs.reduce((acc, nc) => acc + Number(nc.saldo_disponible || 0), 0));
+    const otrosMesesTotal = _liqRound2((liquidacionState.ncsOtrosMeses || []).reduce((acc, nc) => acc + Number(nc.saldo_disponible || 0), 0));
+
+    const invStates = selectedInvoices.map(f => ({
+        id: Number(f.id),
+        comprobante: f.comprobante || String(f.id),
+        remaining: _liqRound2(f.imp_total || 0)
+    }));
+
+    const ncSimMap = {};
+    const selectedNcStates = [];
+    allNcs.forEach(nc => {
+        const nid = Number(nc.id);
+        const isSel = liquidacionState.selectedNcIds.has(nid);
+        const saldo = _liqRound2(nc.saldo_disponible || 0);
+        const st = {
+            id: nid,
+            nc,
+            isSelected: isSel,
+            saldoInicial: saldo,
+            remaining: saldo,
+            usedAmount: 0,
+            isExactMatch: false,
+            targets: []
+        };
+        ncSimMap[nid] = st;
+        if (isSel && saldo > 0.009) {
+            selectedNcStates.push(st);
+        }
+    });
+
+    const selectedStockTotal = _liqRound2(selectedNcStates.reduce((acc, s) => acc + s.saldoInicial, 0));
+    const exactMatchFacturaIds = new Set();
+
+    // Simular siempre el escenario "Usando Stock NC" para mostrar la comparativa real en la tarjeta
+    if (totalSinNc > 0.009 && selectedNcStates.length > 0) {
+        // Fase 1: Exact Match 1:1 (al centavo)
+        for (const ist of invStates) {
+            if (ist.remaining <= 0.009) continue;
+            const matchNc = selectedNcStates.find(
+                nst => nst.usedAmount <= 0.001 && Math.abs(nst.remaining - ist.remaining) <= 0.005
+            );
+            if (matchNc) {
+                const take = _liqRound2(Math.min(ist.remaining, matchNc.remaining));
+                ist.remaining = _liqRound2(ist.remaining - take);
+                matchNc.remaining = _liqRound2(matchNc.remaining - take);
+                matchNc.usedAmount = _liqRound2(matchNc.usedAmount + take);
+                matchNc.isExactMatch = true;
+                matchNc.targets.push({ comprobante: ist.comprobante, monto: take });
+                exactMatchFacturaIds.add(ist.id);
+            }
+        }
+
+        // Fase 2: Cascada FIFO (NC más antigua -> factura más antigua)
+        for (const ist of invStates) {
+            if (ist.remaining <= 0.009) continue;
+            for (const nst of selectedNcStates) {
+                if (ist.remaining <= 0.009) break;
+                if (nst.remaining <= 0.009) continue;
+                const take = _liqRound2(Math.min(ist.remaining, nst.remaining));
+                if (take <= 0) continue;
+                ist.remaining = _liqRound2(ist.remaining - take);
+                nst.remaining = _liqRound2(nst.remaining - take);
+                nst.usedAmount = _liqRound2(nst.usedAmount + take);
+                nst.targets.push({ comprobante: ist.comprobante, monto: take });
+            }
+        }
+    }
+
+    let ncAAplicar = 0;
+    let aplicadasCount = 0;
+    let parcialesCount = 0;
+
+    Object.values(ncSimMap).forEach(st => {
+        if (st.usedAmount > 0.009) {
+            ncAAplicar = _liqRound2(ncAAplicar + st.usedAmount);
+            if (st.remaining <= 0.01) {
+                st.projectedStatus = 'Aplicada';
+                aplicadasCount += 1;
+            } else {
+                st.projectedStatus = 'Parcial';
+                parcialesCount += 1;
+            }
+        } else {
+            st.projectedStatus = 'En stock';
+        }
+    });
+
+    const totalConNc = _liqRound2(Math.max(0, totalSinNc - ncAAplicar));
+    const desembolsoConNc = totalConNc <= 0.009 ? 0 : totalConNc;
+    const activeTotalToPay = (liquidacionState.usarStockNc && selectedStockTotal > 0.009)
+        ? desembolsoConNc
+        : totalSinNc;
+    const activeNcUsed = (liquidacionState.usarStockNc && selectedStockTotal > 0.009)
+        ? ncAAplicar
+        : 0;
+
+    return {
+        selectedCount: selectedInvoices.length,
+        totalSinNc,
+        totalConNc: desembolsoConNc,
+        ncAAplicar,
+        allStockTotal,
+        otrosMesesTotal,
+        selectedStockTotal,
+        aplicadasCount,
+        parcialesCount,
+        ncSimMap,
+        exactMatchFacturaIds,
+        activeTotalToPay,
+        activeNcUsed
+    };
+}
+
+function syncLiqSingleLineToTotal(activeTotal) {
+    if (activeTotal <= 0.009) {
+        liquidacionState.lines = [];
+        return;
+    }
+    if (!liquidacionState.lines || liquidacionState.lines.length === 0) {
+        liquidacionState.lines = [{ metodo: 'Galicia', monto: activeTotal }];
+    } else if (liquidacionState.lines.length === 1) {
+        liquidacionState.lines[0].monto = activeTotal;
+    }
+}
+
+function toggleLiquidacionFactura(id) {
+    const numId = Number(id);
+    if (liquidacionState.selectedFacturaIds.has(numId)) {
+        liquidacionState.selectedFacturaIds.delete(numId);
+    } else {
+        liquidacionState.selectedFacturaIds.add(numId);
+    }
+    renderLiquidacionUI(true);
+}
+
+function selectAllLiquidacionFacturas() {
+    liquidacionState.selectedFacturaIds = new Set((liquidacionState.facturas || []).map(f => Number(f.id)));
+    renderLiquidacionUI(true);
+}
+
+function selectOnlyOriginLiquidacionFactura() {
+    liquidacionState.selectedFacturaIds = new Set();
+    if (liquidacionState.originInvoiceId) {
+        liquidacionState.selectedFacturaIds.add(Number(liquidacionState.originInvoiceId));
+    }
+    renderLiquidacionUI(true);
+}
+
+function clearLiquidacionFacturas() {
+    liquidacionState.selectedFacturaIds = new Set();
+    renderLiquidacionUI(true);
+}
+
+function setLiquidacionUsarNc(usar) {
+    const activeNcs = getActiveLiquidacionNcs();
+    const hasAnyStock = activeNcs.length > 0;
+    if (usar && !hasAnyStock) return;
+    liquidacionState.usarStockNc = Boolean(usar);
+    if (liquidacionState.usarStockNc && liquidacionState.selectedNcIds.size === 0 && hasAnyStock) {
+        liquidacionState.selectedNcIds = new Set(activeNcs.map(nc => Number(nc.id)));
+    }
+    renderLiquidacionUI(true);
+}
+
+function toggleLiquidacionOtrosMesesNc() {
+    const otros = liquidacionState.ncsOtrosMeses || [];
+    if (otros.length === 0) return;
+
+    liquidacionState.incluirOtrosMesesNc = !liquidacionState.incluirOtrosMesesNc;
+    if (liquidacionState.incluirOtrosMesesNc) {
+        // Incluir y tildar automáticamente las NCs de otros meses; si el mes no tenía stock, habilitar "Usando Stock de NC"
+        otros.forEach(nc => liquidacionState.selectedNcIds.add(Number(nc.id)));
+        if (!liquidacionState.usarStockNc && (liquidacionState.ncsMes || []).length === 0) {
+            liquidacionState.usarStockNc = true;
+        }
+    } else {
+        // Quitar las NCs de otros meses de la selección; si el mes actual no tiene NCs, volver a "Sin usar Stock NC"
+        otros.forEach(nc => liquidacionState.selectedNcIds.delete(Number(nc.id)));
+        if ((liquidacionState.ncsMes || []).length === 0) {
+            liquidacionState.usarStockNc = false;
+        }
+    }
+    renderLiquidacionUI(true);
+}
+
+function toggleLiquidacionNcPanel() {
+    liquidacionState.ncPanelOpen = !liquidacionState.ncPanelOpen;
+    const body = document.getElementById('liq-nc-list-body');
+    const chev = document.getElementById('liq-nc-accordion-chevron');
+    if (body) body.style.display = liquidacionState.ncPanelOpen ? 'block' : 'none';
+    if (chev) chev.className = liquidacionState.ncPanelOpen ? 'fa-solid fa-chevron-up' : 'fa-solid fa-chevron-down';
+}
+
+function toggleLiquidacionNcItem(ncId) {
+    const numId = Number(ncId);
+    if (liquidacionState.selectedNcIds.has(numId)) {
+        liquidacionState.selectedNcIds.delete(numId);
+    } else {
+        liquidacionState.selectedNcIds.add(numId);
+    }
+    renderLiquidacionUI(true);
+}
+
+function selectAllLiquidacionNcs() {
+    liquidacionState.selectedNcIds = new Set(getActiveLiquidacionNcs().map(nc => Number(nc.id)));
+    renderLiquidacionUI(true);
+}
+
+function clearLiquidacionNcs() {
+    liquidacionState.selectedNcIds = new Set();
+    renderLiquidacionUI(true);
+}
+
+function renderLiquidacionUI(autoSyncSingleLine = true) {
+    const sim = simulateLiquidacionAllocation();
+    if (autoSyncSingleLine) {
+        syncLiqSingleLineToTotal(sim.activeTotalToPay);
+    }
+
+    // 1. Contador y lista de facturas ordenadas de más antigua a más actual
+    const totalFcs = (liquidacionState.facturas || []).length;
+    const counterEl = document.getElementById('liq-selected-counter');
+    if (counterEl) {
+        const modeTxt = sim.selectedCount === totalFcs && totalFcs > 0
+            ? 'Total'
+            : (sim.selectedCount > 0 ? 'Parcial' : 'Sin selección');
+        counterEl.textContent = `${sim.selectedCount} de ${totalFcs} · ${modeTxt}`;
+    }
+
+    const listEl = document.getElementById('liq-facturas-list');
+    if (listEl) {
+        listEl.innerHTML = (liquidacionState.facturas || []).map(f => {
+            const fid = Number(f.id);
+            const checked = liquidacionState.selectedFacturaIds.has(fid);
+            const isOrigin = fid === Number(liquidacionState.originInvoiceId);
+            const isMatch = checked && liquidacionState.usarStockNc && sim.exactMatchFacturaIds.has(fid);
+            const originBadge = isOrigin
+                ? `<span style="background: #dbeafe; color: #1d4ed8; font-size: 0.65rem; font-weight: 800; padding: 1px 6px; border-radius: 5px;">Actual</span>`
+                : '';
+            const recBadge = f.factura_recibida
+                ? `<span title="Factura física recibida" style="color: #059669; font-size: 0.72rem;"><i class="fa-solid fa-circle-check"></i></span>`
+                : '';
+            const matchBadge = isMatch
+                ? `<span style="background: #ccfbf1; color: #0f766e; border: 1px solid #5eead4; font-size: 0.65rem; font-weight: 800; padding: 1px 6px; border-radius: 5px;" title="Coincide al centavo con una Nota de Crédito disponible">Match 1:1 NC</span>`
+                : '';
+            return `
+                <div class="liq-invoice-row ${checked ? 'selected' : ''}" onclick="toggleLiquidacionFactura(${fid})">
+                    <div style="display: flex; align-items: center; gap: 10px; min-width: 0;">
+                        <input type="checkbox" ${checked ? 'checked' : ''} onclick="event.stopPropagation(); toggleLiquidacionFactura(${fid})" style="width: 17px; height: 17px; accent-color: #2563eb; cursor: pointer; flex-shrink: 0;">
+                        <span style="font-family: monospace; font-size: 0.8rem; font-weight: 700; color: #334155; white-space: nowrap;">${escapeHtml(f.fecha_emision || '-')}</span>
+                        <span style="font-size: 0.82rem; font-weight: 700; color: #0f172a; white-space: nowrap;">FC ${escapeHtml(f.comprobante || f.id)}</span>
+                        ${originBadge}${recBadge}${matchBadge}
+                    </div>
+                    <span style="font-size: 0.88rem; font-weight: 800; color: #0f172a; white-space: nowrap;">${formatCurrencyExact(f.imp_total)}</span>
+                </div>
+            `;
+        }).join('');
+    }
+
+    // 2. Tarjetas comparativas SIN Stock NC vs. CON Stock NC (por defecto solo del mes seleccionado)
+    const activeNcs = getActiveLiquidacionNcs();
+    const otrosNcs = liquidacionState.ncsOtrosMeses || [];
+    const hasOtrosNcs = otrosNcs.length > 0 && sim.otrosMesesTotal > 0.009;
+    const hasStock = activeNcs.length > 0 && sim.allStockTotal > 0.009;
+    const mesScopeLabel = (liquidacionState.mes && liquidacionState.mes !== 'all')
+        ? (liquidacionState.incluirOtrosMesesNc ? `${liquidacionState.mes} + otros` : liquidacionState.mes)
+        : 'Todos';
+    const cardSin = document.getElementById('liq-card-sin-nc');
+    const cardCon = document.getElementById('liq-card-con-nc');
+    const radioSin = document.getElementById('liq-radio-sin-nc');
+    const radioCon = document.getElementById('liq-radio-con-nc');
+    const lblCon = document.getElementById('liq-label-con-nc');
+
+    if (cardSin) {
+        cardSin.classList.toggle('active-plain', !liquidacionState.usarStockNc);
+    }
+    if (cardCon) {
+        cardCon.classList.toggle('disabled-card', !hasStock);
+        cardCon.classList.toggle('active-nc', hasStock && liquidacionState.usarStockNc);
+    }
+    if (radioSin) {
+        radioSin.className = !liquidacionState.usarStockNc ? 'fa-solid fa-circle-dot' : 'fa-regular fa-circle';
+    }
+    if (radioCon) {
+        radioCon.className = (hasStock && liquidacionState.usarStockNc) ? 'fa-solid fa-circle-dot' : 'fa-regular fa-circle';
+    }
+    if (lblCon) {
+        lblCon.textContent = (liquidacionState.mes && liquidacionState.mes !== 'all')
+            ? `Usando Stock NC (${mesScopeLabel})`
+            : 'Usando Stock de NC';
+    }
+
+    const elTotSin = document.getElementById('liq-total-sin-nc');
+    const elSubSin = document.getElementById('liq-sub-sin-nc');
+    const elTotCon = document.getElementById('liq-total-con-nc');
+    const elSubCon = document.getElementById('liq-sub-con-nc');
+    const elPill = document.getElementById('liq-nc-ahorro-pill');
+
+    if (elTotSin) elTotSin.textContent = formatCurrencyExact(sim.totalSinNc);
+    if (elSubSin) {
+        elSubSin.textContent = hasStock
+            ? `Mantiene las ${activeNcs.length} NC en stock (${formatCurrency(sim.allStockTotal)})`
+            : 'Pago directo de facturas seleccionadas';
+    }
+
+    if (hasStock) {
+        if (elTotCon) elTotCon.textContent = formatCurrencyExact(sim.totalConNc);
+        if (elPill) {
+            if (sim.ncAAplicar > 0.009) {
+                elPill.style.display = 'inline-block';
+                elPill.textContent = `- ${formatCurrency(sim.ncAAplicar)} NC`;
+            } else {
+                elPill.style.display = 'none';
+            }
+        }
+        if (elSubCon) {
+            if (sim.selectedCount === 0) {
+                elSubCon.textContent = `Stock NC (${mesScopeLabel}): ${formatCurrencyExact(sim.selectedStockTotal)}`;
+            } else if (sim.selectedStockTotal <= 0.009) {
+                elSubCon.textContent = `Sin NCs tildadas en el desplegable`;
+            } else {
+                const stateParts = [];
+                if (sim.aplicadasCount > 0) stateParts.push(`${sim.aplicadasCount} NC → Aplicada`);
+                if (sim.parcialesCount > 0) stateParts.push(`${sim.parcialesCount} NC → Parcial`);
+                const stateTxt = stateParts.length > 0 ? stateParts.join(' · ') : 'Sin consumo';
+                elSubCon.innerHTML = `<strong>${stateTxt}</strong>${sim.totalConNc <= 0.009 ? ' · Cubierto 100%' : ''}`;
+            }
+        }
+    } else {
+        if (elTotCon) elTotCon.textContent = formatCurrencyExact(sim.totalSinNc);
+        if (elPill) elPill.style.display = 'none';
+        if (elSubCon) {
+            elSubCon.textContent = hasOtrosNcs
+                ? `Sin NC en ${liquidacionState.mes} (hay ${formatCurrency(sim.otrosMesesTotal)} en otros meses)`
+                : 'Este proveedor no tiene stock de NC disponible';
+        }
+    }
+
+    // 2B. Toggle explícito para mostrar e incluir stock de NC de otros meses
+    const otrosBar = document.getElementById('liq-otros-meses-bar');
+    if (otrosBar) {
+        if (hasOtrosNcs) {
+            const incOtros = Boolean(liquidacionState.incluirOtrosMesesNc);
+            otrosBar.style.display = 'block';
+            otrosBar.innerHTML = `
+                <div onclick="toggleLiquidacionOtrosMesesNc()" style="padding: 0.5rem 0.75rem; border-radius: 9px; background: ${incOtros ? '#fef3c7' : '#f8fafc'}; border: 1.5px solid ${incOtros ? '#f59e0b' : '#cbd5e1'}; display: flex; align-items: center; justify-content: space-between; gap: 8px; cursor: pointer; font-size: 0.76rem; color: #0f172a; font-weight: 700;">
+                    <span style="display: flex; align-items: center; gap: 8px;">
+                        <input type="checkbox" ${incOtros ? 'checked' : ''} onclick="event.stopPropagation(); toggleLiquidacionOtrosMesesNc()" style="width: 15px; height: 15px; accent-color: #0d9488; cursor: pointer;">
+                        <span>${incOtros ? 'Incluyendo stock de NC de otros meses (priorizando mes actual)' : 'Mostrar e incluir stock de NC de otros meses'}</span>
+                    </span>
+                    <span style="color: ${incOtros ? '#b45309' : '#0f766e'}; font-weight: 800; white-space: nowrap;">+${otrosNcs.length} NC · ${formatCurrency(sim.otrosMesesTotal)}</span>
+                </div>
+            `;
+        } else {
+            otrosBar.style.display = 'none';
+            otrosBar.innerHTML = '';
+        }
+    }
+
+    // 3. Acordeón desplegable de NCs
+    const accWrap = document.getElementById('liq-nc-accordion-wrap');
+    if (accWrap) {
+        if (hasStock && liquidacionState.usarStockNc) {
+            accWrap.style.display = 'block';
+            const selNcCnt = activeNcs.filter(nc => liquidacionState.selectedNcIds.has(Number(nc.id))).length;
+            const totNcCnt = activeNcs.length;
+            const titleEl = document.getElementById('liq-nc-accordion-title');
+            const sumEl = document.getElementById('liq-nc-state-summary');
+            const bodyEl = document.getElementById('liq-nc-list-body');
+            const chevEl = document.getElementById('liq-nc-accordion-chevron');
+
+            if (titleEl) titleEl.textContent = `Notas de Crédito a aplicar (${selNcCnt} de ${totNcCnt} tildadas · ${formatCurrencyExact(sim.ncAAplicar)})`;
+            if (sumEl) {
+                const badges = [];
+                if (sim.aplicadasCount > 0) badges.push(`<span style="background:#0d9488; color:#ffffff; padding:1px 6px; border-radius:5px;">${sim.aplicadasCount} Aplicada</span>`);
+                if (sim.parcialesCount > 0) badges.push(`<span style="background:#0284c7; color:#ffffff; padding:1px 6px; border-radius:5px;">${sim.parcialesCount} Parcial</span>`);
+                sumEl.innerHTML = badges.join(' ');
+            }
+            if (bodyEl) bodyEl.style.display = liquidacionState.ncPanelOpen ? 'block' : 'none';
+            if (chevEl) chevEl.className = liquidacionState.ncPanelOpen ? 'fa-solid fa-chevron-up' : 'fa-solid fa-chevron-down';
+
+            const ncItemsEl = document.getElementById('liq-nc-items');
+            if (ncItemsEl) {
+                ncItemsEl.innerHTML = activeNcs.map(nc => {
+                    const nid = Number(nc.id);
+                    const st = sim.ncSimMap[nid];
+                    const isChecked = st ? st.isSelected : false;
+                    let projBadge = `<span style="background:#f1f5f9; color:#64748b; padding:1px 6px; border-radius:5px; font-weight:700; font-size:0.68rem;">En stock</span>`;
+                    if (st && st.projectedStatus === 'Aplicada') {
+                        projBadge = `<span style="background:#ccfbf1; color:#0f766e; border:1px solid #5eead4; padding:1px 6px; border-radius:5px; font-weight:800; font-size:0.68rem;">→ Aplicada</span>`;
+                    } else if (st && st.projectedStatus === 'Parcial') {
+                        projBadge = `<span style="background:#e0f2fe; color:#0369a1; border:1px solid #7dd3fc; padding:1px 6px; border-radius:5px; font-weight:800; font-size:0.68rem;" title="Se usarán ${formatCurrencyExact(st.usedAmount)} y sobran ${formatCurrencyExact(st.remaining)}">→ Parcial (usa ${formatCurrency(st.usedAmount)})</span>`;
+                    }
+                    const exactTag = (st && st.isExactMatch)
+                        ? `<span style="background:#fef3c7; color:#b45309; padding:1px 5px; border-radius:4px; font-weight:800; font-size:0.65rem;">Match 1:1</span>`
+                        : '';
+                    const otroMesTag = nc.es_otro_mes
+                        ? `<span style="background:#fef3c7; color:#b45309; border:1px solid #fcd34d; padding:1px 5px; border-radius:4px; font-weight:800; font-size:0.64rem;">Otro mes · ${escapeHtml(nc.mes || '')}</span>`
+                        : '';
+                    return `
+                        <div class="liq-nc-item" onclick="toggleLiquidacionNcItem(${nid})">
+                            <div style="display:flex; align-items:center; gap:7px; min-width:0; flex-wrap:wrap;">
+                                <input type="checkbox" ${isChecked ? 'checked' : ''} onclick="event.stopPropagation(); toggleLiquidacionNcItem(${nid})" style="width:15px; height:15px; accent-color:#0d9488; cursor:pointer; flex-shrink:0;">
+                                <span style="font-family:monospace; font-weight:700; color:#334155;">${escapeHtml(nc.fecha_emision || '-')}</span>
+                                <span style="font-weight:700; color:#0f172a;">NC ${escapeHtml(nc.comprobante || nc.id)}</span>
+                                ${otroMesTag}${exactTag}
+                            </div>
+                            <div style="display:flex; align-items:center; gap:7px; flex-shrink:0;">
+                                <strong style="color:#0f172a;">${formatCurrencyExact(nc.saldo_disponible)}</strong>
+                                ${projBadge}
+                            </div>
+                        </div>
+                    `;
+                }).join('');
+            }
+        } else {
+            accWrap.style.display = 'none';
+        }
+    }
+
+    // 4. Medios de pago reales vs. 100% cubierto con NC
+    const bannerNc100 = document.getElementById('liq-covered-by-nc-banner');
+    const payBox = document.getElementById('liq-payment-methods-box');
+    const isCovered100 = sim.selectedCount > 0 && sim.activeTotalToPay <= 0.009 && sim.activeNcUsed > 0.009;
+
+    if (bannerNc100) bannerNc100.style.display = isCovered100 ? 'block' : 'none';
+    if (payBox) payBox.style.display = (sim.selectedCount > 0 && !isCovered100) ? 'block' : 'none';
+
+    renderLiqPaymentLines(sim);
+}
+
+function addLiqPaymentLine() {
+    const sim = simulateLiquidacionAllocation();
+    const assigned = _liqRound2((liquidacionState.lines || []).reduce((acc, l) => acc + (Number(l.monto) || 0), 0));
+    const remaining = _liqRound2(Math.max(0, sim.activeTotalToPay - assigned));
+
+    const used = new Set((liquidacionState.lines || []).map(l => l.metodo));
+    const candidates = ['Galicia', 'Tarjeta crédito', 'Efectivo', 'Mercado Pago', 'Cheque'];
+    const nextMethod = candidates.find(m => !used.has(m)) || 'Galicia';
+
+    const newLine = { metodo: nextMethod, monto: remaining > 0 ? remaining : 0 };
+    if (nextMethod === 'Cheque') newLine.fecha_acreditacion = '';
+    liquidacionState.lines.push(newLine);
+    renderLiqPaymentLines(sim);
+}
+
+function removeLiqPaymentLine(idx) {
+    if (liquidacionState.lines.length <= 1) return;
+    liquidacionState.lines.splice(idx, 1);
+    renderLiqPaymentLines(simulateLiquidacionAllocation());
+}
+
+function autoBalanceLastLiqLine() {
+    const sim = simulateLiquidacionAllocation();
+    if (!liquidacionState.lines || liquidacionState.lines.length === 0) return;
+    const sumBeforeLast = _liqRound2(
+        liquidacionState.lines.slice(0, -1).reduce((acc, l) => acc + (Number(l.monto) || 0), 0)
+    );
+    const needed = _liqRound2(Math.max(0, sim.activeTotalToPay - sumBeforeLast));
+    liquidacionState.lines[liquidacionState.lines.length - 1].monto = needed;
+    renderLiqPaymentLines(sim);
+}
+
+function onLiqMethodChange(idx, val) {
+    if (!liquidacionState.lines[idx]) return;
+    const prev = liquidacionState.lines[idx].metodo;
+    liquidacionState.lines[idx].metodo = val;
+    if (val === 'Cheque' || prev === 'Cheque') {
+        if (val !== 'Cheque') delete liquidacionState.lines[idx].fecha_acreditacion;
+        else if (!liquidacionState.lines[idx].fecha_acreditacion) liquidacionState.lines[idx].fecha_acreditacion = '';
+        renderLiqPaymentLines(simulateLiquidacionAllocation());
+        return;
+    }
+    updateLiqBalanceBar(simulateLiquidacionAllocation());
+}
+
+function onLiqAmountInput(idx, rawVal) {
+    if (!liquidacionState.lines[idx]) return;
+    const val = parseFloat(rawVal);
+    liquidacionState.lines[idx].monto = isNaN(val) ? 0 : val;
+    updateLiqBalanceBar(simulateLiquidacionAllocation());
+}
+
+function onLiqFechaAcredChange(idx, val) {
+    if (!liquidacionState.lines[idx]) return;
+    liquidacionState.lines[idx].fecha_acreditacion = val || '';
+}
+
+function renderLiqPaymentLines(sim) {
+    const container = document.getElementById('liq-pago-lines');
+    const btnAutoBal = document.getElementById('btn-liq-auto-balance');
+    if (btnAutoBal) {
+        btnAutoBal.style.display = (liquidacionState.lines || []).length > 1 ? 'inline-block' : 'none';
+    }
+    if (!container) return;
+
+    const lines = liquidacionState.lines || [];
+    const canRemove = lines.length > 1;
+
+    container.innerHTML = lines.map((line, idx) => {
+        const isCheque = line.metodo === 'Cheque';
+        return `
+            <div style="display: flex; flex-direction: column; gap: 6px;">
+                <div style="display: grid; grid-template-columns: 1fr 155px ${canRemove ? '32px' : ''}; gap: 8px; align-items: center;">
+                    <select class="form-control" onchange="onLiqMethodChange(${idx}, this.value)" style="width: 100%; padding: 0.5rem 0.6rem; border-radius: 8px; border: 1px solid #cbd5e1; font-weight: 700; font-size: 0.86rem; color: #0f172a; background: #ffffff;">
+                        <option value="Galicia" ${line.metodo === 'Galicia' ? 'selected' : ''}>🟧 Banco Galicia</option>
+                        <option value="Mercado Pago" ${line.metodo === 'Mercado Pago' ? 'selected' : ''}>🟦 Mercado Pago</option>
+                        <option value="Efectivo" ${line.metodo === 'Efectivo' ? 'selected' : ''}>🟩 Efectivo / Caja Chica</option>
+                        <option value="Tarjeta crédito" ${line.metodo === 'Tarjeta crédito' ? 'selected' : ''}>🟪 Tarjeta de Crédito</option>
+                        <option value="Cheque" ${line.metodo === 'Cheque' ? 'selected' : ''}>🧾 Cheque</option>
+                    </select>
+                    <div style="position: relative;">
+                        <span style="position: absolute; left: 9px; top: 50%; transform: translateY(-50%); color: #64748b; font-weight: 700; font-size: 0.85rem;">$</span>
+                        <input type="number" step="0.01" min="0.01" value="${line.monto > 0 ? line.monto : ''}" oninput="onLiqAmountInput(${idx}, this.value)" placeholder="0.00" style="width: 100%; padding: 0.5rem 0.5rem 0.5rem 1.45rem; border-radius: 8px; border: 1px solid #cbd5e1; font-weight: 800; font-size: 0.88rem; color: #0f172a; text-align: right; box-sizing: border-box;">
+                    </div>
+                    ${canRemove ? `
+                        <button type="button" onclick="removeLiqPaymentLine(${idx})" title="Quitar método" style="background: #fef2f2; color: #dc2626; border: 1px solid #fecaca; border-radius: 8px; height: 34px; width: 32px; cursor: pointer; font-weight: 800;">
+                            &times;
+                        </button>
+                    ` : ''}
+                </div>
+                ${isCheque ? `
+                    <div style="background: #ecfeff; border: 1.5px solid #67e8f9; border-radius: 9px; padding: 0.6rem 0.8rem; display: flex; flex-direction: column; gap: 4px;">
+                        <label style="font-size: 0.76rem; font-weight: 800; color: #0e7490; margin: 0;">
+                            <i class="fa-solid fa-money-check-dollar"></i> Paso extra — Fecha de Acreditación al proveedor <span style="color: #dc2626;">*</span>:
+                        </label>
+                        <input type="date" value="${escapeHtml(line.fecha_acreditacion || '')}" onchange="onLiqFechaAcredChange(${idx}, this.value)" oninput="onLiqFechaAcredChange(${idx}, this.value)" style="width: 100%; padding: 0.45rem 0.55rem; border-radius: 7px; border: 1px solid #67e8f9; font-weight: 700; font-size: 0.84rem; color: #0f172a; background: #ffffff; box-sizing: border-box;">
+                    </div>
+                ` : ''}
+            </div>
+        `;
+    }).join('');
+
+    updateLiqBalanceBar(sim);
+}
+
+function updateLiqBalanceBar(sim) {
+    const target = _liqRound2(sim.activeTotalToPay || 0);
+    const sumAsignado = _liqRound2((liquidacionState.lines || []).reduce((acc, l) => acc + (Number(l.monto) || 0), 0));
+    const restante = _liqRound2(target - sumAsignado);
+
+    const elSum = document.getElementById('liq-sum-asignado');
+    const elRest = document.getElementById('liq-restante-badge');
+    const elBar = document.getElementById('liq-balance-bar');
+    const btnSub = document.getElementById('btn-confirmar-liquidacion');
+
+    if (elSum) elSum.textContent = formatCurrencyExact(sumAsignado);
+    if (elRest && elBar) {
+        if (Math.abs(restante) <= 0.05) {
+            elRest.innerHTML = `<span style="color: #059669;"><i class="fa-solid fa-circle-check"></i> Exacto ($ 0)</span>`;
+            elBar.style.background = '#f0fdf4';
+            elBar.style.borderColor = '#bbf7d0';
+        } else if (restante > 0.05) {
+            elRest.innerHTML = `<span style="color: #d97706;">Faltan: ${formatCurrencyExact(restante)}</span>`;
+            elBar.style.background = '#fffbeb';
+            elBar.style.borderColor = '#fde68a';
+        } else {
+            elRest.innerHTML = `<span style="color: #dc2626;">Excede por: ${formatCurrencyExact(Math.abs(restante))}</span>`;
+            elBar.style.background = '#fef2f2';
+            elBar.style.borderColor = '#fecaca';
+        }
+    }
+
+    if (btnSub) {
+        if (sim.selectedCount === 0) {
+            btnSub.disabled = true;
+            btnSub.style.opacity = '0.55';
+            btnSub.innerHTML = `<i class="fa-solid fa-hand-pointer"></i> Seleccioná al menos una factura`;
+        } else {
+            const balanced = target <= 0.009 || Math.abs(restante) <= 0.05;
+            btnSub.disabled = !balanced;
+            btnSub.style.opacity = balanced ? '1' : '0.65';
+            const fcTxt = `${sim.selectedCount} factura${sim.selectedCount === 1 ? '' : 's'}`;
+            if (sim.activeNcUsed > 0.009 && target <= 0.009) {
+                btnSub.innerHTML = `<i class="fa-solid fa-check-double"></i> Confirmar Liquidación (${fcTxt} · 100% con Stock NC)`;
+            } else if (sim.activeNcUsed > 0.009) {
+                btnSub.innerHTML = `<i class="fa-solid fa-check-double"></i> Confirmar Liquidación (${fcTxt} · ${formatCurrency(target)} + NC ${formatCurrency(sim.activeNcUsed)})`;
+            } else {
+                btnSub.innerHTML = `<i class="fa-solid fa-check-double"></i> Confirmar Liquidación (${fcTxt} · ${formatCurrency(target)})`;
+            }
+        }
+    }
+}
+
+async function handleConfirmarLiquidacionProveedor(e) {
+    e.preventDefault();
+    const sim = simulateLiquidacionAllocation();
+    if (sim.selectedCount === 0) {
+        showToast('Seleccioná al menos una factura para liquidar', 'error');
+        return;
+    }
+
+    const categoria = document.getElementById('liq-categoria')?.value || '';
+    const fecha = document.getElementById('liq-fecha-pago')?.value || new Date().toISOString().split('T')[0];
+    if (!categoria) {
+        showToast('Debe seleccionar obligatoriamente una Categoría para Pago (Pinamar, Leloir o Socios)', 'error');
+        document.getElementById('liq-categoria')?.focus();
+        return;
+    }
+
+    const usarNc = Boolean(liquidacionState.usarStockNc && sim.selectedStockTotal > 0.009);
+    const activeNcIdSet = new Set(getActiveLiquidacionNcs().map(nc => Number(nc.id)));
+    const ncIdsSel = usarNc
+        ? Array.from(liquidacionState.selectedNcIds).filter(id => activeNcIdSet.has(Number(id)))
+        : [];
+
+    let validLines = [];
+    if (sim.activeTotalToPay > 0.05) {
+        validLines = (liquidacionState.lines || [])
+            .map(l => {
+                const item = { metodo: l.metodo, monto: _liqRound2(l.monto) };
+                if (l.metodo === 'Cheque') item.fecha_acreditacion = String(l.fecha_acreditacion || '').trim();
+                return item;
+            })
+            .filter(l => l.monto > 0);
+
+        if (validLines.length === 0) {
+            showToast('Ingrese al menos un método de pago para cubrir el saldo a desembolsar', 'error');
+            return;
+        }
+        const missingChequeDate = validLines.find(l => l.metodo === 'Cheque' && !l.fecha_acreditacion);
+        if (missingChequeDate) {
+            showToast('Para pagos con Cheque debe indicar obligatoriamente la Fecha de Acreditación al proveedor', 'error');
+            return;
+        }
+        const sumAsignado = _liqRound2(validLines.reduce((acc, l) => acc + l.monto, 0));
+        if (Math.abs(sumAsignado - sim.activeTotalToPay) > 0.05) {
+            showToast(`La suma de los pagos (${formatCurrencyExact(sumAsignado)}) debe coincidir con el saldo a pagar (${formatCurrencyExact(sim.activeTotalToPay)})`, 'error');
+            return;
+        }
+    }
+
+    // Ordenar factura_ids igual que en pantalla (más antigua a más actual)
+    const orderedFacturaIds = (liquidacionState.facturas || [])
+        .filter(f => liquidacionState.selectedFacturaIds.has(Number(f.id)))
+        .map(f => Number(f.id));
+
+    const btn = document.getElementById('btn-confirmar-liquidacion');
+    if (btn) {
+        btn.disabled = true;
+        btn.innerHTML = `<i class="fa-solid fa-spinner fa-spin"></i> Registrando liquidación...`;
+    }
+
+    try {
+        const res = await fetch('/api/arca_compras/liquidar_proveedor', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                factura_ids: orderedFacturaIds,
+                usar_stock_nc: usarNc,
+                nc_ids_seleccionadas: usarNc ? ncIdsSel : [],
+                incluir_otros_meses: Boolean(liquidacionState.incluirOtrosMesesNc),
+                nc_mes: liquidacionState.mes || '',
+                pagos: validLines,
+                categoria_pago: categoria,
+                fecha_pago: fecha
+            })
+        });
+        const data = await res.json();
+        if (data && data.success) {
+            showToast(data.message || `Liquidación registrada (${orderedFacturaIds.length} facturas)`, 'success');
+            closeModalLiquidarProveedor();
+            fetchAllData();
+        } else {
+            showToast(data?.message || 'Error al registrar la liquidación', 'error');
+            updateLiqBalanceBar(simulateLiquidacionAllocation());
+        }
+    } catch (ex) {
+        console.error('Error al liquidar proveedor:', ex);
+        showToast('Error de conexión al registrar la liquidación', 'error');
+        updateLiqBalanceBar(simulateLiquidacionAllocation());
+    }
 }
 
 async function handleConfirmarPagoGeneral(e) {
@@ -1208,7 +2185,9 @@ async function handleConfirmarPagoGeneral(e) {
                 body: JSON.stringify({
                     pagos: validLines,
                     categoria_pago: categoria,
-                    fecha_pago: fecha
+                    fecha_pago: fecha,
+                    incluir_otros_meses: Boolean(modalPagoState.showOtrosMesesNc),
+                    nc_mes: modalPagoState.ncMes || ''
                 })
             });
             const data = await res.json();

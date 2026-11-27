@@ -190,6 +190,7 @@ def api_arca_compras():
 
 @app.route('/api/arca_compras/<int:item_id>/nc_disponibles', methods=['GET'])
 def api_arca_nc_disponibles(item_id):
+    mes_param = str(request.args.get('mes', '') or '').strip()
     conn = db_manager.get_connection()
     cursor = conn.cursor()
     try:
@@ -198,8 +199,11 @@ def api_arca_nc_disponibles(item_id):
         if not row:
             return jsonify({"success": False, "message": "Comprobante no encontrado"}), 404
         inv = dict(row)
-        total_disp, ncs = db_manager.get_available_ncs_for_provider(
-            conn, inv.get('nro_doc_emisor'), inv.get('denominacion_emisor')
+        inv_mes = str(inv.get('mes') or '').strip() or str(inv.get('fecha_emision') or '').strip()[:7]
+        target_mes = mes_param if mes_param else inv_mes
+
+        nc_split = db_manager.get_available_ncs_split_by_month(
+            conn, inv.get('nro_doc_emisor'), inv.get('denominacion_emisor'), mes=target_mes
         )
         return jsonify({
             "success": True,
@@ -209,12 +213,132 @@ def api_arca_nc_disponibles(item_id):
             "comprobante": db_manager.format_comprobante_label(inv.get('punto_venta'), inv.get('nro_comprobante')),
             "imp_total": round(float(inv.get('imp_total') or 0), 2),
             "is_nc": db_manager.is_nc_comprobante(inv.get('tipo_comprobante')),
-            "total_disponible": total_disp,
-            "cantidad_ncs": len(ncs),
-            "ncs": ncs
+            "mes": nc_split['mes'],
+            "total_disponible": nc_split['total_mes'],
+            "cantidad_ncs": len(nc_split['ncs_mes']),
+            "ncs": nc_split['ncs_mes'],
+            "otros_meses_total": nc_split['total_otros_meses'],
+            "otros_meses_cantidad": len(nc_split['ncs_otros_meses']),
+            "ncs_otros_meses": nc_split['ncs_otros_meses'],
+            "total_disponible_todos": nc_split['total_todos'],
+            "cantidad_ncs_todos": len(nc_split['ncs_priorizadas'])
         })
     finally:
         conn.close()
+
+
+@app.route('/api/arca_compras/<int:item_id>/liquidacion_proveedor', methods=['GET'])
+def api_arca_liquidacion_proveedor(item_id):
+    mes = str(request.args.get('mes', '') or '').strip()
+    sucursal = db_manager.normalize_sucursal(request.args.get('sucursal'))
+    conn = db_manager.get_connection()
+    cursor = conn.cursor()
+    try:
+        cursor.execute("SELECT * FROM arca_compras_csv WHERE id = ?", (item_id,))
+        row = cursor.fetchone()
+        if not row:
+            return jsonify({"success": False, "message": "Comprobante no encontrado"}), 404
+        inv = dict(row)
+        inv_mes = str(inv.get('mes') or '').strip() or str(inv.get('fecha_emision') or '').strip()[:7]
+        target_mes = mes if mes else inv_mes
+
+        total_pendiente, facturas = db_manager.get_pending_invoices_for_provider(
+            conn,
+            inv.get('nro_doc_emisor'),
+            inv.get('denominacion_emisor'),
+            mes=target_mes,
+            sucursal=sucursal
+        )
+        nc_split = db_manager.get_available_ncs_split_by_month(
+            conn,
+            inv.get('nro_doc_emisor'),
+            inv.get('denominacion_emisor'),
+            mes=target_mes
+        )
+        ncs_mes = nc_split['ncs_mes']
+        ncs_otros = nc_split['ncs_otros_meses']
+        exact_matches = db_manager.find_exact_nc_invoice_matches(facturas, ncs_mes)
+        exact_matches_todos = db_manager.find_exact_nc_invoice_matches(facturas, nc_split['ncs_priorizadas'])
+
+        # Resolver alias y sucursal asignada del proveedor
+        prov_alias = ''
+        prov_sucursal = ''
+        cuit_clean = db_manager.normalize_cuit(inv.get('nro_doc_emisor'))
+        denom_clean = str(inv.get('denominacion_emisor') or '').strip()
+        try:
+            cursor.execute("""
+                SELECT nombre, cuit, alias, sucursal FROM proveedores
+                WHERE is_deleted = 0
+            """)
+            for pr in cursor.fetchall():
+                if (cuit_clean and db_manager.normalize_cuit(pr['cuit']) == cuit_clean) or (
+                    denom_clean and str(pr['nombre'] or '').strip().lower() == denom_clean.lower()
+                ):
+                    if not prov_alias and str(pr['alias'] or '').strip():
+                        prov_alias = str(pr['alias']).strip()
+                    if not prov_sucursal and db_manager.normalize_sucursal(pr['sucursal']):
+                        prov_sucursal = db_manager.normalize_sucursal(pr['sucursal'])
+        except Exception:
+            pass
+
+        return jsonify({
+            "success": True,
+            "factura_origen_id": inv['id'],
+            "denominacion_emisor": denom_clean,
+            "alias": prov_alias,
+            "nro_doc_emisor": inv.get('nro_doc_emisor') or '',
+            "proveedor_sucursal": prov_sucursal,
+            "mes": target_mes or 'all',
+            "sucursal": sucursal,
+            "facturas": facturas,
+            "cantidad_facturas": len(facturas),
+            "total_pendiente": total_pendiente,
+            "ncs": ncs_mes,
+            "cantidad_ncs": len(ncs_mes),
+            "nc_stock_total": nc_split['total_mes'],
+            "ncs_otros_meses": ncs_otros,
+            "otros_meses_nc_cantidad": len(ncs_otros),
+            "otros_meses_nc_total": nc_split['total_otros_meses'],
+            "nc_stock_total_todos": nc_split['total_todos'],
+            "exact_matches": exact_matches,
+            "exact_matches_todos": exact_matches_todos
+        })
+    finally:
+        conn.close()
+
+
+@app.route('/api/arca_compras/liquidar_proveedor', methods=['POST'])
+def api_arca_liquidar_proveedor():
+    data = request.json or {}
+    factura_ids = data.get('factura_ids') or []
+    usar_stock_nc = bool(data.get('usar_stock_nc', False))
+    nc_ids_seleccionadas = data.get('nc_ids_seleccionadas', None)
+    pagos = data.get('pagos') or []
+    categoria_pago = str(data.get('categoria_pago', '')).strip()
+    fecha_pago = str(data.get('fecha_pago', '')).strip() or datetime.now().strftime('%Y-%m-%d')
+    fecha_acreditacion = str(data.get('fecha_acreditacion', '')).strip()
+    incluir_otros_meses = bool(data.get('incluir_otros_meses', False))
+    nc_mes = str(data.get('nc_mes', '') or '').strip()
+
+    result = db_manager.liquidar_proveedor_arca(
+        factura_ids=factura_ids,
+        usar_stock_nc=usar_stock_nc,
+        nc_ids_seleccionadas=nc_ids_seleccionadas,
+        pagos_input=pagos,
+        categoria_pago=categoria_pago,
+        fecha_pago=fecha_pago,
+        require_categoria=True,
+        fecha_acreditacion=fecha_acreditacion,
+        incluir_otros_meses=incluir_otros_meses,
+        nc_mes=nc_mes
+    )
+    status_code = result.pop('status_code', 200)
+    if result.get('success'):
+        try:
+            firebase_sync.sync_cycle()
+        except Exception as e_sync:
+            print(f"[Sync] Error sync tras liquidar_proveedor: {e_sync}")
+    return jsonify(result), status_code
 
 
 # ==========================================
@@ -313,6 +437,8 @@ def api_arca_marcar_pago(item_id):
     categoria_pago = str(data.get('categoria_pago', '')).strip()
     fecha_pago = data.get('fecha_pago', datetime.now().strftime('%Y-%m-%d'))
     fecha_acreditacion = str(data.get('fecha_acreditacion', '')).strip()
+    incluir_otros_meses = bool(data.get('incluir_otros_meses', False))
+    nc_mes = str(data.get('nc_mes', '') or '').strip()
 
     result = db_manager.registrar_pago_arca(
         item_id,
@@ -321,7 +447,9 @@ def api_arca_marcar_pago(item_id):
         categoria_pago=categoria_pago,
         fecha_pago=fecha_pago,
         require_categoria=True,
-        fecha_acreditacion=fecha_acreditacion
+        fecha_acreditacion=fecha_acreditacion,
+        incluir_otros_meses=incluir_otros_meses,
+        nc_mes=nc_mes
     )
     status_code = result.pop('status_code', 200)
     if result.get('success'):

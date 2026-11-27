@@ -1997,7 +1997,9 @@ def api_arca_marcar_pago(item_id):
         categoria_pago=categoria_pago,
         fecha_pago=fecha_pago,
         require_categoria=False,
-        fecha_acreditacion=fecha_acreditacion
+        fecha_acreditacion=fecha_acreditacion,
+        incluir_otros_meses=bool(data.get('incluir_otros_meses', True)),
+        nc_mes=str(data.get('nc_mes', '') or '').strip()
     )
     status_code = result.pop('status_code', 200)
     if result.get('success'):
