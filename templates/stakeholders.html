@@ -472,11 +472,14 @@
                             <i class="fa-solid fa-check-double"></i> Pagar Mes Completo
                         </button>
 
-                        <select id="arca-cloud-filter" class="form-control" style="width: 170px; font-size: 0.85rem; font-weight: 600; padding: 0.4rem 0.6rem; border-radius: 8px; border: 1px solid #cbd5e1;" onchange="renderArcaCloudTable()">
+                        <select id="arca-cloud-filter" class="form-control" style="width: 195px; font-size: 0.85rem; font-weight: 600; padding: 0.4rem 0.6rem; border-radius: 8px; border: 1px solid #cbd5e1;" onchange="renderArcaCloudTable()">
                             <option value="all">Todas las compras</option>
                             <option value="pendiente">Pendientes de Pago</option>
                             <option value="pagado">Pagadas</option>
-                            <option value="nc">Notas de Crédito 🔴</option>
+                            <option value="nc">Notas de Crédito 🔴 (Todas)</option>
+                            <option value="nc_disponible">NC en Stock Disponible 🏷️</option>
+                            <option value="nc_aplicada">NC Aplicadas ✅</option>
+                            <option value="nc_descartada">NC Descartadas 🚫</option>
                             <option value="retroactiva">Retroactivas 🟠</option>
                             <option value="recibida">Recibidas Físicas</option>
                             <option value="no_recibida">Faltantes Físicas</option>
@@ -765,6 +768,23 @@
                             </div>
                         </div>
 
+                        <!-- Nota de Crédito (Aplicadas) -->
+                        <div class="inst-kpi-card" style="border-left: 4px solid #0d9488;">
+                            <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px;">
+                                <div style="display: flex; align-items: center; gap: 6px;">
+                                    <span style="font-size: 0.85rem; font-weight: 800; color: #0f766e;">Nota de Crédito</span>
+                                </div>
+                                <span id="metodo-pct-nc" style="font-size: 0.75rem; font-weight: 800; color: #0f766e; background: #f0fdfa; border: 1px solid #99f6e4; padding: 1px 6px; border-radius: 6px;">0%</span>
+                            </div>
+                            <div style="font-size: 1.45rem; font-weight: 800; color: #0f172a; letter-spacing: -0.3px;" id="metodo-val-nc">$ 0</div>
+                            <div style="height: 5px; width: 100%; background: #f1f5f9; border-radius: 999px; overflow: hidden; margin: 6px 0 6px;">
+                                <div id="metodo-bar-nc" style="height: 100%; width: 0%; background: #0d9488; border-radius: 999px; transition: width 0.5s ease;"></div>
+                            </div>
+                            <div style="font-size: 0.75rem; color: #64748b; font-weight: 600; display: flex; align-items: center; gap: 5px;">
+                                <i class="fa-solid fa-file-invoice-dollar" style="color: #0d9488; font-size: 0.8rem;"></i> Stock NC aplicado a facturas
+                            </div>
+                        </div>
+
                     </div>
                 </div>
 
@@ -1025,6 +1045,7 @@
                             <option value="Galicia">🟧 Galicia</option>
                             <option value="Mercado Pago">🟦 Mercado Pago</option>
                             <option value="Tarjeta crédito">🟪 Tarjeta de Crédito</option>
+                            <option value="Nota de Crédito">🏷️ Nota de Crédito (NC)</option>
                         </select>
                     </div>
 
@@ -1035,6 +1056,7 @@
                             <option value="all">-- Todos los Estados --</option>
                             <option value="Pagado">✅ Pagados</option>
                             <option value="Pendiente">⏳ Pendientes</option>
+                            <option value="Aplicada">🏷️ NC Aplicadas</option>
                         </select>
                     </div>
                 </div>
@@ -1354,16 +1376,19 @@
         </section>
     </main>
 
-    <!-- Modal Universal de Pago con Categoría Obligatoria -->
+    <!-- Modal Universal de Pago (Categoría Obligatoria + Pagos Múltiples + Stock NC del Proveedor) -->
     <div id="modal-pago-general" class="auth-overlay" style="display: none;">
-        <div class="auth-card" style="max-width: 440px; text-align: left;">
-            <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 1rem;">
-                <h3 style="margin: 0; font-size: 1.15rem; font-weight: 800;" id="modal-pago-title">Registrar Pago</h3>
-                <button onclick="closeModalPagoGeneral()" style="background: none; border: none; font-size: 1.3rem; cursor: pointer; color: #64748b;">&times;</button>
+        <div class="auth-card" style="max-width: 540px; max-height: 92vh; overflow-y: auto; text-align: left; padding: 1.75rem;">
+            <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 0.85rem;">
+                <h3 style="margin: 0; font-size: 1.15rem; font-weight: 800; color: #0f172a;" id="modal-pago-title">Registrar Pago</h3>
+                <button type="button" onclick="closeModalPagoGeneral()" style="background: none; border: none; font-size: 1.35rem; cursor: pointer; color: #64748b;">&times;</button>
             </div>
             
-            <p id="modal-pago-desc" style="font-weight: 700; color: #0f172a; margin-bottom: 4px; font-size: 0.95rem;"></p>
-            <p id="modal-pago-monto" style="font-size: 1.25rem; font-weight: 800; color: var(--primary-accent); margin-bottom: 1.2rem;"></p>
+            <p id="modal-pago-desc" style="font-weight: 700; color: #0f172a; margin: 0 0 4px; font-size: 0.95rem;"></p>
+            <p id="modal-pago-monto" style="font-size: 1.25rem; font-weight: 800; color: var(--primary-accent); margin: 0 0 1rem;"></p>
+
+            <!-- Panel de Stock de Notas de Crédito del mismo proveedor (solo pago de factura ARCA) -->
+            <div id="modal-nc-stock-panel" style="display: none; margin-bottom: 1rem;"></div>
 
             <form id="form-pago-general" onsubmit="handleConfirmarPagoGeneral(event)">
                 <input type="hidden" id="modal-pago-type" value="arca"> <!-- 'arca' | 'arca_mes' | 'cuenta' -->
@@ -1374,7 +1399,7 @@
                     <label style="font-size: 0.82rem; font-weight: 700; color: #0f172a; display: block; margin-bottom: 5px;">
                         <i class="fa-solid fa-tag" style="color: var(--primary-accent);"></i> Categoría para Pago <span style="color: var(--danger-accent);">* (Obligatorio)</span>:
                     </label>
-                    <select id="modal-pago-categoria" class="form-control" style="width: 100%; padding: 0.6rem; border-radius: 8px; border: 2px solid #93c5fd; font-weight: 700; font-size: 0.92rem; background: #eff6ff;" required>
+                    <select id="modal-pago-categoria" class="form-control" style="width: 100%; padding: 0.55rem 0.65rem; border-radius: 8px; border: 2px solid #93c5fd; font-weight: 700; font-size: 0.9rem; background: #eff6ff; color: #0f172a;" required>
                         <option value="" disabled selected>Seleccione la categoría...</option>
                         <option value="Pinamar">🏖️ Pinamar</option>
                         <option value="Leloir">🌳 Leloir</option>
@@ -1382,12 +1407,12 @@
                     </select>
                 </div>
 
-                <!-- 2. Método de Pago -->
-                <div style="margin-bottom: 1rem;">
+                <!-- 2A. Método de Pago Simple (usado para Pagar Mes Completo / Cuentas por Pagar) -->
+                <div id="modal-pago-single-container" style="margin-bottom: 1rem; display: none;">
                     <label style="font-size: 0.82rem; font-weight: 700; color: #0f172a; display: block; margin-bottom: 5px;">
                         <i class="fa-solid fa-wallet" style="color: var(--success-accent);"></i> Método de Pago <span style="color: var(--danger-accent);">*</span>:
                     </label>
-                    <select id="modal-pago-metodo" class="form-control" style="width: 100%; padding: 0.6rem; border-radius: 8px; border: 1px solid #cbd5e1; font-weight: 700; font-size: 0.92rem;" required>
+                    <select id="modal-pago-metodo" class="form-control" style="width: 100%; padding: 0.55rem 0.65rem; border-radius: 8px; border: 1px solid #cbd5e1; font-weight: 700; font-size: 0.9rem; color: #0f172a;">
                         <option value="Galicia">🟧 Banco Galicia</option>
                         <option value="Mercado Pago">🟦 Mercado Pago</option>
                         <option value="Efectivo">🟩 Efectivo / Caja Chica</option>
@@ -1395,12 +1420,33 @@
                     </select>
                 </div>
 
+                <!-- 2B. Métodos de Pago Múltiples + Nota de Crédito (usado para pago de factura ARCA) -->
+                <div id="modal-pago-multi-container" style="margin-bottom: 1rem;">
+                    <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px;">
+                        <label style="font-size: 0.82rem; font-weight: 700; color: #0f172a; margin: 0;">
+                            <i class="fa-solid fa-wallet" style="color: var(--success-accent);"></i> Métodos de Pago <span style="color: var(--danger-accent);">*</span>:
+                        </label>
+                        <button type="button" onclick="addPaymentSplitLine()" style="background: #eff6ff; color: #1d4ed8; border: 1px solid #bfdbfe; border-radius: 6px; padding: 3px 9px; font-size: 0.76rem; font-weight: 700; cursor: pointer;">
+                            <i class="fa-solid fa-plus"></i> Agregar método
+                        </button>
+                    </div>
+
+                    <div id="modal-pago-lines" style="display: flex; flex-direction: column; gap: 8px;"></div>
+
+                    <!-- Barra de cuadre en tiempo real -->
+                    <div id="modal-pago-balance-bar" style="margin-top: 8px; padding: 0.6rem 0.8rem; border-radius: 8px; background: #f8fafc; border: 1px solid #e2e8f0; font-size: 0.8rem; font-weight: 700; color: #0f172a; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 6px;">
+                        <span>Asignado: <strong id="modal-pago-sum-asignado">$ 0</strong></span>
+                        <span id="modal-pago-restante-badge">Restante: $ 0</span>
+                    </div>
+                    <div id="modal-pago-nc-warning" style="display: none; margin-top: 6px; padding: 0.5rem 0.75rem; border-radius: 8px; background: #fef2f2; border: 1px solid #fecaca; color: #b91c1c; font-size: 0.78rem; font-weight: 700;"></div>
+                </div>
+
                 <!-- 3. Fecha de Pago -->
-                <div style="margin-bottom: 1.3rem;">
+                <div style="margin-bottom: 1.2rem;">
                     <label style="font-size: 0.82rem; font-weight: 700; color: #0f172a; display: block; margin-bottom: 5px;">
                         <i class="fa-solid fa-calendar" style="color: #64748b;"></i> Fecha de Pago:
                     </label>
-                    <input type="date" id="modal-pago-fecha" class="form-control" style="width: 100%; padding: 0.55rem; border-radius: 8px; border: 1px solid #cbd5e1; font-weight: 600;" required>
+                    <input type="date" id="modal-pago-fecha" class="form-control" style="width: 100%; padding: 0.55rem; border-radius: 8px; border: 1px solid #cbd5e1; font-weight: 600; color: #0f172a;" required>
                 </div>
 
                 <button type="submit" class="btn-portal-primary" id="btn-confirmar-pago-gen" style="width: 100%; padding: 0.8rem; font-size: 1rem;">
@@ -1492,6 +1538,85 @@
                     </button>
                 </div>
             </form>
+        </div>
+    </div>
+
+    <!-- Modal: Gestionar / Descartar Nota de Crédito (Fuera del Registro Contable) -->
+    <div id="modal-gestion-nc" class="auth-overlay" style="display: none;">
+        <div class="auth-card" style="max-width: 490px; text-align: left; padding: 1.75rem;">
+            <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 0.85rem;">
+                <h3 style="margin: 0; font-size: 1.12rem; font-weight: 800; color: #0f172a; display: flex; align-items: center; gap: 8px;">
+                    <i class="fa-solid fa-file-circle-xmark" style="color: #dc2626;"></i> Gestionar Nota de Crédito
+                </h3>
+                <button type="button" onclick="closeModalGestionNC()" style="background: none; border: none; font-size: 1.35rem; cursor: pointer; color: #64748b;">&times;</button>
+            </div>
+
+            <div id="modal-nc-info-box" style="background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 10px; padding: 0.85rem 1rem; margin-bottom: 1rem;">
+                <div id="modal-nc-prov" style="font-weight: 800; color: #0f172a; font-size: 0.95rem;"></div>
+                <div id="modal-nc-meta" style="font-size: 0.78rem; color: #64748b; font-weight: 600; margin-top: 2px;"></div>
+                <div id="modal-nc-monto" style="font-size: 1.25rem; font-weight: 800; color: #0f766e; margin-top: 6px;"></div>
+            </div>
+
+            <!-- Contenedor para Descartar NC -->
+            <form id="form-descartar-nc" onsubmit="handleConfirmDescartarNC(event)" style="display: none;">
+                <input type="hidden" id="modal-nc-id" value="">
+
+                <div style="background: #fef2f2; border: 1px solid #fecaca; border-radius: 8px; padding: 0.7rem 0.85rem; margin-bottom: 1rem; font-size: 0.8rem; color: #991b1b; font-weight: 600; line-height: 1.4;">
+                    <i class="fa-solid fa-triangle-exclamation"></i>
+                    Si descartás esta Nota de Crédito, pasará a estado <strong>Descartada (Fuera de registro contable)</strong>: no sumará, no restará ni figurará en el stock disponible de ningún período.
+                </div>
+
+                <div style="margin-bottom: 0.9rem;">
+                    <label style="font-size: 0.82rem; font-weight: 700; color: #0f172a; display: block; margin-bottom: 5px;">
+                        Motivo de descarte <span style="color: #dc2626;">*</span>:
+                    </label>
+                    <select id="nc-discard-motivo" class="form-control" style="width: 100%; padding: 0.55rem 0.65rem; border-radius: 8px; border: 1px solid #cbd5e1; font-weight: 700; font-size: 0.88rem; color: #0f172a; background: #ffffff;" required>
+                        <option value="Error técnico">Error técnico</option>
+                        <option value="Error de tipeo">Error de tipeo</option>
+                        <option value="Se omite su uso en todos los períodos">Se omite su uso en todos los períodos</option>
+                        <option value="Otro motivo">Otro motivo</option>
+                    </select>
+                </div>
+
+                <div style="margin-bottom: 1.15rem;">
+                    <label style="font-size: 0.82rem; font-weight: 700; color: #0f172a; display: block; margin-bottom: 5px;">
+                        Detalle / Observación <span style="color: #94a3b8; font-weight: 500;">(Opcional)</span>:
+                    </label>
+                    <input type="text" id="nc-discard-detalle" class="form-control" placeholder="Ej: NC duplicada o emitida por error por el proveedor..." style="width: 100%; padding: 0.55rem 0.7rem; border-radius: 8px; border: 1px solid #cbd5e1; font-weight: 600; font-size: 0.85rem; color: #0f172a; box-sizing: border-box;">
+                </div>
+
+                <div style="display: flex; justify-content: flex-end; gap: 8px;">
+                    <button type="button" onclick="closeModalGestionNC()" style="background: #f1f5f9; color: #334155; border: 1px solid #cbd5e1; border-radius: 8px; padding: 0.6rem 1rem; font-weight: 700; cursor: pointer;">
+                        Cancelar
+                    </button>
+                    <button type="submit" id="btn-confirm-descartar-nc" style="background: #dc2626; color: #ffffff; border: none; border-radius: 8px; padding: 0.6rem 1.15rem; font-weight: 700; cursor: pointer; display: inline-flex; align-items: center; gap: 6px;">
+                        <i class="fa-solid fa-ban"></i> Descartar NC (Fuera de registro)
+                    </button>
+                </div>
+            </form>
+
+            <!-- Contenedor para NC ya Descartada (opción de Restaurar) -->
+            <div id="modal-nc-descartada-actions" style="display: none;">
+                <div id="modal-nc-motivo-actual" style="background: #f8fafc; border: 1px solid #cbd5e1; border-radius: 8px; padding: 0.75rem 0.9rem; margin-bottom: 1rem; font-size: 0.84rem; color: #334155; font-weight: 600;"></div>
+                <div style="display: flex; justify-content: flex-end; gap: 8px;">
+                    <button type="button" onclick="closeModalGestionNC()" style="background: #f1f5f9; color: #334155; border: 1px solid #cbd5e1; border-radius: 8px; padding: 0.6rem 1rem; font-weight: 700; cursor: pointer;">
+                        Cerrar
+                    </button>
+                    <button type="button" id="btn-restaurar-nc" onclick="handleConfirmRestaurarNC()" style="background: #0d9488; color: #ffffff; border: none; border-radius: 8px; padding: 0.6rem 1.15rem; font-weight: 700; cursor: pointer; display: inline-flex; align-items: center; gap: 6px;">
+                        <i class="fa-solid fa-rotate-left"></i> Restaurar al Stock NC
+                    </button>
+                </div>
+            </div>
+
+            <!-- Contenedor informativo para NC Parcial (bloqueada hasta deshacer factura) -->
+            <div id="modal-nc-bloqueada-info" style="display: none;">
+                <div id="modal-nc-bloqueada-msg" style="background: #fffbeb; border: 1px solid #fde68a; border-radius: 8px; padding: 0.75rem 0.9rem; margin-bottom: 1rem; font-size: 0.82rem; color: #92400e; font-weight: 600; line-height: 1.4;"></div>
+                <div style="display: flex; justify-content: flex-end;">
+                    <button type="button" onclick="closeModalGestionNC()" style="background: #f1f5f9; color: #334155; border: 1px solid #cbd5e1; border-radius: 8px; padding: 0.55rem 1.1rem; font-weight: 700; cursor: pointer;">
+                        Entendido
+                    </button>
+                </div>
+            </div>
         </div>
     </div>
 

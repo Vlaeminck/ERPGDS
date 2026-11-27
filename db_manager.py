@@ -200,6 +200,22 @@ def init_db(seed_samples=False):
         cursor.execute("ALTER TABLE arca_compras_csv ADD COLUMN categoria_pago TEXT DEFAULT ''")
     except Exception:
         pass
+    try:
+        cursor.execute("ALTER TABLE arca_compras_csv ADD COLUMN pagos_detalle_json TEXT DEFAULT ''")
+    except Exception:
+        pass
+    try:
+        cursor.execute("ALTER TABLE arca_compras_csv ADD COLUMN monto_aplicado REAL DEFAULT 0")
+    except Exception:
+        pass
+    try:
+        cursor.execute("ALTER TABLE arca_compras_csv ADD COLUMN nc_monto_aplicado REAL DEFAULT 0")
+    except Exception:
+        pass
+    try:
+        cursor.execute("ALTER TABLE arca_compras_csv ADD COLUMN motivo_descarte TEXT DEFAULT ''")
+    except Exception:
+        pass
 
     # Deduplicación automática de comprobantes ARCA
     try:
@@ -293,6 +309,10 @@ def init_db(seed_samples=False):
         cursor.execute("ALTER TABLE proveedores ADD COLUMN is_deleted INTEGER DEFAULT 0")
     except Exception:
         pass
+    try:
+        cursor.execute("ALTER TABLE proveedores ADD COLUMN categoria_updated_at TEXT DEFAULT ''")
+    except Exception:
+        pass
 
     # Tabla 11: Facturas Procesadas
     cursor.execute('''
@@ -331,6 +351,7 @@ def init_db(seed_samples=False):
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         nombre TEXT NOT NULL,
         padre_id INTEGER DEFAULT NULL,
+        padre_nombre TEXT DEFAULT '',
         icono TEXT DEFAULT 'fa-tag',
         color TEXT DEFAULT '#3b82f6',
         uuid TEXT UNIQUE,
@@ -339,9 +360,12 @@ def init_db(seed_samples=False):
     )
     ''')
     try:
+        cursor.execute("ALTER TABLE categorias_gastos ADD COLUMN padre_nombre TEXT DEFAULT ''")
+    except Exception:
+        pass
+    try:
         cursor.execute("SELECT COUNT(*) FROM categorias_gastos")
         if cursor.fetchone()[0] == 0:
-            import hashlib
             import datetime as dt_mod
             now_iso = dt_mod.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
             default_cats = [
@@ -357,10 +381,10 @@ def init_db(seed_samples=False):
                 ("General", None, "fa-tags", "#94a3b8")
             ]
             for cat_nom, p_id, icon, clr in default_cats:
-                det_uuid = hashlib.md5(f"{cat_nom.strip().lower()}:{p_id or ''}".encode()).hexdigest()
+                det_uuid = get_deterministic_category_uuid(cat_nom, None)
                 cursor.execute('''
-                    INSERT OR IGNORE INTO categorias_gastos (nombre, padre_id, icono, color, uuid, updated_at, sync_status)
-                    VALUES (?, ?, ?, ?, ?, ?, 0)
+                    INSERT OR IGNORE INTO categorias_gastos (nombre, padre_id, padre_nombre, icono, color, uuid, updated_at, sync_status)
+                    VALUES (?, ?, '', ?, ?, ?, ?, 0)
                 ''', (cat_nom, p_id, icon, clr, det_uuid, now_iso))
     except Exception as e:
         print(f"[db_manager] Error inicializando categorias_gastos: {e}")
@@ -721,106 +745,239 @@ def get_suppliers_alias_map():
     conn.close()
     return alias_map
 
-def update_supplier_meta(nombre_or_id, alias=None, categoria=None, subcategoria=None):
+GENERIC_CATEGORIES = {'', 'general', 'sin rubro', 'sin asignar', 'sin categorizar', 'ninguna', 'none'}
+
+SUBCAT_PARENT_MAP = {
+    'vacuno': 'Carnes',
+    'pescados': 'Carnes',
+    'fiambres': 'Carnes',
+    'alcohol': 'Bebidas',
+    'gaseosa': 'Bebidas',
+    'azucar': 'Almacén',
+    'mantenimiento': 'Servicios & Mantenimiento',
+    'operativo': 'Servicios & Mantenimiento',
+    'lavadero': 'Servicios & Mantenimiento',
+    'seguros': 'Servicios & Mantenimiento',
+    'fumigacion': 'Servicios & Mantenimiento',
+    'leche': 'Lácteos & Quesos',
+    'quesos': 'Lácteos & Quesos',
+    'helado': 'Lácteos & Quesos',
+}
+
+LEGACY_PADRE_ID_MAP = {
+    1: 'Carnes',
+    2: 'Verdulería',
+    3: 'Limpieza',
+    4: 'Papelería & Descartables',
+    5: 'Bebidas',
+    6: 'Lácteos & Quesos',
+    7: 'Panadería & Harinas',
+    8: 'Servicios & Mantenimiento',
+    9: 'Impuestos & Tasas',
+    10: 'General',
+    30: 'Lácteos & Quesos',
+    32: 'Carnes',
+    36: 'Servicios & Mantenimiento',
+    37: 'Bebidas',
+    43: 'Almacén',
+}
+
+def _strip_accents_lower(text):
+    import unicodedata
+    s = str(text or '').strip().lower()
+    return ''.join(ch for ch in unicodedata.normalize('NFKD', s) if not unicodedata.combining(ch))
+
+def is_generic_category(cat):
+    """Retorna True si la categoría está vacía o es un valor genérico ('General', 'Sin Rubro', etc.)."""
+    return str(cat or '').strip().lower() in GENERIC_CATEGORIES
+
+def normalize_category_name(cursor, raw_cat):
+    """Normaliza una categoría al nombre canónico en categorias_gastos (o 'General' si es genérica)."""
+    cleaned = str(raw_cat or '').strip()
+    if is_generic_category(cleaned):
+        return 'General'
+    try:
+        cursor.execute(
+            "SELECT nombre FROM categorias_gastos WHERE padre_id IS NULL AND LOWER(TRIM(nombre)) = ? LIMIT 1",
+            (cleaned.lower(),)
+        )
+        row = cursor.fetchone()
+        if row and row['nombre']:
+            return row['nombre'].strip()
+    except Exception:
+        pass
+    return cleaned
+
+def infer_parent_category(cursor, subcategoria):
+    """Infiere la categoría principal a partir de una subcategoría usando categorias_gastos y mapa canónico."""
+    sub_clean = str(subcategoria or '').strip()
+    if not sub_clean or sub_clean.lower() in ('sin subcategoría', 'sin subcategoria', 'ninguna', '-'):
+        return ''
+    sub_l = sub_clean.lower()
+    sub_norm = _strip_accents_lower(sub_clean)
+
+    # 1. Buscar en categorias_gastos por padre_nombre (portable) o JOIN por padre_id
+    try:
+        cursor.execute("""
+            SELECT COALESCE(NULLIF(TRIM(s.padre_nombre), ''), p.nombre) as padre_resuelto
+            FROM categorias_gastos s
+            LEFT JOIN categorias_gastos p ON s.padre_id = p.id
+            WHERE LOWER(TRIM(s.nombre)) = ?
+              AND (s.padre_id IS NOT NULL OR (s.padre_nombre IS NOT NULL AND TRIM(s.padre_nombre) != ''))
+            ORDER BY CASE WHEN NULLIF(TRIM(s.padre_nombre), '') IS NOT NULL THEN 0 ELSE 1 END
+            LIMIT 1
+        """, (sub_l,))
+        row = cursor.fetchone()
+        if row and row['padre_resuelto'] and not is_generic_category(row['padre_resuelto']):
+            return normalize_category_name(cursor, row['padre_resuelto'])
+    except Exception:
+        pass
+
+    # 2. Fallback al mapa canónico insensible a acentos
+    if sub_norm in SUBCAT_PARENT_MAP:
+        return normalize_category_name(cursor, SUBCAT_PARENT_MAP[sub_norm])
+
+    return ''
+
+def update_supplier_meta(nombre_or_id, alias=None, categoria=None, subcategoria=None, allow_reset_categoria=False):
     """
     Actualiza atómicamente el alias (nombre de fantasía), categoría y subcategoría de un proveedor.
-    Si se especifica subcategoría pero la categoría es 'General' o vacía, infiere la categoría padre.
+    Reglas de persistencia estrictas:
+    - NUNCA degrada una categoría real asignada a 'General' o vacío salvo que allow_reset_categoria=True explícitamente.
+    - Si se especifica subcategoría pero la categoría es 'General' o vacía, infiere la categoría padre.
+    - Registra categoria_updated_at para arbitraje determinista contra sobrescrituras en Firebase Sync.
+    Retorna el diccionario actualizado del proveedor (truthy) o None si no se encontró.
     """
     import datetime as dt_mod
     conn = get_connection()
     cursor = conn.cursor()
-    now_iso = dt_mod.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+    try:
+        now_iso = dt_mod.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
 
-    # Buscar proveedor actual
-    if str(nombre_or_id).isdigit():
-        cursor.execute("SELECT * FROM proveedores WHERE id = ?", (int(nombre_or_id),))
-    else:
-        cursor.execute("SELECT * FROM proveedores WHERE nombre = ? COLLATE NOCASE", (str(nombre_or_id).strip(),))
-    prov = cursor.fetchone()
-    if not prov:
-        conn.close()
-        return False
-
-    current_alias = prov['alias'] or ''
-    current_cat = prov['categoria'] or 'General'
-    current_subcat = prov['subcategoria'] or ''
-    prov_name = prov['nombre']
-
-    final_alias = str(alias).strip() if alias is not None else current_alias
-    final_cat = str(categoria).strip() if categoria is not None else current_cat
-    final_subcat = str(subcategoria).strip() if subcategoria is not None else current_subcat
-
-    # Inferencia inteligente de categoría padre si subcategoría está presente
-    if final_subcat and (not final_cat or final_cat.lower() in ('general', 'sin rubro', '')):
-        sub_l = final_subcat.lower().strip()
-        SUBCAT_MAP = {
-            'vacuno': 'Carnes', 'pescados': 'Carnes', 'fiambres': 'Carnes',
-            'alcohol': 'Bebidas', 'gaseosa': 'Bebidas',
-            'azúcar': 'Almacén', 'azucar': 'Almacén',
-            'mantenimiento': 'Servicios & Mantenimiento',
-            'operativo': 'Servicios & Mantenimiento',
-            'lavadero': 'Servicios & Mantenimiento'
-        }
-        if sub_l in SUBCAT_MAP:
-            final_cat = SUBCAT_MAP[sub_l]
+        # Buscar proveedor actual por ID numérico o por nombre
+        if isinstance(nombre_or_id, int) or str(nombre_or_id).strip().isdigit():
+            cursor.execute("SELECT * FROM proveedores WHERE id = ?", (int(str(nombre_or_id).strip()),))
         else:
-            cursor.execute("""
-                SELECT p.nombre as padre_nombre
-                FROM categorias_gastos s
-                JOIN categorias_gastos p ON s.padre_id = p.id
-                WHERE LOWER(TRIM(s.nombre)) = ?
-                LIMIT 1
-            """, (sub_l,))
-            matched_parent = cursor.fetchone()
-            if matched_parent and matched_parent['padre_nombre']:
-                final_cat = matched_parent['padre_nombre']
+            cursor.execute("SELECT * FROM proveedores WHERE LOWER(TRIM(nombre)) = ?", (str(nombre_or_id).strip().lower(),))
+        prov = cursor.fetchone()
+        if not prov:
+            return None
 
-    # Asegurar UUID determinista
-    det_uuid = get_deterministic_supplier_uuid(prov_name)
+        current_alias = (prov['alias'] or '').strip()
+        current_cat = (prov['categoria'] or '').strip() or 'General'
+        current_subcat = (prov['subcategoria'] or '').strip()
+        current_cat_ts = (prov['categoria_updated_at'] or '') if 'categoria_updated_at' in prov.keys() else ''
+        prov_name = prov['nombre']
 
-    cursor.execute('''
-        UPDATE proveedores 
-        SET alias = ?, categoria = ?, subcategoria = ?, uuid = ?, updated_at = ?, sync_status = 0
-        WHERE id = ?
-    ''', (final_alias, final_cat, final_subcat, det_uuid, now_iso, prov['id']))
-    conn.commit()
-    conn.close()
-    return True
+        final_alias = str(alias).strip() if alias is not None else current_alias
+        final_subcat = str(subcategoria).strip() if subcategoria is not None else current_subcat
+
+        # Determinar categoría final con protección contra degradación accidental a 'General'
+        if categoria is None:
+            final_cat = current_cat
+        else:
+            req_cat = str(categoria).strip()
+            if is_generic_category(req_cat):
+                if not is_generic_category(current_cat) and not allow_reset_categoria:
+                    final_cat = current_cat
+                else:
+                    final_cat = 'General'
+            else:
+                final_cat = normalize_category_name(cursor, req_cat)
+
+        # Inferencia inteligente de categoría padre si subcategoría está presente
+        if final_subcat and is_generic_category(final_cat):
+            inferred = infer_parent_category(cursor, final_subcat)
+            if inferred:
+                final_cat = inferred
+
+        # Asegurar marca temporal específica de categoría cuando la categoría se asigna o cambia explícitamente
+        cat_changed = (final_cat.lower() != current_cat.lower())
+        if cat_changed or (categoria is not None and (not is_generic_category(final_cat) or allow_reset_categoria)):
+            final_cat_ts = now_iso
+        else:
+            final_cat_ts = current_cat_ts
+
+        # Asegurar UUID determinista
+        det_uuid = get_deterministic_supplier_uuid(prov_name)
+
+        cursor.execute('''
+            UPDATE proveedores 
+            SET alias = ?, categoria = ?, subcategoria = ?, uuid = ?, updated_at = ?, categoria_updated_at = ?, sync_status = 0
+            WHERE id = ?
+        ''', (final_alias, final_cat, final_subcat, det_uuid, now_iso, final_cat_ts, prov['id']))
+        conn.commit()
+        return {
+            "id": prov['id'],
+            "nombre": prov_name,
+            "cuit": prov['cuit'] or '',
+            "alias": final_alias,
+            "categoria": final_cat,
+            "subcategoria": final_subcat,
+            "uuid": det_uuid,
+            "updated_at": now_iso,
+            "categoria_updated_at": final_cat_ts
+        }
+    finally:
+        conn.close()
 
 def update_supplier_alias(nombre, alias):
     """Actualiza o asigna el alias (nombre de fantasía) para un proveedor."""
     return update_supplier_meta(nombre, alias=alias)
 
-def update_supplier_category(nombre_or_id, categoria, subcategoria=''):
+def update_supplier_category(nombre_or_id, categoria, subcategoria='', allow_reset_categoria=False):
     """Actualiza la categoría y subcategoría de un proveedor."""
-    return update_supplier_meta(nombre_or_id, categoria=categoria, subcategoria=subcategoria)
+    return update_supplier_meta(
+        nombre_or_id,
+        categoria=categoria,
+        subcategoria=subcategoria,
+        allow_reset_categoria=allow_reset_categoria
+    )
 
 def get_all_unique_suppliers():
     """
-    Retorna los proveedores configurados sin duplicados de mayúsculas/minúsculas.
+    Retorna los proveedores configurados sin duplicados de mayúsculas/minúsculas,
+    priorizando siempre registros con categoría personalizada asignada.
     """
     conn = get_connection()
     cursor = conn.cursor()
-    cursor.execute("""
-        SELECT id, nombre, cuit, categoria, subcategoria, alias, uuid, updated_at 
-        FROM proveedores 
-        WHERE is_deleted = 0
-        GROUP BY LOWER(TRIM(nombre))
-        ORDER BY nombre COLLATE NOCASE ASC
-    """)
-    rows = [dict(r) for r in cursor.fetchall()]
-    conn.close()
-    return rows
+    try:
+        cursor.execute("""
+            SELECT id, nombre, cuit, categoria, subcategoria, alias, uuid, updated_at, categoria_updated_at
+            FROM proveedores
+            WHERE is_deleted = 0
+            ORDER BY
+                CASE WHEN LOWER(TRIM(COALESCE(categoria, ''))) NOT IN ('', 'general') THEN 0 ELSE 1 END ASC,
+                COALESCE(categoria_updated_at, '') DESC,
+                COALESCE(updated_at, '') DESC,
+                id ASC
+        """)
+        seen = set()
+        rows = []
+        for r in cursor.fetchall():
+            key = (r['nombre'] or '').strip().lower()
+            if key and key not in seen:
+                seen.add(key)
+                rd = dict(r)
+                if is_generic_category(rd.get('categoria')):
+                    rd['categoria'] = 'General'
+                rows.append(rd)
+        rows.sort(key=lambda x: (x.get('nombre') or '').lower())
+        return rows
+    finally:
+        conn.close()
 
 def get_categories_tree():
     """Retorna las categorías principales con sus subcategorías anidadas sin duplicados."""
     conn = get_connection()
     cursor = conn.cursor()
-    cursor.execute("SELECT * FROM categorias_gastos ORDER BY nombre COLLATE NOCASE ASC")
-    all_rows = [dict(r) for r in cursor.fetchall()]
-    conn.close()
+    try:
+        cursor.execute("SELECT * FROM categorias_gastos ORDER BY nombre COLLATE NOCASE ASC")
+        all_rows = [dict(r) for r in cursor.fetchall()]
+    finally:
+        conn.close()
 
-    id_to_name = {r['id']: r['nombre'].strip() for r in all_rows}
+    id_to_name = {r['id']: (r.get('nombre') or '').strip() for r in all_rows}
 
     seen_main = set()
     main_cats_map = {}
@@ -828,11 +985,12 @@ def get_categories_tree():
 
     for r in all_rows:
         p_id = r.get('padre_id')
+        p_nom = (r.get('padre_nombre') or '').strip()
         nom = (r.get('nombre') or '').strip()
         nom_lower = nom.lower()
 
-        if not p_id:
-            if nom_lower not in seen_main:
+        if not p_id and not p_nom:
+            if nom_lower and nom_lower not in seen_main:
                 seen_main.add(nom_lower)
                 cat_dict = dict(r)
                 cat_dict['subcategorias'] = []
@@ -842,25 +1000,38 @@ def get_categories_tree():
 
     for sub in sub_cats:
         p_id = sub.get('padre_id')
-        sub_nom_lower = (sub.get('nombre') or '').strip().lower()
-        parent_name = id_to_name.get(p_id, '').lower()
+        p_nom = (sub.get('padre_nombre') or '').strip().lower()
+        sub_nom = (sub.get('nombre') or '').strip()
+        sub_nom_lower = sub_nom.lower()
+        sub_nom_norm = _strip_accents_lower(sub_nom)
 
-        if parent_name not in main_cats_map and p_id in id_to_name:
-            parent_row = next((r for r in all_rows if r['id'] == p_id), None)
-            if parent_row and parent_row.get('padre_id'):
-                grand_id = parent_row['padre_id']
-                parent_name = id_to_name.get(grand_id, '').lower()
+        # 1. Resolver padre por padre_nombre (portable entre entornos)
+        target_main = main_cats_map.get(p_nom) if p_nom else None
 
-        target_main = main_cats_map.get(parent_name)
-        if not target_main:
-            for m in main_cats_map.values():
-                if m['id'] == p_id:
-                    target_main = m
-                    break
+        # 2. Resolver padre por padre_id local
+        if not target_main and p_id:
+            parent_name = id_to_name.get(p_id, '').lower()
+            if parent_name not in main_cats_map and p_id in id_to_name:
+                parent_row = next((r for r in all_rows if r['id'] == p_id), None)
+                if parent_row and parent_row.get('padre_id'):
+                    grand_id = parent_row['padre_id']
+                    parent_name = id_to_name.get(grand_id, '').lower()
+            target_main = main_cats_map.get(parent_name)
+            if not target_main:
+                for m in main_cats_map.values():
+                    if m['id'] == p_id:
+                        target_main = m
+                        break
+
+        # 3. Fallback por mapa canónico o legacy padre_id
+        if not target_main and sub_nom_norm in SUBCAT_PARENT_MAP:
+            target_main = main_cats_map.get(SUBCAT_PARENT_MAP[sub_nom_norm].lower())
+        if not target_main and p_id in LEGACY_PADRE_ID_MAP:
+            target_main = main_cats_map.get(LEGACY_PADRE_ID_MAP[p_id].lower())
 
         if target_main:
             existing_subs = [s['nombre'].strip().lower() for s in target_main['subcategorias']]
-            if sub_nom_lower not in existing_subs:
+            if sub_nom_lower and sub_nom_lower not in existing_subs:
                 target_main['subcategorias'].append(sub)
 
     tree = list(main_cats_map.values())
@@ -873,54 +1044,75 @@ def get_categories_flat():
     """Retorna lista plana de todas las categorías y subcategorías sin duplicados."""
     conn = get_connection()
     cursor = conn.cursor()
-    cursor.execute("SELECT * FROM categorias_gastos ORDER BY nombre COLLATE NOCASE ASC")
-    rows = [dict(r) for r in cursor.fetchall()]
-    conn.close()
+    try:
+        cursor.execute("SELECT * FROM categorias_gastos ORDER BY nombre COLLATE NOCASE ASC")
+        rows = [dict(r) for r in cursor.fetchall()]
+    finally:
+        conn.close()
     
     seen = set()
     unique_rows = []
     for r in rows:
-        key = ((r.get('nombre') or '').strip().lower(), r.get('padre_id'))
+        key = ((r.get('nombre') or '').strip().lower(), (r.get('padre_nombre') or '').strip().lower() or r.get('padre_id'))
         if key not in seen:
             seen.add(key)
             unique_rows.append(r)
     return unique_rows
 
-def save_category(nombre, padre_id=None, icono='fa-tag', color='#3b82f6'):
-    """Crea una nueva categoría o subcategoría evitando duplicados."""
+def save_category(nombre, padre_id=None, icono='fa-tag', color='#3b82f6', padre_nombre=None):
+    """Crea una nueva categoría o subcategoría evitando duplicados y guardando padre_nombre portable."""
     import datetime as dt_mod
     conn = get_connection()
     cursor = conn.cursor()
-    now_iso = dt_mod.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
-    p_id = int(padre_id) if padre_id and str(padre_id).isdigit() and int(padre_id) > 0 else None
-    
-    padre_nombre = None
-    if p_id is not None:
-        cursor.execute("SELECT nombre FROM categorias_gastos WHERE id = ?", (p_id,))
-        p_row = cursor.fetchone()
-        if p_row:
-            padre_nombre = p_row['nombre']
+    try:
+        now_iso = dt_mod.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+        p_id = int(padre_id) if padre_id and str(padre_id).isdigit() and int(padre_id) > 0 else None
+        p_nom_clean = str(padre_nombre or '').strip()
 
-    det_uuid = get_deterministic_category_uuid(nombre, padre_nombre)
+        if p_id is not None and not p_nom_clean:
+            cursor.execute("SELECT nombre FROM categorias_gastos WHERE id = ?", (p_id,))
+            p_row = cursor.fetchone()
+            if p_row:
+                p_nom_clean = (p_row['nombre'] or '').strip()
+        elif p_id is None and p_nom_clean:
+            cursor.execute("SELECT id, nombre FROM categorias_gastos WHERE LOWER(TRIM(nombre)) = ? AND padre_id IS NULL LIMIT 1", (p_nom_clean.lower(),))
+            p_row = cursor.fetchone()
+            if p_row:
+                p_id = p_row['id']
+                p_nom_clean = (p_row['nombre'] or '').strip()
 
-    if p_id is None:
-        cursor.execute("SELECT * FROM categorias_gastos WHERE LOWER(TRIM(nombre)) = ? AND padre_id IS NULL", (nombre.strip().lower(),))
-    else:
-        cursor.execute("SELECT * FROM categorias_gastos WHERE LOWER(TRIM(nombre)) = ? AND (padre_id = ? OR uuid = ?)", (nombre.strip().lower(), p_id, det_uuid))
-    existing = cursor.fetchone()
-    if existing:
-        res = dict(existing)
+        det_uuid = get_deterministic_category_uuid(nombre, p_nom_clean or None)
+
+        if p_id is None:
+            cursor.execute("SELECT * FROM categorias_gastos WHERE LOWER(TRIM(nombre)) = ? AND padre_id IS NULL", (nombre.strip().lower(),))
+        else:
+            cursor.execute(
+                "SELECT * FROM categorias_gastos WHERE (LOWER(TRIM(nombre)) = ? AND (padre_id = ? OR LOWER(TRIM(COALESCE(padre_nombre,''))) = ?)) OR uuid = ?",
+                (nombre.strip().lower(), p_id, p_nom_clean.lower(), det_uuid)
+            )
+        existing = cursor.fetchone()
+        if existing:
+            res = dict(existing)
+            if p_id is not None and p_nom_clean and (res.get('padre_nombre') != p_nom_clean or res.get('padre_id') != p_id):
+                cursor.execute(
+                    "UPDATE categorias_gastos SET padre_id = ?, padre_nombre = ?, uuid = ?, updated_at = ?, sync_status = 0 WHERE id = ?",
+                    (p_id, p_nom_clean, det_uuid, now_iso, res['id'])
+                )
+                conn.commit()
+                res['padre_id'] = p_id
+                res['padre_nombre'] = p_nom_clean
+                res['uuid'] = det_uuid
+            return res
+
+        cursor.execute('''
+            INSERT INTO categorias_gastos (nombre, padre_id, padre_nombre, icono, color, uuid, updated_at, sync_status)
+            VALUES (?, ?, ?, ?, ?, ?, ?, 0)
+        ''', (nombre.strip(), p_id, p_nom_clean, icono.strip() or 'fa-tag', color.strip() or '#3b82f6', det_uuid, now_iso))
+        new_id = cursor.lastrowid
+        conn.commit()
+        return {"id": new_id, "nombre": nombre.strip(), "padre_id": p_id, "padre_nombre": p_nom_clean, "uuid": det_uuid, "icono": icono, "color": color}
+    finally:
         conn.close()
-        return res
-
-    cursor.execute('''
-        INSERT INTO categorias_gastos (nombre, padre_id, icono, color, uuid, updated_at, sync_status)
-        VALUES (?, ?, ?, ?, ?, ?, 0)
-    ''', (nombre.strip(), p_id, icono.strip() or 'fa-tag', color.strip() or '#3b82f6', det_uuid, now_iso))
-    new_id = cursor.lastrowid
-    conn.commit()
-    conn.close()
-    return {"id": new_id, "nombre": nombre.strip(), "padre_id": p_id, "uuid": det_uuid, "icono": icono, "color": color}
 
 def delete_category(category_id):
     """Elimina una categoría y sus subcategorías."""
@@ -953,247 +1145,355 @@ def delete_category(category_id):
 
     return True
 
-def save_supplier(nombre, keywords=None, cuit='', categoria='General', detalles=None, alias=''):
+def _json_semantically_equal(raw_a, raw_b, default_obj):
+    import json
+    try:
+        obj_a = json.loads(raw_a) if raw_a else default_obj
+    except Exception:
+        obj_a = raw_a
+    try:
+        obj_b = json.loads(raw_b) if raw_b else default_obj
+    except Exception:
+        obj_b = raw_b
+    return obj_a == obj_b
+
+def save_supplier(nombre, keywords=None, cuit='', categoria=None, detalles=None, alias=''):
     """
     Guarda o actualiza un proveedor preservando estrictamente categorías personalizadas, subcategorías y alias.
-    Solo marca sync_status = 0 si hubo cambios reales en cuit, keywords o detalles técnicos.
+    - NUNCA degrada una categoría personalizada a 'General' ni sobrescribe subcategorías.
+    - Empareja por nombre (case-insensitive) y, como respaldo, por CUIT normalizado (11 dígitos) para evitar duplicados 'General'.
+    - Solo marca sync_status = 0 si hubo cambios semánticos reales.
     """
     import json
+    import re as _re
     import datetime as dt_mod
     conn = get_connection()
     cursor = conn.cursor()
-    kw_str = json.dumps(keywords if keywords is not None else [])
-    det_str = json.dumps(detalles if detalles is not None else {})
-    now_iso = dt_mod.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
-    u_id = get_deterministic_supplier_uuid(nombre)
-    
-    clean_nombre = str(nombre).strip()
-    cursor.execute("SELECT * FROM proveedores WHERE nombre = ? COLLATE NOCASE", (clean_nombre,))
-    existing = cursor.fetchone()
-    
-    if not existing:
-        cursor.execute('''
-            INSERT INTO proveedores (nombre, cuit, categoria, keywords, detalles, alias, uuid, updated_at, sync_status)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)
-        ''', (clean_nombre, cuit, categoria or 'General', kw_str, det_str, alias, u_id, now_iso))
-    else:
-        current_cuit = existing['cuit'] or ''
-        current_kw = existing['keywords'] or '[]'
-        current_det = existing['detalles'] or '{}'
-        current_cat = existing['categoria'] or 'General'
-        current_alias = existing['alias'] or ''
-        current_subcat = existing['subcategoria'] or ''
-        
-        new_cuit = cuit if cuit else current_cuit
-        new_kw = kw_str if kw_str != '[]' else current_kw
-        new_det = det_str if det_str != '{}' else current_det
-        
-        # Preservar siempre categoria personalizada si ya existe
-        if current_cat and current_cat != 'General':
-            new_cat = current_cat
-        elif categoria and categoria != 'General':
-            new_cat = categoria
-        else:
-            new_cat = current_cat
-            
-        new_alias = alias if alias else current_alias
-        
-        # Detectar si hay cambios técnicos reales
-        has_changes = (
-            new_cuit != current_cuit or 
-            new_kw != current_kw or 
-            new_det != current_det or 
-            (categoria and categoria != 'General' and new_cat != current_cat) or 
-            (alias and new_alias != current_alias)
-        )
-        
-        if has_changes:
+    try:
+        kw_str = json.dumps(keywords if keywords is not None else [], ensure_ascii=False)
+        det_str = json.dumps(detalles if detalles is not None else {}, ensure_ascii=False)
+        now_iso = dt_mod.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+        clean_nombre = str(nombre).strip()
+        if not clean_nombre:
+            return
+        u_id = get_deterministic_supplier_uuid(clean_nombre)
+
+        cursor.execute("SELECT * FROM proveedores WHERE LOWER(TRIM(nombre)) = ?", (clean_nombre.lower(),))
+        existing = cursor.fetchone()
+
+        # Respaldo por CUIT de 11 dígitos para no crear filas duplicadas en 'General' si ARCA cambia puntuación/espacios
+        cuit_digits = _re.sub(r'\D', '', str(cuit or ''))
+        if not existing and len(cuit_digits) == 11:
+            cursor.execute("""
+                SELECT * FROM proveedores
+                WHERE is_deleted = 0 AND REPLACE(REPLACE(COALESCE(cuit, ''), '-', ''), ' ', '') = ?
+                ORDER BY CASE WHEN LOWER(TRIM(COALESCE(categoria, ''))) NOT IN ('', 'general') THEN 0 ELSE 1 END ASC, id ASC
+                LIMIT 1
+            """, (cuit_digits,))
+            existing = cursor.fetchone()
+
+        if not existing:
+            insert_cat = normalize_category_name(cursor, categoria) if (categoria and not is_generic_category(categoria)) else 'General'
+            insert_cat_ts = now_iso if not is_generic_category(insert_cat) else ''
             cursor.execute('''
-                UPDATE proveedores
-                SET cuit = ?, categoria = ?, keywords = ?, detalles = ?, alias = ?, uuid = ?, updated_at = ?, sync_status = 0
-                WHERE id = ?
-            ''', (new_cuit, new_cat, new_kw, new_det, new_alias, u_id, now_iso, existing['id']))
+                INSERT INTO proveedores (nombre, cuit, categoria, keywords, detalles, alias, uuid, updated_at, categoria_updated_at, sync_status)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
+            ''', (clean_nombre, cuit or '', insert_cat, kw_str, det_str, (alias or '').strip(), u_id, now_iso, insert_cat_ts))
         else:
-            if existing['uuid'] != u_id:
-                cursor.execute("UPDATE proveedores SET uuid = ? WHERE id = ?", (u_id, existing['id']))
-                
-    conn.commit()
-    conn.close()
+            existing_u_id = get_deterministic_supplier_uuid(existing['nombre'])
+            current_cuit = existing['cuit'] or ''
+            current_kw = existing['keywords'] or '[]'
+            current_det = existing['detalles'] or '{}'
+            current_cat = (existing['categoria'] or '').strip() or 'General'
+            current_alias = (existing['alias'] or '').strip()
+            current_subcat = (existing['subcategoria'] or '').strip()
+            current_cat_ts = (existing['categoria_updated_at'] or '') if 'categoria_updated_at' in existing.keys() else ''
+
+            new_cuit = cuit if cuit else current_cuit
+            new_kw = kw_str if (keywords is not None and kw_str != '[]') else current_kw
+            new_det = det_str if (detalles is not None and det_str != '{}') else current_det
+
+            # Preservar SIEMPRE la categoría personalizada si ya existe; solo enriquecer si era genérica
+            new_cat = current_cat
+            new_cat_ts = current_cat_ts
+            if not is_generic_category(current_cat):
+                new_cat = current_cat
+            elif categoria and not is_generic_category(categoria):
+                new_cat = normalize_category_name(cursor, categoria)
+                new_cat_ts = now_iso
+            elif current_subcat:
+                inferred = infer_parent_category(cursor, current_subcat)
+                if inferred:
+                    new_cat = inferred
+                    new_cat_ts = now_iso
+
+            new_alias = alias.strip() if (alias and alias.strip()) else current_alias
+
+            # Detectar cambios semánticos reales (evitar falsos positivos por formato JSON)
+            kw_changed = not _json_semantically_equal(new_kw, current_kw, [])
+            det_changed = not _json_semantically_equal(new_det, current_det, {})
+            cat_changed = (new_cat.lower() != current_cat.lower())
+            has_changes = (
+                new_cuit != current_cuit or
+                kw_changed or
+                det_changed or
+                cat_changed or
+                new_alias != current_alias
+            )
+
+            if has_changes:
+                cursor.execute('''
+                    UPDATE proveedores
+                    SET cuit = ?, categoria = ?, keywords = ?, detalles = ?, alias = ?, uuid = ?, updated_at = ?, categoria_updated_at = ?, sync_status = 0
+                    WHERE id = ?
+                ''', (new_cuit, new_cat, new_kw, new_det, new_alias, existing_u_id, now_iso, new_cat_ts, existing['id']))
+            elif existing['uuid'] != existing_u_id:
+                cursor.execute("UPDATE proveedores SET uuid = ?, sync_status = 0 WHERE id = ?", (existing_u_id, existing['id']))
+
+        conn.commit()
+    finally:
+        conn.close()
 
 def cleanup_and_repair_categories_and_suppliers():
     """
-    Repara y normaliza las tablas categorias_gastos y proveedores:
-    1. Deduplica categorías principales eliminando duplicados antes de actualizar UUIDs para evitar errores de integridad.
-    2. Re-vincula subcategorías a sus categorías padre canónicas (Vacuno, Alcohol, Gaseosa, Mantenimiento, etc.).
-    3. Asigna la categoría padre correcta a todos los proveedores que tienen subcategoría o alias asignado.
-    4. Garantiza UUIDs deterministas para sincronización bidireccional limpia con Firebase.
+    Repara y normaliza las tablas categorias_gastos y proveedores de forma idempotente:
+    1. Deduplica categorías principales y asigna UUIDs deterministas (sin tocar updated_at si no hubo cambios).
+    2. Re-vincula subcategorías huérfanas (p. ej. padre_id extranjero) y persiste padre_nombre portable.
+    3. Recupera la categoría principal para proveedores en 'General' que tienen subcategoría, alias conocido o historial en pagos_no_registrados.
+    4. Backfill de categoria_updated_at para blindar categorías ya asignadas durante Firebase Sync.
+    5. Garantiza UUIDs deterministas en todos los proveedores.
     """
     import datetime as dt_mod
     conn = get_connection()
     cursor = conn.cursor()
-    now_iso = dt_mod.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+    try:
+        now_iso = dt_mod.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
 
-    SUBCAT_PARENT_MAP = {
-        'vacuno': 'Carnes',
-        'pescados': 'Carnes',
-        'fiambres': 'Carnes',
-        'alcohol': 'Bebidas',
-        'gaseosa': 'Bebidas',
-        'azúcar': 'Almacén',
-        'azucar': 'Almacén',
-        'mantenimiento': 'Servicios & Mantenimiento',
-        'operativo': 'Servicios & Mantenimiento',
-        'lavadero': 'Servicios & Mantenimiento'
-    }
+        ALIAS_MAP = {
+            'edenor': ('Servicios & Mantenimiento', 'Mantenimiento'),
+            'papelera bayres': ('Papelería & Descartables', ''),
+            'bolsas de vacio': ('Papelería & Descartables', ''),
+            'don antonio "pan miga"': ('Panadería & Harinas', ''),
+            'sueño verde': ('Verdulería', ''),
+            'ruta verde': ('Verdulería', ''),
+            'ruta verde (mercado central)': ('Verdulería', ''),
+            'mozzaré': ('Lácteos & Quesos', ''),
+            'mozzarí': ('Lácteos & Quesos', ''),
+            'mozzari': ('Lácteos & Quesos', ''),
+            'maricre': ('Lácteos & Quesos', ''),
+            'alcohol "el burro"': ('Bebidas', 'Alcohol'),
+            'hielo san martín': ('Almacén', ''),
+            'helado "latto"': ('Lácteos & Quesos', 'Helado'),
+            'ceamse': ('Impuestos & Tasas', ''),
+            'librería "el estudio"': ('Papelería & Descartables', ''),
+            'iluminación castelar': ('Servicios & Mantenimiento', 'Mantenimiento'),
+            'pedidosya': ('Servicios & Mantenimiento', 'Operativo'),
+            'boragoshop iluminacion': ('Servicios & Mantenimiento', 'Mantenimiento'),
+            'fase electricidad': ('Servicios & Mantenimiento', 'Mantenimiento'),
+            'carnes franco': ('Carnes', 'Vacuno'),
+        }
 
-    ALIAS_MAP = {
-        'edenor': ('Servicios & Mantenimiento', 'Mantenimiento'),
-        'papelera bayres': ('Papelería & Descartables', ''),
-        'bolsas de vacio': ('Papelería & Descartables', ''),
-        'don antonio "pan miga"': ('Panadería & Harinas', ''),
-        'sueño verde': ('Verdulería', ''),
-        'ruta verde': ('Verdulería', ''),
-        'ruta verde (mercado central)': ('Verdulería', ''),
-        'mozzaré': ('Lácteos & Quesos', ''),
-        'maricre': ('Lácteos & Quesos', ''),
-        'alcohol "el burro"': ('Bebidas', 'Alcohol'),
-        'hielo san martín': ('Almacén', ''),
-        'helado "latto"': ('Lácteos & Quesos', ''),
-        'ceamse': ('Impuestos & Tasas', ''),
-        'librería "el estudio"': ('Papelería & Descartables', ''),
-        'iluminación castelar': ('Servicios & Mantenimiento', 'Mantenimiento'),
-        'pedidosya': ('Servicios & Mantenimiento', 'Operativo'),
-        'boragoshop iluminacion': ('Servicios & Mantenimiento', 'Mantenimiento'),
-        'fase electricidad': ('Servicios & Mantenimiento', 'Mantenimiento'),
-        'carnes franco': ('Carnes', 'Vacuno')
-    }
+        # 1. Deduplicar categorías principales de forma segura
+        cursor.execute("SELECT id, nombre, color, icono, uuid FROM categorias_gastos WHERE padre_id IS NULL AND COALESCE(TRIM(padre_nombre), '') = '' ORDER BY id ASC")
+        main_rows = cursor.fetchall()
+        canonical_main = {}       # {nombre_lower: id_canonico}
+        canonical_main_names = {} # {nombre_lower: nombre_original}
+        canonical_id_to_name = {} # {id_canonico: nombre_original}
 
-    # 1. Deduplicar categorías principales de forma segura (sin violar UNIQUE constraint de uuid)
-    cursor.execute("SELECT id, nombre, color, icono FROM categorias_gastos WHERE padre_id IS NULL ORDER BY id ASC")
-    main_rows = cursor.fetchall()
-    canonical_main = {}       # {nombre_lower: id_canonico}
-    canonical_main_names = {} # {nombre_lower: nombre_original}
+        for r in main_rows:
+            nom = (r['nombre'] or '').strip()
+            nom_l = nom.lower()
+            if not nom_l:
+                continue
+            if nom_l not in canonical_main:
+                canonical_main[nom_l] = r['id']
+                canonical_main_names[nom_l] = nom
+                canonical_id_to_name[r['id']] = nom
+            else:
+                dup_id = r['id']
+                canon_id = canonical_main[nom_l]
+                cursor.execute("UPDATE categorias_gastos SET padre_id = ?, padre_nombre = ? WHERE padre_id = ?", (canon_id, canonical_main_names[nom_l], dup_id))
+                cursor.execute("DELETE FROM categorias_gastos WHERE id = ?", (dup_id,))
 
-    for r in main_rows:
-        nom_l = (r['nombre'] or '').strip().lower()
-        if nom_l not in canonical_main:
-            canonical_main[nom_l] = r['id']
-            canonical_main_names[nom_l] = r['nombre'].strip()
-        else:
-            dup_id = r['id']
-            canon_id = canonical_main[nom_l]
-            # Redirigir subcategorías que apunten al duplicado hacia el ID canónico
-            cursor.execute("UPDATE categorias_gastos SET padre_id = ? WHERE padre_id = ?", (canon_id, dup_id))
-            # Eliminar la fila duplicada para liberar su uuid
-            cursor.execute("DELETE FROM categorias_gastos WHERE id = ?", (dup_id,))
+        # Asegurar UUIDs deterministas en categorías principales SOLO cuando difiera
+        for nom_l, canon_id in canonical_main.items():
+            det_uuid = get_deterministic_category_uuid(canonical_main_names[nom_l])
+            cursor.execute("SELECT uuid FROM categorias_gastos WHERE id = ?", (canon_id,))
+            row_u = cursor.fetchone()
+            if row_u and row_u['uuid'] != det_uuid:
+                cursor.execute("UPDATE categorias_gastos SET uuid = ?, updated_at = ?, sync_status = 0 WHERE id = ?", (det_uuid, now_iso, canon_id))
 
-    # Asegurar UUIDs deterministas en categorías principales canónicas
-    for nom_l, canon_id in canonical_main.items():
-        det_uuid = get_deterministic_category_uuid(canonical_main_names[nom_l])
-        cursor.execute("UPDATE categorias_gastos SET uuid = ?, updated_at = ? WHERE id = ?", (det_uuid, now_iso, canon_id))
+        # 2. Re-vincular y normalizar subcategorías (resolviendo padre_id extranjero y rellenando padre_nombre)
+        cursor.execute("SELECT id, nombre, padre_id, padre_nombre, uuid FROM categorias_gastos WHERE padre_id IS NOT NULL OR COALESCE(TRIM(padre_nombre), '') != ''")
+        sub_rows = cursor.fetchall()
 
-    # 2. Re-vincular y normalizar subcategorías
-    cursor.execute("SELECT id, nombre, padre_id, uuid FROM categorias_gastos WHERE padre_id IS NOT NULL")
-    sub_rows = cursor.fetchall()
+        resolved_subs = []
+        for s in sub_rows:
+            s_id = s['id']
+            s_nom = (s['nombre'] or '').strip()
+            s_nom_l = s_nom.lower()
+            s_nom_norm = _strip_accents_lower(s_nom)
+            p_id = s['padre_id']
+            p_nom_existing = (s['padre_nombre'] or '').strip()
 
-    # Paso A: Resolver padre_id canónico para cada subcategoría
-    resolved_subs = []
-    for s in sub_rows:
-        s_id = s['id']
-        s_nom = (s['nombre'] or '').strip()
-        s_nom_l = s_nom.lower()
-        p_id = s['padre_id']
+            target_parent_id = None
+            target_parent_name = ''
 
-        if s_nom_l in SUBCAT_PARENT_MAP:
-            target_parent_name_l = SUBCAT_PARENT_MAP[s_nom_l].lower()
-            if target_parent_name_l in canonical_main:
-                p_id = canonical_main[target_parent_name_l]
-                cursor.execute("UPDATE categorias_gastos SET padre_id = ? WHERE id = ?", (p_id, s_id))
-        elif p_id not in canonical_main.values():
-            cursor.execute("SELECT nombre FROM categorias_gastos WHERE id = ?", (p_id,))
-            p_row = cursor.fetchone()
-            if p_row:
-                p_nom_match = (p_row['nombre'] or '').strip().lower()
-                if p_nom_match in canonical_main:
-                    p_id = canonical_main[p_nom_match]
-                    cursor.execute("UPDATE categorias_gastos SET padre_id = ? WHERE id = ?", (p_id, s_id))
-        resolved_subs.append({'id': s_id, 'nombre': s_nom, 'nombre_l': s_nom_l, 'padre_id': p_id, 'uuid': s['uuid']})
+            # Prioridad A: padre_nombre ya almacenado
+            if p_nom_existing and p_nom_existing.lower() in canonical_main:
+                target_parent_id = canonical_main[p_nom_existing.lower()]
+                target_parent_name = canonical_main_names[p_nom_existing.lower()]
+            # Prioridad B: mapa canónico de subcategorías (insensible a acentos)
+            elif s_nom_norm in SUBCAT_PARENT_MAP:
+                target_l = SUBCAT_PARENT_MAP[s_nom_norm].lower()
+                if target_l in canonical_main:
+                    target_parent_id = canonical_main[target_l]
+                    target_parent_name = canonical_main_names[target_l]
+            # Prioridad C: padre_id válido en esta BD
+            elif p_id in canonical_id_to_name:
+                target_parent_id = p_id
+                target_parent_name = canonical_id_to_name[p_id]
+            # Prioridad D: padre_id apuntaba a otra fila existente
+            elif p_id:
+                cursor.execute("SELECT nombre FROM categorias_gastos WHERE id = ?", (p_id,))
+                p_row = cursor.fetchone()
+                if p_row and (p_row['nombre'] or '').strip().lower() in canonical_main:
+                    pl = p_row['nombre'].strip().lower()
+                    target_parent_id = canonical_main[pl]
+                    target_parent_name = canonical_main_names[pl]
+                elif p_id in LEGACY_PADRE_ID_MAP:
+                    pl = LEGACY_PADRE_ID_MAP[p_id].lower()
+                    if pl in canonical_main:
+                        target_parent_id = canonical_main[pl]
+                        target_parent_name = canonical_main_names[pl]
 
-    # Paso B: Agrupar por (nombre_l, padre_id), eliminar duplicados y luego asignar det_uuid
-    grouped_subs = {}
-    for s in resolved_subs:
-        key = (s['nombre_l'], s['padre_id'])
-        if key not in grouped_subs:
-            grouped_subs[key] = []
-        grouped_subs[key].append(s)
+            if target_parent_id is None:
+                target_parent_id = p_id
+                target_parent_name = p_nom_existing
 
-    for (s_nom_l, p_id), items in grouped_subs.items():
-        parent_nom = canonical_main_names.get(next((k for k, v in canonical_main.items() if v == p_id), ''), '')
-        s_nom = items[0]['nombre']
-        det_uuid = get_deterministic_category_uuid(s_nom, parent_nom)
+            resolved_subs.append({
+                'id': s_id,
+                'nombre': s_nom,
+                'nombre_l': s_nom_l,
+                'padre_id': target_parent_id,
+                'padre_nombre': target_parent_name,
+                'orig_padre_id': p_id,
+                'orig_padre_nombre': p_nom_existing,
+                'uuid': s['uuid']
+            })
 
-        # Elegir el que ya tenga det_uuid o el primero
-        canon_item = next((it for it in items if it.get('uuid') == det_uuid), items[0])
-        canon_id = canon_item['id']
+        # Agrupar subcategorías por (nombre_l, padre_id), eliminar duplicados y asignar det_uuid + padre_nombre
+        grouped_subs = {}
+        for s in resolved_subs:
+            key = (s['nombre_l'], s['padre_id'])
+            grouped_subs.setdefault(key, []).append(s)
 
-        # Eliminar las filas duplicadas
-        for it in items:
-            if it['id'] != canon_id:
-                cursor.execute("DELETE FROM categorias_gastos WHERE id = ?", (it['id'],))
+        for (s_nom_l, p_id), items in grouped_subs.items():
+            parent_nom = items[0]['padre_nombre'] or canonical_id_to_name.get(p_id, '')
+            s_nom = items[0]['nombre']
+            det_uuid = get_deterministic_category_uuid(s_nom, parent_nom) if parent_nom else (items[0].get('uuid') or get_deterministic_category_uuid(s_nom, f"orphan:{p_id}"))
 
-        cursor.execute("UPDATE categorias_gastos SET uuid = ?, updated_at = ? WHERE id = ?", (det_uuid, now_iso, canon_id))
+            canon_item = next((it for it in items if it.get('uuid') == det_uuid), items[0])
+            canon_id = canon_item['id']
 
-    # 3. Reparar proveedores que tienen subcategoría pero categoría 'General' o vacía
-    for s_nom_l, p_nom in SUBCAT_PARENT_MAP.items():
+            for it in items:
+                if it['id'] != canon_id:
+                    cursor.execute("DELETE FROM categorias_gastos WHERE id = ?", (it['id'],))
+
+            needs_upd = (
+                canon_item['uuid'] != det_uuid or
+                canon_item['orig_padre_id'] != p_id or
+                canon_item['orig_padre_nombre'] != parent_nom
+            )
+            if needs_upd:
+                cursor.execute(
+                    "UPDATE categorias_gastos SET padre_id = ?, padre_nombre = ?, uuid = ?, updated_at = ?, sync_status = 0 WHERE id = ?",
+                    (p_id, parent_nom, det_uuid, now_iso, canon_id)
+                )
+
+        # 3. Reparar proveedores con subcategoría pero categoría 'General' o vacía
         cursor.execute("""
-            UPDATE proveedores 
-            SET categoria = ?, updated_at = ?, sync_status = 0
-            WHERE LOWER(TRIM(subcategoria)) = ?
-              AND (categoria IS NULL OR TRIM(categoria) = '' OR LOWER(TRIM(categoria)) = 'general')
-        """, (p_nom, now_iso, s_nom_l))
+            SELECT id, nombre, categoria, subcategoria
+            FROM proveedores
+            WHERE subcategoria IS NOT NULL AND TRIM(subcategoria) != ''
+              AND (categoria IS NULL OR TRIM(categoria) = '' OR LOWER(TRIM(categoria)) IN ('general', 'sin rubro', 'sin asignar', 'sin categorizar'))
+        """)
+        for p in cursor.fetchall():
+            inf_cat = infer_parent_category(cursor, p['subcategoria'])
+            if inf_cat and not is_generic_category(inf_cat):
+                cursor.execute(
+                    "UPDATE proveedores SET categoria = ?, updated_at = ?, categoria_updated_at = ?, sync_status = 0 WHERE id = ?",
+                    (inf_cat, now_iso, now_iso, p['id'])
+                )
 
-    cursor.execute("""
-        SELECT p.id, p.nombre, p.subcategoria, c_padre.nombre as inferred_categoria
-        FROM proveedores p
-        JOIN categorias_gastos c_sub ON LOWER(TRIM(p.subcategoria)) = LOWER(TRIM(c_sub.nombre))
-        JOIN categorias_gastos c_padre ON c_sub.padre_id = c_padre.id
-        WHERE p.subcategoria IS NOT NULL AND TRIM(p.subcategoria) != ''
-          AND (p.categoria IS NULL OR TRIM(p.categoria) = '' OR LOWER(TRIM(p.categoria)) = 'general')
-    """)
-    for p in cursor.fetchall():
-        inf_cat = p['inferred_categoria']
-        if inf_cat:
-            cursor.execute("UPDATE proveedores SET categoria = ?, updated_at = ?, sync_status = 0 WHERE id = ?",
-                           (inf_cat, now_iso, p['id']))
+        # 4. Asignar categorías y subcategorías a proveedores con alias conocidos que quedaron en 'General'
+        for al, (cat, sub) in ALIAS_MAP.items():
+            if sub:
+                cursor.execute("""
+                    UPDATE proveedores 
+                    SET categoria = ?,
+                        subcategoria = CASE WHEN TRIM(COALESCE(subcategoria, '')) = '' THEN ? ELSE subcategoria END,
+                        updated_at = ?,
+                        categoria_updated_at = ?,
+                        sync_status = 0
+                    WHERE LOWER(TRIM(alias)) = ?
+                      AND (categoria IS NULL OR TRIM(categoria) = '' OR LOWER(TRIM(categoria)) = 'general')
+                """, (cat, sub, now_iso, now_iso, al))
+            else:
+                cursor.execute("""
+                    UPDATE proveedores 
+                    SET categoria = ?, updated_at = ?, categoria_updated_at = ?, sync_status = 0
+                    WHERE LOWER(TRIM(alias)) = ?
+                      AND (categoria IS NULL OR TRIM(categoria) = '' OR LOWER(TRIM(categoria)) = 'general')
+                """, (cat, now_iso, now_iso, al))
 
-    # 4. Asignar categorías y subcategorías a proveedores con alias conocidos
-    for al, (cat, sub) in ALIAS_MAP.items():
-        if sub:
+        # 5. Recuperar categorías desde pagos_no_registrados para proveedores que quedaron en 'General'
+        try:
             cursor.execute("""
-                UPDATE proveedores 
-                SET categoria = ?, subcategoria = ?, updated_at = ?, sync_status = 0
-                WHERE LOWER(TRIM(alias)) = ?
-                  AND (categoria IS NULL OR TRIM(categoria) = '' OR LOWER(TRIM(categoria)) = 'general')
-            """, (cat, sub, now_iso, al))
-        else:
-            cursor.execute("""
-                UPDATE proveedores 
-                SET categoria = ?, updated_at = ?, sync_status = 0
-                WHERE LOWER(TRIM(alias)) = ?
-                  AND (categoria IS NULL OR TRIM(categoria) = '' OR LOWER(TRIM(categoria)) = 'general')
-            """, (cat, now_iso, al))
+                SELECT proveedor, categoria, subcategoria
+                FROM pagos_no_registrados
+                WHERE categoria IS NOT NULL AND TRIM(categoria) != '' AND LOWER(TRIM(categoria)) != 'general'
+                ORDER BY fecha DESC, id DESC
+            """)
+            for pnr in cursor.fetchall():
+                pnr_prov = (pnr['proveedor'] or '').strip().lower()
+                pnr_cat = normalize_category_name(cursor, pnr['categoria'])
+                pnr_sub = (pnr['subcategoria'] or '').strip()
+                if pnr_prov and not is_generic_category(pnr_cat):
+                    cursor.execute("""
+                        UPDATE proveedores
+                        SET categoria = ?,
+                            subcategoria = CASE WHEN TRIM(COALESCE(subcategoria, '')) = '' AND ? != '' THEN ? ELSE subcategoria END,
+                            updated_at = ?,
+                            categoria_updated_at = ?,
+                            sync_status = 0
+                        WHERE (LOWER(TRIM(nombre)) = ? OR (alias IS NOT NULL AND TRIM(alias) != '' AND LOWER(TRIM(alias)) = ?))
+                          AND (categoria IS NULL OR TRIM(categoria) = '' OR LOWER(TRIM(categoria)) = 'general')
+                    """, (pnr_cat, pnr_sub, pnr_sub, now_iso, now_iso, pnr_prov, pnr_prov))
+        except Exception:
+            pass
 
-    # 5. Asegurar que todos los proveedores tengan UUIDs deterministas
-    cursor.execute("SELECT id, nombre, uuid FROM proveedores")
-    all_provs = cursor.fetchall()
-    for prov in all_provs:
-        correct_uuid = get_deterministic_supplier_uuid(prov['nombre'])
-        if prov['uuid'] != correct_uuid:
-            cursor.execute("UPDATE proveedores SET uuid = ? WHERE id = ?", (correct_uuid, prov['id']))
+        # 6. Backfill de categoria_updated_at para blindar proveedores ya categorizados
+        cursor.execute("""
+            UPDATE proveedores
+            SET categoria_updated_at = COALESCE(NULLIF(TRIM(updated_at), ''), ?),
+                sync_status = 0
+            WHERE categoria IS NOT NULL AND TRIM(categoria) != ''
+              AND LOWER(TRIM(categoria)) NOT IN ('general', 'sin rubro', 'sin asignar', 'sin categorizar')
+              AND (categoria_updated_at IS NULL OR TRIM(categoria_updated_at) = '')
+        """, (now_iso,))
 
-    conn.commit()
-    conn.close()
-    print("[db_manager] Limpieza y normalización de categorías y proveedores completada exitosamente.")
+        # 7. Asegurar que todos los proveedores tengan UUIDs deterministas
+        cursor.execute("SELECT id, nombre, uuid FROM proveedores")
+        for prov in cursor.fetchall():
+            correct_uuid = get_deterministic_supplier_uuid(prov['nombre'])
+            if prov['uuid'] != correct_uuid:
+                cursor.execute("UPDATE proveedores SET uuid = ?, sync_status = 0 WHERE id = ?", (correct_uuid, prov['id']))
+
+        conn.commit()
+        print("[db_manager] Limpieza y normalización de categorías y proveedores completada exitosamente.")
+    finally:
+        conn.close()
 
 def save_processed_invoice(year, month, supplier, filename, filepath, total=0, cuit='', cae='', fecha='', fecha_procesado=''):
     conn = get_connection()
@@ -1230,8 +1530,8 @@ def reset_db():
 # GESTIÓN DE PAGOS NO REGISTRADOS (Gastos Fuera de ARCA)
 # ========================================================
 
-def ensure_supplier_exists(nombre, categoria='General', subcategoria=''):
-    """Si el proveedor no existe en el catálogo, lo inserta automáticamente para recordarlo."""
+def ensure_supplier_exists(nombre, categoria=None, subcategoria=''):
+    """Si el proveedor no existe en el catálogo, lo inserta automáticamente con UUID determinista y sin degradar categorías."""
     if not nombre or not str(nombre).strip():
         return
     nombre_clean = str(nombre).strip()
@@ -1239,46 +1539,61 @@ def ensure_supplier_exists(nombre, categoria='General', subcategoria=''):
     cursor = conn.cursor()
     try:
         cursor.execute('''
-            SELECT id, categoria, subcategoria 
-            FROM proveedores 
+            SELECT id, nombre, categoria, subcategoria, uuid, categoria_updated_at
+            FROM proveedores
             WHERE LOWER(TRIM(nombre)) = LOWER(?) OR (alias != '' AND LOWER(TRIM(alias)) = LOWER(?))
         ''', (nombre_clean, nombre_clean))
         row = cursor.fetchone()
-        
+
         import datetime as _dt
-        import uuid as _uuid
         now_iso = _dt.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
-        cat_to_use = categoria if categoria and categoria != 'General' else 'General'
-        subcat_to_use = subcategoria or ''
+        subcat_to_use = str(subcategoria or '').strip()
+        if categoria and not is_generic_category(categoria):
+            cat_to_use = normalize_category_name(cursor, categoria)
+        elif subcat_to_use:
+            inferred = infer_parent_category(cursor, subcat_to_use)
+            cat_to_use = inferred if inferred else 'General'
+        else:
+            cat_to_use = 'General'
 
         if not row:
-            prov_uuid = _uuid.uuid4().hex
+            prov_uuid = get_deterministic_supplier_uuid(nombre_clean)
+            cat_ts = now_iso if not is_generic_category(cat_to_use) else ''
             cursor.execute('''
-                INSERT INTO proveedores (nombre, categoria, subcategoria, uuid, updated_at, sync_status)
-                VALUES (?, ?, ?, ?, ?, 0)
-            ''', (nombre_clean, cat_to_use, subcat_to_use, prov_uuid, now_iso))
+                INSERT INTO proveedores (nombre, categoria, subcategoria, uuid, updated_at, categoria_updated_at, sync_status)
+                VALUES (?, ?, ?, ?, ?, ?, 0)
+            ''', (nombre_clean, cat_to_use, subcat_to_use, prov_uuid, now_iso, cat_ts))
             conn.commit()
         else:
-            # Si el proveedor ya existe pero su categoría era 'General' o vacía y ahora se envía un rubro específico, enriquecerlo
-            cur_cat = row['categoria'] or ''
-            cur_subcat = row['subcategoria'] or ''
+            cur_cat = (row['categoria'] or '').strip()
+            cur_subcat = (row['subcategoria'] or '').strip()
+            cur_cat_ts = (row['categoria_updated_at'] or '') if 'categoria_updated_at' in row.keys() else ''
             should_update = False
-            new_cat = cur_cat
+            new_cat = cur_cat if not is_generic_category(cur_cat) else 'General'
             new_subcat = cur_subcat
+            new_cat_ts = cur_cat_ts
 
-            if (not cur_cat or cur_cat == 'General') and cat_to_use != 'General':
+            if is_generic_category(cur_cat) and not is_generic_category(cat_to_use):
                 new_cat = cat_to_use
+                new_cat_ts = now_iso
                 should_update = True
-            if (not cur_subcat or cur_subcat == 'Sin Subcategoría') and subcat_to_use:
+            if (not cur_subcat or cur_subcat.lower() in ('sin subcategoría', 'sin subcategoria')) and subcat_to_use:
                 new_subcat = subcat_to_use
                 should_update = True
+            if is_generic_category(new_cat) and new_subcat:
+                inferred = infer_parent_category(cursor, new_subcat)
+                if inferred:
+                    new_cat = inferred
+                    new_cat_ts = now_iso
+                    should_update = True
 
-            if should_update:
+            det_uuid = get_deterministic_supplier_uuid(row['nombre'])
+            if should_update or row['uuid'] != det_uuid:
                 cursor.execute('''
                     UPDATE proveedores
-                    SET categoria = ?, subcategoria = ?, updated_at = ?, sync_status = 0
+                    SET categoria = ?, subcategoria = ?, uuid = ?, updated_at = ?, categoria_updated_at = ?, sync_status = 0
                     WHERE id = ?
-                ''', (new_cat, new_subcat, now_iso, row['id']))
+                ''', (new_cat, new_subcat, det_uuid, now_iso, new_cat_ts, row['id']))
                 conn.commit()
     except Exception as e:
         print(f"[db_manager] Error en ensure_supplier_exists: {e}", flush=True)
@@ -1388,4 +1703,884 @@ def update_pago_no_registrado(pago_id, fecha, proveedor, monto, motivo='', categ
         return row['uuid'] if row else None
     finally:
         conn.close()
+
+
+# ========================================================
+# MOTOR DE STOCK DE NOTAS DE CRÉDITO & PAGOS MÚLTIPLES
+# ========================================================
+
+AFIP_NC_CODES = {'3', '8', '13', '21', '53', '03', '08', '003', '008', '013', '021', '053', '112', '113', '114', '203', '208', '213'}
+
+SQL_IS_NC = (
+    "(tipo_comprobante IN ('3','8','13','21','53','03','08','003','008','013','021','053','112','113','114','203','208','213') "
+    "OR LOWER(tipo_comprobante) LIKE '%credito%' "
+    "OR LOWER(tipo_comprobante) LIKE '%nota%cr%' "
+    "OR LOWER(tipo_comprobante) = 'nc')"
+)
+
+SQL_IS_NC_C = (
+    "(c.tipo_comprobante IN ('3','8','13','21','53','03','08','003','008','013','021','053','112','113','114','203','208','213') "
+    "OR LOWER(c.tipo_comprobante) LIKE '%credito%' "
+    "OR LOWER(c.tipo_comprobante) LIKE '%nota%cr%' "
+    "OR LOWER(c.tipo_comprobante) = 'nc')"
+)
+
+VALID_PAYMENT_METHODS = ('Efectivo', 'Galicia', 'Mercado Pago', 'Tarjeta crédito', 'Nota de Crédito')
+
+
+def is_nc_comprobante(tipo):
+    t = str(tipo or '').strip().lower()
+    return t in AFIP_NC_CODES or ('nota' in t and ('cr' in t or 'credito' in t)) or t == 'nc'
+
+
+def normalize_cuit(cuit):
+    import re as _re
+    return _re.sub(r'\D', '', str(cuit or ''))
+
+
+def get_provider_key(nro_doc_emisor, denominacion_emisor=''):
+    """Clave canónica del proveedor: CUIT sin guiones (prioritario) o denominación normalizada."""
+    cuit_clean = normalize_cuit(nro_doc_emisor)
+    if cuit_clean:
+        return f"cuit:{cuit_clean}"
+    return f"name:{str(denominacion_emisor or '').strip().upper()}"
+
+
+def format_comprobante_label(punto_venta, nro_comprobante):
+    import re as _re
+    pv = _re.sub(r'\D', '', str(punto_venta or ''))
+    nro = _re.sub(r'\D', '', str(nro_comprobante or ''))
+    if not pv and not nro:
+        return ''
+    pv_p = pv.zfill(4) if pv else '0000'
+    nro_p = nro.zfill(8) if nro else ''
+    return f"{pv_p}-{nro_p}" if nro_p else pv_p
+
+
+def normalize_payment_method(raw_metodo):
+    m = str(raw_metodo or '').strip()
+    ml = m.lower()
+    if not ml:
+        return ''
+    if ml in ('nota de crédito', 'nota de credito', 'nc', 'nota credito', 'notas de crédito', 'notas de credito'):
+        return 'Nota de Crédito'
+    if 'efect' in ml or 'caja' in ml or ml == 'm1':
+        return 'Efectivo'
+    if 'gali' in ml or 'banc' in ml or 'transf' in ml:
+        return 'Galicia'
+    if 'mercado' in ml or ml in ('mp', 'm2'):
+        return 'Mercado Pago'
+    if 'tarj' in ml or 'cred' in ml or 'tc' in ml:
+        return 'Tarjeta crédito'
+    return m
+
+
+def parse_pagos_detalle(row):
+    """
+    Devuelve la lista de líneas de pago de una factura.
+    Para facturas pagadas en el esquema anterior (sin JSON), sintetiza una única línea.
+    """
+    import json as _json
+    raw_json = row.get('pagos_detalle_json') if isinstance(row, dict) else (row['pagos_detalle_json'] if 'pagos_detalle_json' in row.keys() else '')
+    if raw_json:
+        try:
+            parsed = _json.loads(raw_json)
+            if isinstance(parsed, list):
+                return parsed
+        except Exception:
+            pass
+    # Fallback para facturas pagadas antes del sistema de pagos múltiples
+    is_nc = is_nc_comprobante(row.get('tipo_comprobante') if isinstance(row, dict) else row['tipo_comprobante'])
+    estado = row.get('estado') if isinstance(row, dict) else row['estado']
+    if not is_nc and estado == 'Pagado':
+        metodo = normalize_payment_method(row.get('metodo_pago') if isinstance(row, dict) else row['metodo_pago'])
+        monto = float((row.get('imp_total') if isinstance(row, dict) else row['imp_total']) or 0)
+        if metodo:
+            return [{"metodo": metodo, "monto": round(monto, 2)}]
+    return []
+
+
+def get_nc_saldo_disponible(row):
+    """Retorna el saldo disponible de una Nota de Crédito (0 si no es NC o ya está Aplicada/Pagado/Descartada)."""
+    tipo = row.get('tipo_comprobante') if isinstance(row, dict) else row['tipo_comprobante']
+    if not is_nc_comprobante(tipo):
+        return 0.0
+    estado = str((row.get('estado') if isinstance(row, dict) else row['estado']) or 'Pendiente').strip()
+    if estado in ('Aplicada', 'Pagado', 'Descartada'):
+        return 0.0
+    imp = float((row.get('imp_total') if isinstance(row, dict) else row['imp_total']) or 0)
+    aplicado = float((row.get('monto_aplicado') if isinstance(row, dict) else (row['monto_aplicado'] if 'monto_aplicado' in row.keys() else 0)) or 0)
+    saldo = round(imp - aplicado, 2)
+    return saldo if saldo > 0.009 else 0.0
+
+
+def get_available_ncs_for_provider(conn, nro_doc_emisor, denominacion_emisor=''):
+    """
+    Busca TODAS las Notas de Crédito disponibles (stock activo en todos los meses)
+    exclusivamente del MISMO proveedor (emparejado por CUIT limpio o denominación), ordenadas FIFO.
+    Excluye estrictamente las NC Aplicadas, Pagadas (históricas) o Descartadas.
+    Retorna (total_disponible, lista_de_ncs).
+    """
+    target_key = get_provider_key(nro_doc_emisor, denominacion_emisor)
+    cursor = conn.cursor()
+    cursor.execute(f'''
+        SELECT * FROM arca_compras_csv
+        WHERE {SQL_IS_NC}
+          AND estado NOT IN ('Aplicada', 'Pagado', 'Descartada')
+        ORDER BY fecha_emision ASC, id ASC
+    ''')
+    ncs = []
+    total_stock = 0.0
+    for r in cursor.fetchall():
+        rd = dict(r)
+        if get_provider_key(rd.get('nro_doc_emisor'), rd.get('denominacion_emisor')) != target_key:
+            continue
+        saldo = get_nc_saldo_disponible(rd)
+        if saldo <= 0.009:
+            continue
+        imp = round(float(rd.get('imp_total') or 0), 2)
+        aplicado = round(float(rd.get('monto_aplicado') or 0), 2)
+        ncs.append({
+            "id": rd['id'],
+            "uuid": rd.get('uuid') or '',
+            "fecha_emision": rd.get('fecha_emision') or '',
+            "mes": rd.get('mes') or '',
+            "denominacion_emisor": rd.get('denominacion_emisor') or '',
+            "nro_doc_emisor": rd.get('nro_doc_emisor') or '',
+            "punto_venta": rd.get('punto_venta') or '',
+            "nro_comprobante": rd.get('nro_comprobante') or '',
+            "comprobante": format_comprobante_label(rd.get('punto_venta'), rd.get('nro_comprobante')),
+            "tipo_comprobante": rd.get('tipo_comprobante') or '',
+            "imp_total": imp,
+            "monto_aplicado": aplicado,
+            "saldo_disponible": saldo,
+            "estado": rd.get('estado') or 'Pendiente'
+        })
+        total_stock = round(total_stock + saldo, 2)
+    return total_stock, ncs
+
+
+def get_all_providers_nc_stock(conn):
+    """
+    Calcula el stock total de NC disponible por proveedor (clave canónica CUIT/nombre)
+    en todos los meses en una única consulta.
+    """
+    cursor = conn.cursor()
+    cursor.execute(f'''
+        SELECT id, uuid, fecha_emision, mes, punto_venta, nro_comprobante, tipo_comprobante,
+               nro_doc_emisor, denominacion_emisor, imp_total, monto_aplicado, estado
+        FROM arca_compras_csv
+        WHERE {SQL_IS_NC}
+          AND estado NOT IN ('Aplicada', 'Pagado', 'Descartada')
+        ORDER BY fecha_emision ASC, id ASC
+    ''')
+    stock_map = {}
+    for r in cursor.fetchall():
+        rd = dict(r)
+        saldo = get_nc_saldo_disponible(rd)
+        if saldo <= 0.009:
+            continue
+        pkey = get_provider_key(rd.get('nro_doc_emisor'), rd.get('denominacion_emisor'))
+        if pkey not in stock_map:
+            stock_map[pkey] = {
+                "provider_key": pkey,
+                "nro_doc_emisor": rd.get('nro_doc_emisor') or '',
+                "denominacion_emisor": rd.get('denominacion_emisor') or '',
+                "total_disponible": 0.0,
+                "cantidad": 0,
+                "ncs": []
+            }
+        entry = stock_map[pkey]
+        entry["total_disponible"] = round(entry["total_disponible"] + saldo, 2)
+        entry["cantidad"] += 1
+        entry["ncs"].append({
+            "id": rd['id'],
+            "uuid": rd.get('uuid') or '',
+            "fecha_emision": rd.get('fecha_emision') or '',
+            "mes": rd.get('mes') or '',
+            "comprobante": format_comprobante_label(rd.get('punto_venta'), rd.get('nro_comprobante')),
+            "imp_total": round(float(rd.get('imp_total') or 0), 2),
+            "monto_aplicado": round(float(rd.get('monto_aplicado') or 0), 2),
+            "saldo_disponible": saldo,
+            "estado": rd.get('estado') or 'Pendiente'
+        })
+    return stock_map
+
+
+def enrich_and_summarize_arca_rows(conn, rows, mes=None):
+    """
+    Enriquece cada fila de arca_compras_csv con metadata de NC/pagos múltiples y
+    calcula el resumen contable exacto compatible con:
+      - Pagos múltiples + uso de stock de NC del mismo proveedor (estado 'Aplicada' / 'Parcial')
+      - Comprobantes históricos (Ene–Jul 2026) con NC en estado 'Pagado' sin duplicar restas
+    """
+    stock_map = get_all_providers_nc_stock(conn)
+
+    for r in rows:
+        is_nc = is_nc_comprobante(r.get('tipo_comprobante'))
+        r['is_nc'] = is_nc
+        pkey = get_provider_key(r.get('nro_doc_emisor'), r.get('denominacion_emisor'))
+        r['provider_key'] = pkey
+        r['comprobante_fmt'] = format_comprobante_label(r.get('punto_venta'), r.get('nro_comprobante'))
+
+        if is_nc:
+            imp = round(float(r.get('imp_total') or 0), 2)
+            aplicado = round(float(r.get('monto_aplicado') or 0), 2)
+            saldo = get_nc_saldo_disponible(r)
+            r['monto_aplicado'] = aplicado
+            r['saldo_disponible'] = saldo
+            r['nc_aplicaciones_facturas'] = parse_pagos_detalle(r)
+            r['pagos_detalle'] = []
+            r['nc_monto_aplicado'] = 0.0
+            r['proveedor_nc_stock'] = stock_map.get(pkey, {}).get('total_disponible', 0.0)
+        else:
+            pagos_det = parse_pagos_detalle(r)
+            r['pagos_detalle'] = pagos_det
+            nc_usado = float(r.get('nc_monto_aplicado') or 0)
+            if nc_usado <= 0 and pagos_det:
+                nc_usado = sum(
+                    float(p.get('monto') or 0)
+                    for p in pagos_det
+                    if normalize_payment_method(p.get('metodo')) == 'Nota de Crédito'
+                )
+            r['nc_monto_aplicado'] = round(nc_usado, 2)
+            r['monto_aplicado'] = 0.0
+            r['saldo_disponible'] = 0.0
+            prov_info = stock_map.get(pkey)
+            r['proveedor_nc_stock'] = prov_info['total_disponible'] if prov_info else 0.0
+            r['proveedor_nc_count'] = prov_info['cantidad'] if prov_info else 0
+
+    # Filtrar filas activas en el registro contable (excluir NC en estado 'Descartada')
+    active_rows = [r for r in rows if r.get('estado') != 'Descartada']
+    ncs_descartadas_rows = [r for r in rows if r['is_nc'] and r.get('estado') == 'Descartada']
+
+    # Totales Bruto, NC y Neto Facturado ARCA (excluyendo NC descartadas)
+    total_bruto = sum(float(r.get('imp_total') or 0) for r in active_rows if not r['is_nc'])
+    total_nc = sum(float(r.get('imp_total') or 0) for r in active_rows if r['is_nc'])
+    total_neto = total_bruto - total_nc
+
+    total_iva_bruto = sum(float(r.get('total_iva') or 0) for r in active_rows if not r['is_nc'])
+    total_iva_nc = sum(float(r.get('total_iva') or 0) for r in active_rows if r['is_nc'])
+    total_iva_neto = total_iva_bruto - total_iva_nc
+
+    # Facturas reales (NO incluir Notas de Crédito como "facturas por pagar")
+    facturas_pagadas = [r for r in active_rows if not r['is_nc'] and r.get('estado') == 'Pagado']
+    facturas_pendientes = [r for r in active_rows if not r['is_nc'] and r.get('estado') != 'Pagado']
+    ncs_periodo = [r for r in active_rows if r['is_nc']]
+    ncs_legacy_pagadas = [r for r in ncs_periodo if r.get('estado') == 'Pagado']
+
+    pagados_count = len(facturas_pagadas)
+    pendientes_count = len(facturas_pendientes)
+
+    pagados_bruto_facturas = sum(float(r.get('imp_total') or 0) for r in facturas_pagadas)
+    pagados_con_nc_total = sum(float(r.get('nc_monto_aplicado') or 0) for r in facturas_pagadas)
+    legacy_nc_pagadas_total = sum(float(r.get('imp_total') or 0) for r in ncs_legacy_pagadas)
+
+    # Desembolso neto real pagado (excluyendo el monto compensado con NC; y en meses históricos Ene-Jul restando las NC legacy en 'Pagado')
+    pagados_total = (pagados_bruto_facturas - pagados_con_nc_total) - legacy_nc_pagadas_total
+
+    # Deuda pendiente real: suma de facturas impagas (NUNCA se distorsiona a $0 por NC pendientes)
+    pendientes_bruto = sum(float(r.get('imp_total') or 0) for r in facturas_pendientes)
+    pendientes_nc_periodo = sum(float(r.get('saldo_disponible') or 0) for r in ncs_periodo)
+    pendientes_total = pendientes_bruto
+
+    # Contadores de NC y retroactivas (excluyendo descartadas del cómputo contable activo)
+    retroactivas_count = sum(1 for r in active_rows if r.get('es_retroactiva') == 1)
+    nc_count = len(ncs_periodo)
+    nc_aplicadas_count = sum(1 for r in ncs_periodo if r.get('estado') in ('Aplicada', 'Pagado'))
+    nc_parciales_count = sum(1 for r in ncs_periodo if r.get('estado') == 'Parcial')
+    nc_disponibles_count = sum(1 for r in ncs_periodo if float(r.get('saldo_disponible') or 0) > 0.009)
+    nc_descartadas_count = len(ncs_descartadas_rows)
+    nc_descartadas_total = round(sum(float(r.get('imp_total') or 0) for r in ncs_descartadas_rows), 2)
+    nc_stock_global_total = round(sum(v['total_disponible'] for v in stock_map.values()), 2)
+    nc_stock_global_count = sum(v['cantidad'] for v in stock_map.values())
+
+    # Desglose por método de pago (soporta pagos múltiples + Nota de Crédito)
+    pagos_por_metodo = {
+        "Efectivo": 0.0,
+        "Galicia": 0.0,
+        "Mercado Pago": 0.0,
+        "Tarjeta crédito": 0.0,
+        "Nota de Crédito": 0.0
+    }
+
+    for r in facturas_pagadas:
+        detalles = r.get('pagos_detalle') or []
+        if detalles:
+            for p in detalles:
+                m_norm = normalize_payment_method(p.get('metodo'))
+                m_val = float(p.get('monto') or 0)
+                if m_norm in pagos_por_metodo:
+                    pagos_por_metodo[m_norm] += m_val
+        else:
+            m_norm = normalize_payment_method(r.get('metodo_pago'))
+            if m_norm in pagos_por_metodo:
+                pagos_por_metodo[m_norm] += float(r.get('imp_total') or 0)
+
+    # Compatibilidad con NC legacy marcadas como 'Pagado' (Ene-Jul 2026)
+    for r in ncs_legacy_pagadas:
+        m_norm = normalize_payment_method(r.get('metodo_pago'))
+        if m_norm in pagos_por_metodo and m_norm != 'Nota de Crédito':
+            pagos_por_metodo[m_norm] -= float(r.get('imp_total') or 0)
+
+    for k in pagos_por_metodo:
+        pagos_por_metodo[k] = round(pagos_por_metodo[k], 2)
+
+    # Desglose por categoría de pago (neto desembolsado real, excluyendo porción NC)
+    pagos_por_categoria = {
+        "Pinamar": 0.0,
+        "Leloir": 0.0,
+        "Socios": 0.0,
+        "Sin Categorizar": 0.0
+    }
+    for r in facturas_pagadas:
+        cat = r.get('categoria_pago') if r.get('categoria_pago') in ('Pinamar', 'Leloir', 'Socios') else 'Sin Categorizar'
+        net_paid = float(r.get('imp_total') or 0) - float(r.get('nc_monto_aplicado') or 0)
+        pagos_por_categoria[cat] += net_paid
+
+    for r in ncs_legacy_pagadas:
+        cat = r.get('categoria_pago') if r.get('categoria_pago') in ('Pinamar', 'Leloir', 'Socios') else 'Sin Categorizar'
+        pagos_por_categoria[cat] -= float(r.get('imp_total') or 0)
+
+    for k in pagos_por_categoria:
+        pagos_por_categoria[k] = round(pagos_por_categoria[k], 2)
+
+    # Pagos No Registrados del período
+    cursor = conn.cursor()
+    if mes and mes != 'all':
+        cursor.execute("SELECT SUM(monto), COUNT(*) FROM pagos_no_registrados WHERE fecha LIKE ?", (f"{mes}%",))
+    else:
+        cursor.execute("SELECT SUM(monto), COUNT(*) FROM pagos_no_registrados")
+    pnr_row = cursor.fetchone()
+    total_no_registrados = float(pnr_row[0] or 0) if pnr_row else 0.0
+    cantidad_no_registrados = int(pnr_row[1] or 0) if pnr_row else 0
+    total_consolidado = total_neto + total_no_registrados
+
+    return {
+        "resumen": {
+            "total_compras": len(active_rows),
+            "total_facturas": len(active_rows) - nc_count,
+            "total_importe": round(total_neto, 2),
+            "total_neto": round(total_neto, 2),
+            "total_bruto": round(total_bruto, 2),
+            "total_nc": round(total_nc, 2),
+            "total_no_registrados": round(total_no_registrados, 2),
+            "cantidad_no_registrados": cantidad_no_registrados,
+            "total_consolidado": round(total_consolidado, 2),
+            "total_iva": round(total_iva_neto, 2),
+            "total_iva_neto": round(total_iva_neto, 2),
+            "total_iva_bruto": round(total_iva_bruto, 2),
+            "total_iva_nc": round(total_iva_nc, 2),
+            "pendientes": pendientes_count,
+            "pendientes_total": round(pendientes_total, 2),
+            "pendientes_bruto": round(pendientes_bruto, 2),
+            "pendientes_nc": round(pendientes_nc_periodo, 2),
+            "pagados": pagados_count,
+            "pagados_total": round(pagados_total, 2),
+            "pagados_bruto": round(pagados_bruto_facturas, 2),
+            "pagados_nc": round(pagados_con_nc_total + legacy_nc_pagadas_total, 2),
+            "pagados_con_nc": round(pagados_con_nc_total, 2),
+            "retroactivas": retroactivas_count,
+            "notas_credito": nc_count,
+            "nc_aplicadas": nc_aplicadas_count,
+            "nc_parciales": nc_parciales_count,
+            "nc_disponibles": nc_disponibles_count,
+            "nc_disponibles_total": round(pendientes_nc_periodo, 2),
+            "nc_descartadas": nc_descartadas_count,
+            "nc_descartadas_total": nc_descartadas_total,
+            "nc_stock_global_total": nc_stock_global_total,
+            "nc_stock_global_count": nc_stock_global_count,
+            "pagos_por_metodo": pagos_por_metodo,
+            "pagos_por_categoria": pagos_por_categoria
+        },
+        "nc_stock_por_proveedor": stock_map
+    }
+
+
+def registrar_pago_arca(item_id, pagos_input=None, metodo_pago='', categoria_pago='', fecha_pago='', require_categoria=True):
+    """
+    Registra el pago de una factura ARCA soportando:
+      - Pago simple (un método) o múltiple (ej: NC $25.000 + Tarjeta crédito $75.000)
+      - Uso de Notas de Crédito acumuladas como STOCK exclusivamente del MISMO proveedor
+      - Transición automática de estado de las NC consumidas a 'Parcial' o 'Aplicada'
+    Todo dentro de una transacción atómica en SQLite con marcas sync_status=0 para Firebase.
+    """
+    import json as _json
+    import re as _re
+    import datetime as _dt
+
+    now_iso = _dt.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+    fecha_pago = (fecha_pago or _dt.datetime.now().strftime('%Y-%m-%d')).strip()
+    categoria_pago = str(categoria_pago or '').strip()
+
+    if require_categoria and categoria_pago not in ('Pinamar', 'Leloir', 'Socios'):
+        return {"success": False, "status_code": 400, "message": "Debe seleccionar una Categoría de Pago obligatoria (Pinamar, Leloir o Socios)."}
+
+    conn = get_connection()
+    cursor = conn.cursor()
+    try:
+        cursor.execute("SELECT * FROM arca_compras_csv WHERE id = ?", (item_id,))
+        row = cursor.fetchone()
+        if not row:
+            return {"success": False, "status_code": 404, "message": "Comprobante no encontrado."}
+
+        inv = dict(row)
+        if is_nc_comprobante(inv.get('tipo_comprobante')):
+            return {
+                "success": False,
+                "status_code": 400,
+                "message": "Las Notas de Crédito no se pagan directamente: quedan en el stock del proveedor y se aplican al pagar una factura de ese mismo proveedor."
+            }
+
+        if inv.get('estado') == 'Pagado':
+            return {"success": False, "status_code": 400, "message": "Esta factura ya está marcada como Pagada. Si desea modificar el pago, primero deshágalo."}
+
+        imp_total = round(float(inv.get('imp_total') or 0), 2)
+        if imp_total <= 0:
+            return {"success": False, "status_code": 400, "message": "El importe de la factura no es válido."}
+
+        # Normalizar lista de pagos (soporta formato múltiple `pagos_input` y formato simple `metodo_pago`)
+        raw_lines = []
+        if pagos_input and isinstance(pagos_input, list) and len(pagos_input) > 0:
+            raw_lines = pagos_input
+        elif metodo_pago:
+            raw_lines = [{"metodo": metodo_pago, "monto": imp_total}]
+        else:
+            return {"success": False, "status_code": 400, "message": "Debe especificar al menos un Método de Pago."}
+
+        # Agrupar / validar líneas
+        ordered_methods = []
+        method_totals = {}
+        for line in raw_lines:
+            m_norm = normalize_payment_method(line.get('metodo') or line.get('metodo_pago'))
+            try:
+                m_val = round(float(line.get('monto') or 0), 2)
+            except (ValueError, TypeError):
+                m_val = 0.0
+            if not m_norm:
+                return {"success": False, "status_code": 400, "message": "Hay una línea de pago sin método seleccionado."}
+            if m_val <= 0:
+                continue
+            if m_norm not in method_totals:
+                ordered_methods.append(m_norm)
+                method_totals[m_norm] = 0.0
+            method_totals[m_norm] = round(method_totals[m_norm] + m_val, 2)
+
+        if not ordered_methods:
+            return {"success": False, "status_code": 400, "message": "Debe ingresar un monto mayor a $ 0 en al menos un método de pago."}
+
+        suma_pagos = round(sum(method_totals.values()), 2)
+        if abs(suma_pagos - imp_total) > 0.05:
+            return {
+                "success": False,
+                "status_code": 400,
+                "message": f"La suma de los métodos de pago ($ {suma_pagos:,.2f}) debe coincidir con el total de la factura ($ {imp_total:,.2f})."
+            }
+
+        nc_needed = round(method_totals.get('Nota de Crédito', 0.0), 2)
+        nc_aplicaciones = []
+
+        # Si se usa Nota de Crédito, consumir estrictamente del stock del MISMO proveedor (FIFO)
+        if nc_needed > 0:
+            avail_total, avail_ncs = get_available_ncs_for_provider(
+                conn, inv.get('nro_doc_emisor'), inv.get('denominacion_emisor')
+            )
+            if nc_needed > avail_total + 0.05:
+                return {
+                    "success": False,
+                    "status_code": 400,
+                    "message": f"Stock insuficiente de Notas de Crédito para {inv.get('denominacion_emisor')}. Disponible: $ {avail_total:,.2f}, solicitado: $ {nc_needed:,.2f}."
+                }
+
+            inv_comp_label = format_comprobante_label(inv.get('punto_venta'), inv.get('nro_comprobante'))
+            remaining = nc_needed
+
+            for nc in avail_ncs:
+                if remaining <= 0.009:
+                    break
+                take = round(min(nc['saldo_disponible'], remaining), 2)
+                if take <= 0:
+                    continue
+
+                # Actualizar NC consumida
+                cursor.execute("SELECT * FROM arca_compras_csv WHERE id = ?", (nc['id'],))
+                nc_db = dict(cursor.fetchone())
+                nc_hist = []
+                if nc_db.get('pagos_detalle_json'):
+                    try:
+                        parsed_h = _json.loads(nc_db['pagos_detalle_json'])
+                        if isinstance(parsed_h, list):
+                            nc_hist = parsed_h
+                    except Exception:
+                        nc_hist = []
+
+                nc_hist.append({
+                    "factura_id": inv['id'],
+                    "factura_uuid": inv.get('uuid') or '',
+                    "comprobante": inv_comp_label,
+                    "fecha": inv.get('fecha_emision') or '',
+                    "fecha_aplicacion": fecha_pago,
+                    "monto": take
+                })
+                new_applied = round(sum(float(x.get('monto') or 0) for x in nc_hist), 2)
+                nc_total_imp = round(float(nc_db.get('imp_total') or 0), 2)
+                if nc_total_imp - new_applied <= 0.01:
+                    new_applied = nc_total_imp
+                    new_nc_estado = 'Aplicada'
+                    new_nc_metodo = 'Aplicada'
+                else:
+                    new_nc_estado = 'Parcial'
+                    new_nc_metodo = 'Parcial'
+
+                nc_cat = categoria_pago or (nc_db.get('categoria_pago') or '')
+                cursor.execute('''
+                    UPDATE arca_compras_csv
+                    SET estado = ?, metodo_pago = ?, categoria_pago = ?, fecha_pago = ?,
+                        monto_aplicado = ?, pagos_detalle_json = ?, updated_at = ?, sync_status = 0
+                    WHERE id = ?
+                ''', (
+                    new_nc_estado, new_nc_metodo, nc_cat, fecha_pago,
+                    new_applied, _json.dumps(nc_hist, ensure_ascii=False), now_iso, nc['id']
+                ))
+
+                nc_aplicaciones.append({
+                    "nc_id": nc['id'],
+                    "nc_uuid": nc.get('uuid') or '',
+                    "comprobante": nc['comprobante'],
+                    "fecha": nc['fecha_emision'],
+                    "monto": take,
+                    "estado_resultante": new_nc_estado
+                })
+                remaining = round(remaining - take, 2)
+
+            if remaining > 0.05:
+                conn.rollback()
+                return {"success": False, "status_code": 400, "message": "No se pudo cubrir el monto de Nota de Crédito con el stock del proveedor."}
+
+        # Armar pagos_detalle_json de la factura
+        final_pagos = []
+        for m_norm in ordered_methods:
+            entry = {"metodo": m_norm, "monto": method_totals[m_norm]}
+            if m_norm == 'Nota de Crédito':
+                entry["nc_aplicaciones"] = nc_aplicaciones
+            final_pagos.append(entry)
+
+        # Resumen legible en metodo_pago (Nota de Crédito primero si es mixto)
+        sorted_summary_methods = sorted(ordered_methods, key=lambda x: (0 if x == 'Nota de Crédito' else 1, ordered_methods.index(x)))
+        metodo_summary = " + ".join(sorted_summary_methods)
+
+        cursor.execute('''
+            UPDATE arca_compras_csv
+            SET estado = 'Pagado', metodo_pago = ?, categoria_pago = ?, fecha_pago = ?,
+                pagos_detalle_json = ?, nc_monto_aplicado = ?, updated_at = ?, sync_status = 0
+            WHERE id = ?
+        ''', (
+            metodo_summary, categoria_pago, fecha_pago,
+            _json.dumps(final_pagos, ensure_ascii=False), nc_needed, now_iso, item_id
+        ))
+
+        # Sincronizar con proveedores_cuentas_pagar
+        pv_str = str(inv.get('punto_venta') or '').strip()
+        nro_str = str(inv.get('nro_comprobante') or '').strip()
+        pv = int(pv_str) if pv_str.isdigit() else 0
+        nro = int(nro_str) if nro_str.isdigit() else 0
+        if pv > 0 and nro > 0:
+            cp_metodo = metodo_summary
+            if len(ordered_methods) == 1:
+                m0 = ordered_methods[0]
+                if m0 == 'Efectivo': cp_metodo = 'Caja Chica'
+                elif m0 == 'Galicia': cp_metodo = 'Banco'
+                elif m0 == 'Mercado Pago': cp_metodo = 'MercadoPago'
+                elif m0 == 'Tarjeta crédito': cp_metodo = 'Tarjeta'
+                elif m0 == 'Nota de Crédito': cp_metodo = 'Nota de Crédito'
+
+            cursor.execute("SELECT id, factura_numero FROM proveedores_cuentas_pagar")
+            for cp_row in cursor.fetchall():
+                cp_fn = str(cp_row['factura_numero'])
+                match = _re.search(r'(\d+)\s*-\s*(\d+)', cp_fn)
+                if match and int(match.group(1)) == pv and int(match.group(2)) == nro:
+                    cursor.execute('''
+                        UPDATE proveedores_cuentas_pagar
+                        SET estado='Pagado', monto_pagado=monto_total, fecha_pago=?, medio_pago=?, categoria_pago=?, updated_at=?, sync_status=0
+                        WHERE id=?
+                    ''', (fecha_pago, cp_metodo, categoria_pago, now_iso, cp_row['id']))
+
+        conn.commit()
+        return {
+            "success": True,
+            "status_code": 200,
+            "metodo_pago": metodo_summary,
+            "pagos_detalle": final_pagos,
+            "nc_aplicaciones": nc_aplicaciones,
+            "nc_monto_aplicado": nc_needed
+        }
+    except Exception as e:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        return {"success": False, "status_code": 500, "message": f"Error al registrar el pago: {str(e)}"}
+    finally:
+        conn.close()
+
+
+def desmarcar_pago_arca(item_id):
+    """
+    Revierte el pago de una factura ARCA.
+    - Si la factura utilizó Notas de Crédito, restaura el saldo exactamente a cada NC y actualiza su estado
+      ('Aplicada' -> 'Parcial' o 'Pendiente').
+    - Si el ítem es una NC en estado 'Aplicada' o 'Parcial', impide romper la integridad indicando qué factura deshacer.
+    - Si el ítem es una NC histórica en estado 'Pagado' (legacy), la devuelve a 'Pendiente' (stock disponible).
+    """
+    import json as _json
+    import re as _re
+    import datetime as _dt
+
+    now_iso = _dt.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+    conn = get_connection()
+    cursor = conn.cursor()
+    try:
+        cursor.execute("SELECT * FROM arca_compras_csv WHERE id = ?", (item_id,))
+        row = cursor.fetchone()
+        if not row:
+            return {"success": False, "status_code": 404, "message": "Comprobante no encontrado."}
+
+        item = dict(row)
+        is_nc = is_nc_comprobante(item.get('tipo_comprobante'))
+
+        if is_nc:
+            estado = str(item.get('estado') or 'Pendiente').strip()
+            if estado in ('Aplicada', 'Parcial') and float(item.get('monto_aplicado') or 0) > 0:
+                hist = parse_pagos_detalle(item)
+                refs = ", ".join([f"FC {h.get('comprobante') or h.get('factura_id')}" for h in hist]) if hist else "una factura pagada"
+                return {
+                    "success": False,
+                    "status_code": 400,
+                    "message": f"Esta Nota de Crédito está aplicada a {refs}. Para liberar su saldo, deshacé primero el pago de esa factura."
+                }
+            # NC legacy en estado 'Pagado' -> liberar a stock disponible ('Pendiente')
+            cursor.execute('''
+                UPDATE arca_compras_csv
+                SET estado = 'Pendiente', metodo_pago = '', categoria_pago = '', fecha_pago = '',
+                    monto_aplicado = 0, pagos_detalle_json = '', updated_at = ?, sync_status = 0
+                WHERE id = ?
+            ''', (now_iso, item_id))
+            conn.commit()
+            return {"success": True, "status_code": 200, "message": "Nota de Crédito devuelta al stock disponible del proveedor."}
+
+        # Factura normal: restaurar cualquier NC consumida por este pago
+        inv_uuid = item.get('uuid') or ''
+        pagos_det = parse_pagos_detalle(item)
+        nc_restauradas = 0
+
+        for p in pagos_det:
+            if normalize_payment_method(p.get('metodo')) != 'Nota de Crédito':
+                continue
+            for app_info in (p.get('nc_aplicaciones') or []):
+                nc_uuid = app_info.get('nc_uuid') or ''
+                nc_id = app_info.get('nc_id')
+                nc_row = None
+                if nc_uuid:
+                    cursor.execute("SELECT * FROM arca_compras_csv WHERE uuid = ?", (nc_uuid,))
+                    nc_row = cursor.fetchone()
+                if not nc_row and nc_id:
+                    cursor.execute("SELECT * FROM arca_compras_csv WHERE id = ?", (nc_id,))
+                    nc_row = cursor.fetchone()
+                if not nc_row:
+                    continue
+
+                nc_d = dict(nc_row)
+                nc_hist = []
+                if nc_d.get('pagos_detalle_json'):
+                    try:
+                        parsed_h = _json.loads(nc_d['pagos_detalle_json'])
+                        if isinstance(parsed_h, list):
+                            nc_hist = parsed_h
+                    except Exception:
+                        nc_hist = []
+
+                # Eliminar la referencia a esta factura (match por uuid o id)
+                new_hist = [
+                    h for h in nc_hist
+                    if not (
+                        (inv_uuid and h.get('factura_uuid') == inv_uuid)
+                        or (h.get('factura_id') == item_id)
+                    )
+                ]
+                new_applied = round(sum(float(x.get('monto') or 0) for x in new_hist), 2)
+                nc_total_imp = round(float(nc_d.get('imp_total') or 0), 2)
+
+                if new_applied <= 0.01:
+                    cursor.execute('''
+                        UPDATE arca_compras_csv
+                        SET estado = 'Pendiente', metodo_pago = '', categoria_pago = '', fecha_pago = '',
+                            monto_aplicado = 0, pagos_detalle_json = '', updated_at = ?, sync_status = 0
+                        WHERE id = ?
+                    ''', (now_iso, nc_d['id']))
+                else:
+                    new_nc_estado = 'Aplicada' if (nc_total_imp - new_applied <= 0.01) else 'Parcial'
+                    new_nc_metodo = 'Aplicada' if new_nc_estado == 'Aplicada' else 'Parcial'
+                    cursor.execute('''
+                        UPDATE arca_compras_csv
+                        SET estado = ?, metodo_pago = ?, monto_aplicado = ?, pagos_detalle_json = ?,
+                            updated_at = ?, sync_status = 0
+                        WHERE id = ?
+                    ''', (
+                        new_nc_estado, new_nc_metodo, new_applied,
+                        _json.dumps(new_hist, ensure_ascii=False), now_iso, nc_d['id']
+                    ))
+                nc_restauradas += 1
+
+        # Resetear la factura a Pendiente (limpiando también categoria_pago)
+        cursor.execute('''
+            UPDATE arca_compras_csv
+            SET estado = 'Pendiente', metodo_pago = '', categoria_pago = '', fecha_pago = '',
+                pagos_detalle_json = '', nc_monto_aplicado = 0, updated_at = ?, sync_status = 0
+            WHERE id = ?
+        ''', (now_iso, item_id))
+
+        # Sincronizar desmarcar pago con proveedores_cuentas_pagar
+        pv_str = str(item.get('punto_venta') or '').strip()
+        nro_str = str(item.get('nro_comprobante') or '').strip()
+        pv = int(pv_str) if pv_str.isdigit() else 0
+        nro = int(nro_str) if nro_str.isdigit() else 0
+        if pv > 0 and nro > 0:
+            cursor.execute("SELECT id, factura_numero FROM proveedores_cuentas_pagar")
+            for cp_row in cursor.fetchall():
+                cp_fn = str(cp_row['factura_numero'])
+                match = _re.search(r'(\d+)\s*-\s*(\d+)', cp_fn)
+                if match and int(match.group(1)) == pv and int(match.group(2)) == nro:
+                    cursor.execute('''
+                        UPDATE proveedores_cuentas_pagar
+                        SET estado='Pendiente', monto_pagado=0, fecha_pago='', medio_pago='', categoria_pago='', updated_at=?, sync_status=0
+                        WHERE id=?
+                    ''', (now_iso, cp_row['id']))
+
+        conn.commit()
+        msg = "Pago desmarcado."
+        if nc_restauradas > 0:
+            msg += f" Se restauró el saldo de {nc_restauradas} Nota(s) de Crédito al stock del proveedor."
+        return {"success": True, "status_code": 200, "nc_restauradas": nc_restauradas, "message": msg}
+    except Exception as e:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        return {"success": False, "status_code": 500, "message": f"Error al deshacer pago: {str(e)}"}
+    finally:
+        conn.close()
+
+
+def descartar_nc_arca(item_id, motivo=''):
+    """
+    Descarta una Nota de Crédito pasándola a estado 'Descartada' (Fuera del registro contable).
+    - No suma ni resta en ningún período ni queda disponible en el stock de NC del proveedor.
+    - Bloquea el descarte si la NC ya está aplicada (total o parcialmente) a una factura pagada.
+    """
+    import datetime as _dt
+
+    motivo_clean = str(motivo or '').strip()
+    if not motivo_clean:
+        motivo_clean = 'Omitida / Fuera de registro contable'
+
+    now_iso = _dt.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+    conn = get_connection()
+    cursor = conn.cursor()
+    try:
+        cursor.execute("SELECT * FROM arca_compras_csv WHERE id = ?", (item_id,))
+        row = cursor.fetchone()
+        if not row:
+            return {"success": False, "status_code": 404, "message": "Comprobante no encontrado."}
+
+        item = dict(row)
+        if not is_nc_comprobante(item.get('tipo_comprobante')):
+            return {"success": False, "status_code": 400, "message": "Solo se pueden descartar comprobantes de tipo Nota de Crédito."}
+
+        estado = str(item.get('estado') or 'Pendiente').strip()
+        if estado in ('Aplicada', 'Parcial') and float(item.get('monto_aplicado') or 0) > 0:
+            hist = parse_pagos_detalle(item)
+            refs = ", ".join([f"FC {h.get('comprobante') or h.get('factura_id')}" for h in hist]) if hist else "una factura pagada"
+            return {
+                "success": False,
+                "status_code": 400,
+                "message": f"Esta Nota de Crédito ya está aplicada a {refs}. Primero deshacé el pago de esa(s) factura(s) para poder descartarla."
+            }
+
+        cursor.execute('''
+            UPDATE arca_compras_csv
+            SET estado = 'Descartada',
+                metodo_pago = 'Descartada',
+                categoria_pago = '',
+                fecha_pago = '',
+                monto_aplicado = 0,
+                pagos_detalle_json = '',
+                motivo_descarte = ?,
+                updated_at = ?,
+                sync_status = 0
+            WHERE id = ?
+        ''', (motivo_clean, now_iso, item_id))
+        conn.commit()
+        return {
+            "success": True,
+            "status_code": 200,
+            "estado": "Descartada",
+            "motivo_descarte": motivo_clean,
+            "message": f"Nota de Crédito descartada ({motivo_clean}). Quedó fuera del registro contable en todos los períodos."
+        }
+    except Exception as e:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        return {"success": False, "status_code": 500, "message": f"Error al descartar la Nota de Crédito: {str(e)}"}
+    finally:
+        conn.close()
+
+
+def restaurar_nc_arca(item_id):
+    """Restaura una Nota de Crédito 'Descartada' devolviéndola al stock disponible ('Pendiente')."""
+    import datetime as _dt
+
+    now_iso = _dt.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+    conn = get_connection()
+    cursor = conn.cursor()
+    try:
+        cursor.execute("SELECT * FROM arca_compras_csv WHERE id = ?", (item_id,))
+        row = cursor.fetchone()
+        if not row:
+            return {"success": False, "status_code": 404, "message": "Comprobante no encontrado."}
+
+        item = dict(row)
+        if not is_nc_comprobante(item.get('tipo_comprobante')):
+            return {"success": False, "status_code": 400, "message": "El comprobante seleccionado no es una Nota de Crédito."}
+
+        cursor.execute('''
+            UPDATE arca_compras_csv
+            SET estado = 'Pendiente',
+                metodo_pago = '',
+                categoria_pago = '',
+                fecha_pago = '',
+                monto_aplicado = 0,
+                pagos_detalle_json = '',
+                motivo_descarte = '',
+                updated_at = ?,
+                sync_status = 0
+            WHERE id = ?
+        ''', (now_iso, item_id))
+        conn.commit()
+        return {
+            "success": True,
+            "status_code": 200,
+            "estado": "Pendiente",
+            "message": "Nota de Crédito restaurada al stock disponible del proveedor."
+        }
+    except Exception as e:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        return {"success": False, "status_code": 500, "message": f"Error al restaurar la Nota de Crédito: {str(e)}"}
+    finally:
+        conn.close()
+
 

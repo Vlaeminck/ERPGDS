@@ -2,10 +2,22 @@
 
 let currentMonth = '';
 let arcaData = [];
+let ncStockMap = {};
 let aliasMap = {};
 let allProveedoresList = [];
 let arcaSortKey = 'fecha_emision';
 let arcaSortDesc = true;
+
+// Estado del modal de pago múltiple + stock NC
+let modalPagoState = {
+    invoiceId: null,
+    invoiceTotal: 0,
+    supplierName: '',
+    comprobante: '',
+    ncStockTotal: 0,
+    ncStockList: [],
+    lines: [] // [{ metodo: 'Galicia', monto: 100000 }]
+};
 
 // Instancias de Chart.js
 let chartEvolucion = null;
@@ -24,8 +36,22 @@ const METODOS_PAGO = [
     { key: 'Efectivo', label: '🟩 Efectivo', bg: '#ecfdf5', color: '#047857', border: '#a7f3d0' },
     { key: 'Galicia', label: '🟧 Galicia', bg: '#fff7ed', color: '#c2410c', border: '#fed7aa' },
     { key: 'Mercado Pago', label: '🟦 Mercado Pago', bg: '#eff6ff', color: '#1d4ed8', border: '#bfdbfe' },
-    { key: 'Tarjeta crédito', label: '🟪 Tarjeta crédito', bg: '#faf5ff', color: '#6d28d9', border: '#e9d5ff' }
+    { key: 'Tarjeta crédito', label: '🟪 Tarjeta crédito', bg: '#faf5ff', color: '#6d28d9', border: '#e9d5ff' },
+    { key: 'Nota de Crédito', label: '🏷️ Nota de Crédito', bg: '#f0fdfa', color: '#0f766e', border: '#99f6e4' }
 ];
+
+function getMetodoBadgeObj(metodoStr) {
+    const raw = String(metodoStr || '').trim();
+    const low = raw.toLowerCase();
+    let mObj = METODOS_PAGO.find(m => m.key.toLowerCase() === low);
+    if (mObj) return mObj;
+    if (low.includes('nota') || low === 'nc') return METODOS_PAGO[4];
+    if (low.includes('efect') || low === 'm1' || low.includes('caja')) return METODOS_PAGO[0];
+    if (low.includes('gali') || low.includes('banc')) return METODOS_PAGO[1];
+    if (low.includes('mercado') || low === 'm2' || low === 'mp') return METODOS_PAGO[2];
+    if (low.includes('tarj') || low.includes('cred')) return METODOS_PAGO[3];
+    return { key: raw || 'Otro', label: raw || 'Abonado', bg: '#f1f5f9', color: '#334155', border: '#cbd5e1' };
+}
 
 // --- Privacy Mode (Ocultar Montos con Asteriscos) ---
 function isPrivacyMode() {
@@ -277,13 +303,13 @@ function onMonthChange(val) {
 }
 
 async function fetchAllData() {
+    await loadCategories();
     await Promise.all([
         fetchArcaComprasCloud(),
         fetchCuentasPagarCloud(),
         loadPagosNoRegistradosCloud(),
         fetchDashboardStats(),
-        loadProveedoresAlias(),
-        loadCategories()
+        loadProveedoresAlias()
     ]);
 }
 
@@ -298,6 +324,7 @@ async function fetchArcaComprasCloud() {
         const data = await res.json();
 
         arcaData = data.compras || [];
+        ncStockMap = data.nc_stock_por_proveedor || {};
         aliasMap = data.alias_map || aliasMap || {};
 
         // Actualizar KPIs
@@ -331,17 +358,52 @@ async function fetchArcaComprasCloud() {
 
         document.getElementById('kpi-count-facturas').textContent = `${resStats.total_compras || 0} comprobantes emitidos`;
 
-        const pendienteImp = (resStats.total_importe || 0) - (resStats.pagados_total || 0);
-        document.getElementById('kpi-total-pendiente').textContent = formatCurrency(pendienteImp > 0 ? pendienteImp : 0);
+        // 2. Pendiente de Pago REAL (solo facturas impagas, nunca ocultado a $0 por NC pendientes)
+        const pendienteReal = resStats.pendientes_total !== undefined ? resStats.pendientes_total : 0;
+        document.getElementById('kpi-total-pendiente').textContent = formatCurrency(pendienteReal > 0 ? pendienteReal : 0);
         document.getElementById('kpi-count-pendientes').textContent = `${resStats.pendientes || 0} facturas por pagar`;
 
+        const elPendSub = document.getElementById('kpi-pendiente-sub-details');
+        if (elPendSub) {
+            const ncDispMes = Number(resStats.nc_disponibles_total || 0);
+            if (ncDispMes > 0.01) {
+                elPendSub.textContent = `Stock NC disp. del mes: ${formatCurrency(ncDispMes)}`;
+                elPendSub.style.display = 'block';
+                elPendSub.style.color = '#0f766e';
+            } else {
+                elPendSub.style.display = 'none';
+            }
+        }
+
+        // 3. Total Pagado (desembolso real + sub-detalle de NC aplicadas)
         document.getElementById('kpi-total-pagado').textContent = formatCurrency(resStats.pagados_total || 0);
         document.getElementById('kpi-count-pagados').textContent = `${resStats.pagados || 0} facturas abonadas`;
 
+        const elPagSub = document.getElementById('kpi-pagado-sub-details');
+        if (elPagSub) {
+            const pagConNc = Number(resStats.pagados_con_nc || 0);
+            if (pagConNc > 0.01) {
+                elPagSub.textContent = `+ ${formatCurrency(pagConNc)} cubierto con NC`;
+                elPagSub.style.display = 'block';
+                elPagSub.style.color = '#0f766e';
+            } else {
+                elPagSub.style.display = 'none';
+            }
+        }
+
+        // 4. Notas de Crédito & Retros
         const ncCnt = resStats.notas_credito || 0;
+        const ncAplicadas = resStats.nc_aplicadas || 0;
+        const ncDispCnt = resStats.nc_disponibles || 0;
+        const ncDispTot = formatCurrency(resStats.nc_disponibles_total || 0);
+        const ncDescCnt = resStats.nc_descartadas || 0;
+        const ncDescTot = formatCurrency(resStats.nc_descartadas_total || 0);
         const retroCnt = resStats.retroactivas || 0;
         document.getElementById('kpi-count-nc-retro').textContent = `${ncCnt} NC / ${retroCnt} Retros`;
-        const tooltipNc = `Notas de Crédito: ${ncCnt} comprobantes (-${ncStr})\nFacturas Retroactivas: ${retroCnt} comprobantes`;
+        const tooltipNc = `Notas de Crédito activas del mes: ${ncCnt} comprobantes (-${ncStr})\n` +
+                          `• Aplicadas: ${ncAplicadas} | En Stock Disponible: ${ncDispCnt} (${ncDispTot})` +
+                          (ncDescCnt > 0 ? `\n• Descartadas (fuera de registro): ${ncDescCnt} (${ncDescTot})` : '') +
+                          `\nFacturas Retroactivas: ${retroCnt} comprobantes`;
         const elTooltipNc = document.getElementById('kpi-tooltip-nc-retro');
         if (elTooltipNc) elTooltipNc.setAttribute('title', tooltipNc);
         const elCardNc = document.getElementById('kpi-card-nc-retro');
@@ -364,7 +426,7 @@ function checkIsNC(c) {
     if (!c) return false;
     if (c.is_nc) return true;
     const t = String(c.tipo_comprobante || '').trim().toLowerCase();
-    const codes = ['3', '8', '13', '15', '53', '03', '08', '003', '008', '013', '053'];
+    const codes = ['3', '8', '13', '21', '53', '03', '08', '003', '008', '013', '021', '053', '112', '113', '114', '203', '208', '213'];
     return codes.includes(t) || (t.includes('nota') && (t.includes('cr') || t.includes('credito'))) || t === 'nc';
 }
 
@@ -390,9 +452,12 @@ function renderArcaCloudTable() {
 
     if (filterVal === 'recibida') filtered = filtered.filter(c => c.factura_recibida);
     if (filterVal === 'no_recibida') filtered = filtered.filter(c => !c.factura_recibida);
-    if (filterVal === 'pendiente') filtered = filtered.filter(c => c.estado !== 'Pagado');
-    if (filterVal === 'pagado') filtered = filtered.filter(c => c.estado === 'Pagado');
+    if (filterVal === 'pendiente') filtered = filtered.filter(c => !checkIsNC(c) && c.estado !== 'Pagado');
+    if (filterVal === 'pagado') filtered = filtered.filter(c => !checkIsNC(c) && c.estado === 'Pagado');
     if (filterVal === 'nc') filtered = filtered.filter(c => checkIsNC(c));
+    if (filterVal === 'nc_disponible') filtered = filtered.filter(c => checkIsNC(c) && c.estado !== 'Descartada' && Number(c.saldo_disponible || 0) > 0.009);
+    if (filterVal === 'nc_aplicada') filtered = filtered.filter(c => checkIsNC(c) && (c.estado === 'Aplicada' || c.estado === 'Parcial' || c.estado === 'Pagado'));
+    if (filterVal === 'nc_descartada') filtered = filtered.filter(c => checkIsNC(c) && c.estado === 'Descartada');
     if (filterVal === 'retroactiva') filtered = filtered.filter(c => c.es_retroactiva == 1);
 
     if (searchTerm) {
@@ -404,13 +469,14 @@ function renderArcaCloudTable() {
                 aliasMap[(c.denominacion_emisor || '').toLowerCase()] || 
                 ''
             );
-            const cuit = normalizeSearchText(c.numero_documento_emisor);
+            const cuit = normalizeSearchText(c.nro_doc_emisor || c.numero_documento_emisor);
             const tipoComp = normalizeSearchText(c.tipo_comprobante);
-            const nroComp = normalizeSearchText(c.numero_desde || c.comprobante);
+            const nroComp = normalizeSearchText(c.comprobante_fmt || c.nro_comprobante || c.numero_desde || c.comprobante);
             const cat = normalizeSearchText(c.categoria_pago);
             const fecha = normalizeSearchText(c.fecha_emision);
             const imp = normalizeSearchText(c.imp_total);
             const estado = normalizeSearchText(c.estado);
+            const met = normalizeSearchText(c.metodo_pago);
 
             return raw.includes(searchTerm) ||
                    alias.includes(searchTerm) ||
@@ -420,7 +486,8 @@ function renderArcaCloudTable() {
                    cat.includes(searchTerm) ||
                    fecha.includes(searchTerm) ||
                    imp.includes(searchTerm) ||
-                   estado.includes(searchTerm);
+                   estado.includes(searchTerm) ||
+                   met.includes(searchTerm);
         });
     }
 
@@ -447,55 +514,152 @@ function renderArcaCloudTable() {
         const esNC = checkIsNC(c);
         const esRetro = c.es_retroactiva == 1;
 
-        const ncTag = esNC ? ` <span class="badge" style="background: rgba(239, 68, 68, 0.15); color: #dc2626; border: 1px solid rgba(239, 68, 68, 0.3); font-weight: 700; font-size: 0.68rem; padding: 2px 5px;"><i class="fa-solid fa-file-invoice-dollar"></i> NC</span>` : '';
+        const ncTag = esNC ? ` <span class="badge" style="background: rgba(239, 68, 68, 0.14); color: #dc2626; border: 1px solid rgba(239, 68, 68, 0.3); font-weight: 700; font-size: 0.68rem; padding: 2px 5px;"><i class="fa-solid fa-file-invoice-dollar"></i> NC</span>` : '';
         const retroTag = esRetro ? ` <span class="badge" style="background: rgba(245, 158, 11, 0.15); color: #d97706; border: 1px solid rgba(245, 158, 11, 0.3); font-weight: 700; font-size: 0.68rem; padding: 2px 5px;"><i class="fa-solid fa-clock-rotate-left"></i> Retro</span>` : '';
 
         const recibida = c.factura_recibida
             ? `<span title="Factura física recibida" style="color: #059669; font-size: 1.1rem;"><i class="fa-solid fa-circle-check"></i></span>`
-            : `<button class="btn btn-sm" style="font-size: 0.72rem; padding: 2px 7px; background: #f1f5f9; border: 1px solid #cbd5e1; cursor: pointer;" onclick="marcarRecibidaCloud(${c.id})" title="Marcar recibida"><i class="fa-solid fa-qrcode"></i> Recibir</button>`;
+            : `<button class="btn btn-sm" style="font-size: 0.72rem; padding: 2px 7px; background: #f1f5f9; border: 1px solid #cbd5e1; color: #334155; cursor: pointer;" onclick="marcarRecibidaCloud(${c.id})" title="Marcar recibida"><i class="fa-solid fa-qrcode"></i> Recibir</button>`;
 
-        const estadoBadge = c.estado === 'Pagado'
-            ? `<span style="color: #059669; font-weight: 700; font-size: 0.8rem;"><i class="fa-solid fa-check"></i> Pagado</span>`
-            : `<span style="color: #d97706; font-weight: 600; font-size: 0.8rem;"><i class="fa-solid fa-clock"></i> Pendiente</span>`;
-
+        let estadoBadge = '';
         let accionColContent = '';
-        if (c.estado !== 'Pagado') {
-            accionColContent = `
-                <button class="btn btn-sm" style="background: var(--primary-accent); color: #ffffff; border: none; font-weight: 700; border-radius: 8px; padding: 4px 12px; font-size: 0.8rem; cursor: pointer;" onclick="openModalPagarArca(${c.id}, '${escapeHtml(c.denominacion_emisor || '')}', ${c.imp_total})">
-                    <i class="fa-solid fa-dollar-sign"></i> Pagar...
-                </button>
-            `;
-        } else {
-            let mObj = METODOS_PAGO.find(m => m.key.toLowerCase() === (c.metodo_pago || '').toLowerCase());
-            if (!mObj) {
-                if (c.metodo_pago === 'Efectivo' || c.metodo_pago === 'M1') mObj = METODOS_PAGO[0];
-                else if (c.metodo_pago === 'Galicia') mObj = METODOS_PAGO[1];
-                else if (c.metodo_pago === 'Mercado Pago' || c.metodo_pago === 'M2') mObj = METODOS_PAGO[2];
-                else mObj = METODOS_PAGO[3];
-            }
 
-            accionColContent = `
-                <div style="display: flex; align-items: center; justify-content: center; gap: 6px;">
-                    <span class="badge" style="background: ${mObj.bg}; color: ${mObj.color}; border: 1px solid ${mObj.border}; font-weight: 700; font-size: 0.76rem; padding: 3px 8px; border-radius: 6px;">
-                        ${escapeHtml(mObj.label)}
-                    </span>
-                    <button class="btn btn-sm" style="font-size: 0.72rem; padding: 3px 7px; background: #f8fafc; border: 1px solid #cbd5e1; cursor: pointer;" onclick="despagarArcaCloud(${c.id})" title="Deshacer Pago">
-                        <i class="fa-solid fa-rotate-left"></i>
+        if (esNC) {
+            const ncEstado = String(c.estado || 'Pendiente').trim();
+            const saldoDisp = Number(c.saldo_disponible || 0);
+            const montoApl = Number(c.monto_aplicado || 0);
+            const apps = Array.isArray(c.nc_aplicaciones_facturas) ? c.nc_aplicaciones_facturas : [];
+            const appsTitle = apps.length > 0
+                ? apps.map(a => `FC ${a.comprobante || a.factura_id} (${formatCurrency(a.monto)})`).join(' | ')
+                : '';
+
+            if (ncEstado === 'Descartada') {
+                const motDesc = String(c.motivo_descarte || 'Fuera de registro contable').trim();
+                estadoBadge = `<span style="color: #64748b; font-weight: 700; font-size: 0.8rem;" title="${escapeHtml(motDesc)}"><i class="fa-solid fa-ban"></i> Descartada</span>`;
+                accionColContent = `
+                    <div style="display: flex; align-items: center; justify-content: center; gap: 6px;">
+                        <button type="button" onclick="openModalGestionNC(${c.id})" class="badge" style="background: #f1f5f9; color: #475569; border: 1px solid #cbd5e1; font-weight: 700; font-size: 0.72rem; padding: 3px 8px; border-radius: 6px; cursor: pointer;" title="Motivo: ${escapeHtml(motDesc)}&#10;Clic para ver detalle o restaurar">
+                            🚫 Fuera de registro
+                        </button>
+                        <button type="button" class="btn btn-sm" style="font-size: 0.72rem; padding: 3px 7px; background: #f8fafc; border: 1px solid #cbd5e1; color: #334155; cursor: pointer;" onclick="restaurarNcCloud(${c.id})" title="Restaurar NC al stock disponible">
+                            <i class="fa-solid fa-rotate-left"></i>
+                        </button>
+                    </div>
+                `;
+            } else if (ncEstado === 'Aplicada') {
+                estadoBadge = `<span style="color: #0f766e; font-weight: 700; font-size: 0.8rem;" title="${escapeHtml(appsTitle)}"><i class="fa-solid fa-check-double"></i> Aplicada</span>`;
+                accionColContent = `
+                    <div style="display: flex; flex-direction: column; align-items: center; gap: 2px;" title="${escapeHtml(appsTitle)}">
+                        <span class="badge" style="background: #f0fdfa; color: #0f766e; border: 1px solid #99f6e4; font-weight: 700; font-size: 0.74rem; padding: 3px 8px; border-radius: 6px;">
+                            <i class="fa-solid fa-check-double"></i> NC Aplicada
+                        </span>
+                        ${apps.length > 0 ? `<small style="font-size: 0.68rem; color: #475569; font-weight: 600;">${escapeHtml(truncateText(apps.map(a => 'FC ' + (a.comprobante || a.factura_id)).join(', '), 26))}</small>` : ''}
+                    </div>
+                `;
+            } else if (ncEstado === 'Parcial') {
+                estadoBadge = `<span style="color: #0284c7; font-weight: 700; font-size: 0.8rem;" title="${escapeHtml(appsTitle)}"><i class="fa-solid fa-circle-half-stroke"></i> Parcial</span>`;
+                accionColContent = `
+                    <div style="display: flex; flex-direction: column; align-items: center; gap: 2px;" title="Aplicado: ${formatCurrency(montoApl)}&#10;Disponible: ${formatCurrency(saldoDisp)}${appsTitle ? '&#10;' + escapeHtml(appsTitle) : ''}">
+                        <button type="button" onclick="openModalGestionNC(${c.id})" class="badge" style="background: #e0f2fe; color: #0369a1; border: 1px solid #7dd3fc; font-weight: 700; font-size: 0.74rem; padding: 3px 8px; border-radius: 6px; cursor: pointer;">
+                            Stock: ${formatCurrency(saldoDisp)}
+                        </button>
+                        <small style="font-size: 0.68rem; color: #475569; font-weight: 600;">Aplicado: ${formatCurrency(montoApl)}</small>
+                    </div>
+                `;
+            } else if (ncEstado === 'Pagado') {
+                // NC histórica de meses anteriores (Ene-Jul)
+                estadoBadge = `<span style="color: #059669; font-weight: 700; font-size: 0.8rem;"><i class="fa-solid fa-check"></i> Aplicada (Hist.)</span>`;
+                accionColContent = `
+                    <div style="display: flex; align-items: center; justify-content: center; gap: 6px;">
+                        <button type="button" onclick="openModalGestionNC(${c.id})" class="badge" style="background: #ecfdf5; color: #047857; border: 1px solid #a7f3d0; font-weight: 700; font-size: 0.74rem; padding: 3px 8px; border-radius: 6px; cursor: pointer;" title="Clic para gestionar o descartar esta NC">
+                            Histórica
+                        </button>
+                        <button class="btn btn-sm" style="font-size: 0.72rem; padding: 3px 7px; background: #f8fafc; border: 1px solid #cbd5e1; color: #334155; cursor: pointer;" onclick="despagarArcaCloud(${c.id})" title="Devolver NC al stock disponible">
+                            <i class="fa-solid fa-rotate-left"></i>
+                        </button>
+                    </div>
+                `;
+            } else {
+                estadoBadge = `<span style="color: #0f766e; font-weight: 700; font-size: 0.8rem;"><i class="fa-solid fa-boxes-stacked"></i> Stock NC</span>`;
+                accionColContent = `
+                    <button type="button" onclick="openModalGestionNC(${c.id})" class="badge" style="background: #f0fdfa; color: #0f766e; border: 1.5px solid #5eead4; font-weight: 700; font-size: 0.74rem; padding: 4px 10px; border-radius: 7px; cursor: pointer; transition: all 0.15s ease;" title="Clic para gestionar o descartar esta Nota de Crédito (fuera del registro contable)">
+                        🏷️ Disp: ${formatCurrency(saldoDisp > 0 ? saldoDisp : c.imp_total)}
                     </button>
-                </div>
-            `;
+                `;
+            }
+        } else {
+            estadoBadge = c.estado === 'Pagado'
+                ? `<span style="color: #059669; font-weight: 700; font-size: 0.8rem;"><i class="fa-solid fa-check"></i> Pagado</span>`
+                : `<span style="color: #d97706; font-weight: 600; font-size: 0.8rem;"><i class="fa-solid fa-clock"></i> Pendiente</span>`;
+
+            if (c.estado !== 'Pagado') {
+                const provStock = Number(c.proveedor_nc_stock || 0);
+                const stockPill = provStock > 0.01
+                    ? `<div style="margin-top: 3px;"><span class="badge" style="background: #f0fdfa; color: #0f766e; border: 1px solid #99f6e4; font-weight: 700; font-size: 0.68rem; padding: 1px 6px; border-radius: 5px;" title="Este proveedor tiene stock de Nota de Crédito disponible para usar al pagar esta factura">🏷️ NC disp: ${formatCurrency(provStock)}</span></div>`
+                    : '';
+
+                accionColContent = `
+                    <div style="display: flex; flex-direction: column; align-items: center;">
+                        <button class="btn btn-sm" style="background: var(--primary-accent); color: #ffffff; border: none; font-weight: 700; border-radius: 8px; padding: 4px 12px; font-size: 0.8rem; cursor: pointer;" onclick="openModalPagarArca(${c.id})">
+                            <i class="fa-solid fa-dollar-sign"></i> Pagar...
+                        </button>
+                        ${stockPill}
+                    </div>
+                `;
+            } else {
+                const dets = Array.isArray(c.pagos_detalle) && c.pagos_detalle.length > 0
+                    ? c.pagos_detalle
+                    : [{ metodo: c.metodo_pago || 'Abonado', monto: c.imp_total }];
+
+                let badgesHtml = '';
+                if (dets.length > 1) {
+                    badgesHtml = `<div style="display: flex; flex-direction: column; gap: 3px; align-items: flex-end;">` +
+                        dets.map(d => {
+                            const mObj = getMetodoBadgeObj(d.metodo);
+                            return `<span class="badge" style="background: ${mObj.bg}; color: ${mObj.color}; border: 1px solid ${mObj.border}; font-weight: 700; font-size: 0.71rem; padding: 2px 7px; border-radius: 6px; white-space: nowrap;">
+                                ${escapeHtml(mObj.label)}: ${formatCurrency(d.monto)}
+                            </span>`;
+                        }).join('') +
+                        `</div>`;
+                } else {
+                    const mObj = getMetodoBadgeObj(dets[0].metodo);
+                    badgesHtml = `<span class="badge" style="background: ${mObj.bg}; color: ${mObj.color}; border: 1px solid ${mObj.border}; font-weight: 700; font-size: 0.76rem; padding: 3px 8px; border-radius: 6px;">
+                        ${escapeHtml(mObj.label)}
+                    </span>`;
+                }
+
+                accionColContent = `
+                    <div style="display: flex; align-items: center; justify-content: center; gap: 6px;">
+                        ${badgesHtml}
+                        <button class="btn btn-sm" style="font-size: 0.72rem; padding: 3px 7px; background: #f8fafc; border: 1px solid #cbd5e1; color: #334155; cursor: pointer;" onclick="despagarArcaCloud(${c.id})" title="Deshacer Pago">
+                            <i class="fa-solid fa-rotate-left"></i>
+                        </button>
+                    </div>
+                `;
+            }
         }
 
         const supplierHtml = formatSupplierCell(c.denominacion_emisor);
         const catBadge = getCategoryBadge(c.categoria_pago);
-        const rowBg = esNC ? 'background: rgba(239, 68, 68, 0.04);' : (c.estado === 'Pagado' ? 'background: rgba(5, 150, 105, 0.03);' : '');
+        const esDescartada = esNC && c.estado === 'Descartada';
+        const rowBg = esDescartada
+            ? 'background: #f8fafc; opacity: 0.75;'
+            : (esNC
+                ? (c.estado === 'Aplicada' ? 'background: rgba(13, 148, 136, 0.04);' : 'background: rgba(239, 68, 68, 0.04);')
+                : (c.estado === 'Pagado' ? 'background: rgba(5, 150, 105, 0.03);' : ''));
+        const ivaStyle = esDescartada
+            ? 'text-align: right; color: #94a3b8; font-weight: 600; text-decoration: line-through;'
+            : `text-align: right; color: ${esNC ? '#dc2626' : '#d97706'}; font-weight: 600;`;
+        const totalStyle = esDescartada
+            ? 'text-align: right; font-weight: 800; font-size: 0.9rem; color: #94a3b8; text-decoration: line-through;'
+            : `text-align: right; font-weight: 800; font-size: 0.9rem; color: ${esNC ? '#dc2626' : '#0f172a'};`;
 
         return `
             <tr style="${rowBg}">
                 <td style="font-family: monospace; font-size: 0.82rem;">${escapeHtml(c.fecha_emision || '-')}${retroTag}</td>
                 <td>${supplierHtml}${ncTag}</td>
-                <td style="text-align: right; color: ${esNC ? '#dc2626' : '#d97706'}; font-weight: 600;">${formatCurrency(c.total_iva)}</td>
-                <td style="text-align: right; font-weight: 800; font-size: 0.9rem; color: ${esNC ? '#dc2626' : '#0f172a'};">${formatCurrency(c.imp_total)}</td>
+                <td style="${ivaStyle}">${formatCurrency(c.total_iva)}</td>
+                <td style="${totalStyle}">${formatCurrency(c.imp_total)}</td>
                 <td style="text-align: center;">${catBadge}</td>
                 <td style="text-align: center;">${recibida}</td>
                 <td style="text-align: center;">${estadoBadge}</td>
@@ -506,19 +670,291 @@ function renderArcaCloudTable() {
 }
 
 // ==========================================
-// MODAL UNIVERSAL DE PAGO (CATEGORÍA OBLIGATORIA)
+// MODAL UNIVERSAL DE PAGO (PAGOS MÚLTIPLES + STOCK NC DEL PROVEEDOR)
 // ==========================================
 
-function openModalPagarArca(id, denom, total) {
+async function openModalPagarArca(id, denomFallback = '', totalFallback = 0) {
+    const comp = (arcaData || []).find(x => x.id === id);
+    const denom = comp ? (comp.denominacion_emisor || '') : denomFallback;
+    const total = comp ? Number(comp.imp_total || 0) : Number(totalFallback || 0);
+    const compFmt = comp && comp.comprobante_fmt ? ` · FC ${comp.comprobante_fmt}` : '';
+
+    if (comp && checkIsNC(comp)) {
+        showToast('Las Notas de Crédito no se pagan: se usan como stock al pagar facturas del mismo proveedor.', 'info');
+        return;
+    }
+
+    const round2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
+    const totalRounded = round2(total);
+
+    modalPagoState = {
+        invoiceId: id,
+        invoiceTotal: totalRounded,
+        supplierName: denom,
+        comprobante: compFmt,
+        ncStockTotal: comp ? round2(comp.proveedor_nc_stock || 0) : 0,
+        ncStockList: [],
+        lines: [{ metodo: 'Galicia', monto: totalRounded }]
+    };
+
     document.getElementById('modal-pago-type').value = 'arca';
     document.getElementById('modal-pago-id').value = id;
-    document.getElementById('modal-pago-title').textContent = 'Registrar Pago de Compra';
-    document.getElementById('modal-pago-desc').textContent = `Proveedor: ${denom}`;
-    document.getElementById('modal-pago-monto').textContent = `Monto a Pagar: ${formatCurrency(total)}`;
+    document.getElementById('modal-pago-title').textContent = 'Registrar Pago de Factura';
+    document.getElementById('modal-pago-desc').textContent = `Proveedor: ${denom}${compFmt}`;
+    document.getElementById('modal-pago-monto').textContent = `Total de la Factura: ${formatCurrency(totalRounded)}`;
     document.getElementById('modal-pago-categoria').value = '';
-    document.getElementById('modal-pago-metodo').value = 'Galicia';
     document.getElementById('modal-pago-fecha').value = new Date().toISOString().split('T')[0];
+
+    // Mostrar modo múltiple y ocultar selector simple
+    const singleBox = document.getElementById('modal-pago-single-container');
+    const multiBox = document.getElementById('modal-pago-multi-container');
+    const ncPanel = document.getElementById('modal-nc-stock-panel');
+    if (singleBox) singleBox.style.display = 'none';
+    if (multiBox) multiBox.style.display = 'block';
+    if (ncPanel) {
+        ncPanel.style.display = 'block';
+        ncPanel.innerHTML = `<div style="background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px; padding: 0.6rem 0.85rem; font-size: 0.8rem; color: #475569; font-weight: 600;">
+            <i class="fa-solid fa-spinner fa-spin"></i> Consultando stock de Notas de Crédito de este proveedor...
+        </div>`;
+    }
+
+    renderPaymentSplitLines();
     document.getElementById('modal-pago-general').style.display = 'flex';
+
+    // Consultar stock en vivo exclusivo del mismo proveedor desde el backend
+    try {
+        const res = await fetch(`/api/arca_compras/${id}/nc_disponibles`);
+        const data = await res.json();
+        if (data && data.success && modalPagoState.invoiceId === id) {
+            modalPagoState.ncStockTotal = round2(data.total_disponible || 0);
+            modalPagoState.ncStockList = Array.isArray(data.ncs) ? data.ncs : [];
+            renderModalNcStockPanel();
+            renderPaymentSplitLines();
+        }
+    } catch (e) {
+        console.error('Error consultando NC disponibles:', e);
+        renderModalNcStockPanel();
+    }
+}
+
+function renderModalNcStockPanel() {
+    const ncPanel = document.getElementById('modal-nc-stock-panel');
+    if (!ncPanel) return;
+
+    const stock = Number(modalPagoState.ncStockTotal || 0);
+    const list = modalPagoState.ncStockList || [];
+    const invTotal = Number(modalPagoState.invoiceTotal || 0);
+
+    if (stock > 0.009) {
+        const usable = Math.min(stock, invTotal);
+        const coversAll = stock >= invTotal - 0.01;
+        const btnLabel = coversAll
+            ? `Cubrir 100% con NC (${formatCurrency(usable)})`
+            : `Usar stock NC (${formatCurrency(usable)}) + Resto`;
+
+        const ncItemsHtml = list.map(nc => `
+            <div style="display: flex; justify-content: space-between; align-items: center; font-size: 0.74rem; color: #134e4a; padding: 2px 0; border-top: 1px dashed #99f6e4;">
+                <span><strong>${escapeHtml(nc.fecha_emision || '-')}</strong> · NC ${escapeHtml(nc.comprobante || nc.id)} ${nc.estado === 'Parcial' ? '(Parcial)' : ''}</span>
+                <strong>${formatCurrency(nc.saldo_disponible)}</strong>
+            </div>
+        `).join('');
+
+        ncPanel.innerHTML = `
+            <div style="background: #f0fdfa; border: 1.5px solid #5eead4; border-radius: 10px; padding: 0.75rem 0.9rem;">
+                <div style="display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 6px;">
+                    <div>
+                        <div style="font-size: 0.74rem; font-weight: 800; text-transform: uppercase; color: #0f766e;">
+                            <i class="fa-solid fa-boxes-stacked"></i> Stock de NC del Proveedor (${list.length} disp.)
+                        </div>
+                        <div style="font-size: 1.15rem; font-weight: 800; color: #0f172a;">
+                            ${formatCurrency(stock)}
+                        </div>
+                    </div>
+                    <button type="button" onclick="applyQuickNcStock()" style="background: #0d9488; color: #ffffff; border: none; border-radius: 8px; padding: 6px 11px; font-size: 0.78rem; font-weight: 700; cursor: pointer;">
+                        <i class="fa-solid fa-wand-magic-sparkles"></i> ${btnLabel}
+                    </button>
+                </div>
+                <div style="max-height: 92px; overflow-y: auto; margin-top: 4px;">
+                    ${ncItemsHtml}
+                </div>
+            </div>
+        `;
+    } else {
+        ncPanel.innerHTML = `
+            <div style="background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px; padding: 0.55rem 0.85rem; font-size: 0.78rem; color: #475569; font-weight: 600;">
+                <i class="fa-solid fa-circle-info" style="color: #94a3b8;"></i> Este proveedor no tiene Notas de Crédito disponibles en stock.
+            </div>
+        `;
+    }
+}
+
+function applyQuickNcStock() {
+    const round2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
+    const stock = round2(modalPagoState.ncStockTotal || 0);
+    const invTotal = round2(modalPagoState.invoiceTotal || 0);
+    if (stock <= 0.009) return;
+
+    const ncToUse = round2(Math.min(stock, invTotal));
+    const remainder = round2(invTotal - ncToUse);
+
+    // Conservar método secundario previo si el usuario ya eligió uno (ej. Tarjeta crédito)
+    const prevSecondary = (modalPagoState.lines || []).find(l => l.metodo !== 'Nota de Crédito')?.metodo || 'Tarjeta crédito';
+
+    if (remainder <= 0.01) {
+        modalPagoState.lines = [{ metodo: 'Nota de Crédito', monto: invTotal }];
+    } else {
+        modalPagoState.lines = [
+            { metodo: 'Nota de Crédito', monto: ncToUse },
+            { metodo: prevSecondary, monto: remainder }
+        ];
+    }
+    renderPaymentSplitLines();
+}
+
+function addPaymentSplitLine() {
+    const round2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
+    const assigned = round2((modalPagoState.lines || []).reduce((acc, l) => acc + (Number(l.monto) || 0), 0));
+    const remaining = round2(Math.max(0, modalPagoState.invoiceTotal - assigned));
+
+    const used = new Set((modalPagoState.lines || []).map(l => l.metodo));
+    const candidates = ['Tarjeta crédito', 'Galicia', 'Efectivo', 'Mercado Pago'];
+    if (modalPagoState.ncStockTotal > 0.009 && !used.has('Nota de Crédito')) {
+        candidates.unshift('Nota de Crédito');
+    }
+    const nextMethod = candidates.find(m => !used.has(m)) || 'Galicia';
+    const initAmount = nextMethod === 'Nota de Crédito'
+        ? round2(Math.min(remaining > 0 ? remaining : modalPagoState.ncStockTotal, modalPagoState.ncStockTotal))
+        : (remaining > 0 ? remaining : 0);
+
+    modalPagoState.lines.push({ metodo: nextMethod, monto: initAmount });
+    renderPaymentSplitLines();
+}
+
+function removePaymentSplitLine(idx) {
+    if (modalPagoState.lines.length <= 1) return;
+    modalPagoState.lines.splice(idx, 1);
+    renderPaymentSplitLines();
+}
+
+function onPaymentSplitMethodChange(idx, val) {
+    if (!modalPagoState.lines[idx]) return;
+    modalPagoState.lines[idx].metodo = val;
+    const round2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
+    // Si seleccionó Nota de Crédito y su monto actual supera el stock, ajustarlo automáticamente al stock
+    if (val === 'Nota de Crédito' && modalPagoState.ncStockTotal > 0.009) {
+        const curAmt = Number(modalPagoState.lines[idx].monto || 0);
+        if (curAmt > modalPagoState.ncStockTotal) {
+            const capped = round2(Math.min(modalPagoState.ncStockTotal, modalPagoState.invoiceTotal));
+            modalPagoState.lines[idx].monto = capped;
+            const rem = round2(modalPagoState.invoiceTotal - capped);
+            if (rem > 0.01 && modalPagoState.lines.length === 1) {
+                modalPagoState.lines.push({ metodo: 'Tarjeta crédito', monto: rem });
+            }
+            renderPaymentSplitLines();
+            return;
+        }
+    }
+    updatePaymentSplitBalance();
+}
+
+function onPaymentSplitAmountInput(idx, rawVal) {
+    if (!modalPagoState.lines[idx]) return;
+    const val = parseFloat(rawVal);
+    modalPagoState.lines[idx].monto = isNaN(val) ? 0 : val;
+    updatePaymentSplitBalance();
+}
+
+function renderPaymentSplitLines() {
+    const container = document.getElementById('modal-pago-lines');
+    if (!container) return;
+
+    const hasStock = Number(modalPagoState.ncStockTotal || 0) > 0.009;
+    const stockFmt = formatCurrency(modalPagoState.ncStockTotal || 0);
+    const canRemove = modalPagoState.lines.length > 1;
+
+    container.innerHTML = modalPagoState.lines.map((line, idx) => {
+        const ncOptLabel = hasStock
+            ? `🏷️ Nota de Crédito (Stock: ${stockFmt})`
+            : `🏷️ Nota de Crédito (Sin stock para este proveedor)`;
+
+        return `
+            <div style="display: grid; grid-template-columns: 1fr 145px ${canRemove ? '32px' : ''}; gap: 8px; align-items: center;">
+                <select class="form-control" onchange="onPaymentSplitMethodChange(${idx}, this.value)" style="width: 100%; padding: 0.5rem 0.6rem; border-radius: 8px; border: 1px solid #cbd5e1; font-weight: 700; font-size: 0.86rem; color: #0f172a; background: #ffffff;">
+                    <option value="Galicia" ${line.metodo === 'Galicia' ? 'selected' : ''}>🟧 Banco Galicia</option>
+                    <option value="Mercado Pago" ${line.metodo === 'Mercado Pago' ? 'selected' : ''}>🟦 Mercado Pago</option>
+                    <option value="Efectivo" ${line.metodo === 'Efectivo' ? 'selected' : ''}>🟩 Efectivo / Caja Chica</option>
+                    <option value="Tarjeta crédito" ${line.metodo === 'Tarjeta crédito' ? 'selected' : ''}>🟪 Tarjeta de Crédito</option>
+                    <option value="Nota de Crédito" ${line.metodo === 'Nota de Crédito' ? 'selected' : ''} ${!hasStock ? 'disabled' : ''}>${ncOptLabel}</option>
+                </select>
+                <div style="position: relative;">
+                    <span style="position: absolute; left: 9px; top: 50%; transform: translateY(-50%); color: #64748b; font-weight: 700; font-size: 0.85rem;">$</span>
+                    <input type="number" step="0.01" min="0.01" value="${line.monto > 0 ? line.monto : ''}" oninput="onPaymentSplitAmountInput(${idx}, this.value)" placeholder="0.00" style="width: 100%; padding: 0.5rem 0.5rem 0.5rem 1.45rem; border-radius: 8px; border: 1px solid #cbd5e1; font-weight: 800; font-size: 0.88rem; color: #0f172a; text-align: right; box-sizing: border-box;" required>
+                </div>
+                ${canRemove ? `
+                    <button type="button" onclick="removePaymentSplitLine(${idx})" title="Quitar método" style="background: #fef2f2; color: #dc2626; border: 1px solid #fecaca; border-radius: 8px; height: 34px; width: 32px; cursor: pointer; font-weight: 800;">
+                        &times;
+                    </button>
+                ` : ''}
+            </div>
+        `;
+    }).join('');
+
+    updatePaymentSplitBalance();
+}
+
+function updatePaymentSplitBalance() {
+    const round2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
+    const totalFactura = round2(modalPagoState.invoiceTotal || 0);
+    const sumAsignado = round2((modalPagoState.lines || []).reduce((acc, l) => acc + (Number(l.monto) || 0), 0));
+    const restante = round2(totalFactura - sumAsignado);
+    const ncUsado = round2((modalPagoState.lines || [])
+        .filter(l => l.metodo === 'Nota de Crédito')
+        .reduce((acc, l) => acc + (Number(l.monto) || 0), 0));
+
+    const elSum = document.getElementById('modal-pago-sum-asignado');
+    const elRest = document.getElementById('modal-pago-restante-badge');
+    const elBar = document.getElementById('modal-pago-balance-bar');
+    const elWarn = document.getElementById('modal-pago-nc-warning');
+
+    if (elSum) elSum.textContent = formatCurrency(sumAsignado);
+
+    if (elRest && elBar) {
+        if (Math.abs(restante) <= 0.05) {
+            elRest.innerHTML = `<span style="color: #059669;"><i class="fa-solid fa-circle-check"></i> Exacto ($ 0)</span>`;
+            elBar.style.background = '#f0fdf4';
+            elBar.style.borderColor = '#bbf7d0';
+        } else if (restante > 0.05) {
+            elRest.innerHTML = `<span style="color: #d97706;">Faltan: ${formatCurrency(restante)}</span>`;
+            elBar.style.background = '#fffbeb';
+            elBar.style.borderColor = '#fde68a';
+        } else {
+            elRest.innerHTML = `<span style="color: #dc2626;">Excede por: ${formatCurrency(Math.abs(restante))}</span>`;
+            elBar.style.background = '#fef2f2';
+            elBar.style.borderColor = '#fecaca';
+        }
+    }
+
+    if (elWarn) {
+        if (ncUsado > modalPagoState.ncStockTotal + 0.05) {
+            elWarn.innerHTML = `<i class="fa-solid fa-triangle-exclamation"></i> El monto de Nota de Crédito (${formatCurrency(ncUsado)}) supera el stock disponible de este proveedor (${formatCurrency(modalPagoState.ncStockTotal)}).`;
+            elWarn.style.display = 'block';
+            elWarn.style.background = '#fef2f2';
+            elWarn.style.borderColor = '#fecaca';
+            elWarn.style.color = '#b91c1c';
+        } else if (ncUsado > 0.01 && modalPagoState.ncStockTotal > ncUsado + 0.01) {
+            const sobrante = round2(modalPagoState.ncStockTotal - ncUsado);
+            elWarn.innerHTML = `<i class="fa-solid fa-circle-info"></i> Se aplicarán ${formatCurrency(ncUsado)} del stock NC y quedarán <strong>${formatCurrency(sobrante)}</strong> disponibles para futuras facturas de este proveedor.`;
+            elWarn.style.display = 'block';
+            elWarn.style.background = '#f0fdfa';
+            elWarn.style.borderColor = '#99f6e4';
+            elWarn.style.color = '#0f766e';
+        } else {
+            elWarn.style.display = 'none';
+            elWarn.style.background = '#fef2f2';
+            elWarn.style.borderColor = '#fecaca';
+            elWarn.style.color = '#b91c1c';
+        }
+    }
 }
 
 function openModalPagarMes() {
@@ -528,22 +964,30 @@ function openModalPagarMes() {
         return;
     }
 
-    const pendientes = arcaData.filter(c => c.estado !== 'Pagado');
+    const pendientes = arcaData.filter(c => !checkIsNC(c) && c.estado !== 'Pagado');
     const totalPendiente = pendientes.reduce((acc, c) => acc + (c.imp_total || 0), 0);
 
     if (pendientes.length === 0) {
-        showToast('No hay compras pendientes para el mes seleccionado', 'info');
+        showToast('No hay facturas pendientes para el mes seleccionado', 'info');
         return;
     }
 
     document.getElementById('modal-pago-type').value = 'arca_mes';
     document.getElementById('modal-pago-id').value = targetMonth;
     document.getElementById('modal-pago-title').textContent = `Pagar Mes Completo (${targetMonth})`;
-    document.getElementById('modal-pago-desc').textContent = `Se marcarán como pagadas ${pendientes.length} facturas pendientes de ${targetMonth}`;
+    document.getElementById('modal-pago-desc').textContent = `Se marcarán como pagadas ${pendientes.length} facturas pendientes de ${targetMonth} (las NC se mantienen en stock)`;
     document.getElementById('modal-pago-monto').textContent = `Total del Lote: ${formatCurrency(totalPendiente)}`;
     document.getElementById('modal-pago-categoria').value = '';
     document.getElementById('modal-pago-metodo').value = 'Galicia';
     document.getElementById('modal-pago-fecha').value = new Date().toISOString().split('T')[0];
+
+    const singleBox = document.getElementById('modal-pago-single-container');
+    const multiBox = document.getElementById('modal-pago-multi-container');
+    const ncPanel = document.getElementById('modal-nc-stock-panel');
+    if (singleBox) singleBox.style.display = 'block';
+    if (multiBox) multiBox.style.display = 'none';
+    if (ncPanel) ncPanel.style.display = 'none';
+
     document.getElementById('modal-pago-general').style.display = 'flex';
 }
 
@@ -556,6 +1000,14 @@ function openModalPagarCuenta(id, prov, monto) {
     document.getElementById('modal-pago-categoria').value = '';
     document.getElementById('modal-pago-metodo').value = 'Galicia';
     document.getElementById('modal-pago-fecha').value = new Date().toISOString().split('T')[0];
+
+    const singleBox = document.getElementById('modal-pago-single-container');
+    const multiBox = document.getElementById('modal-pago-multi-container');
+    const ncPanel = document.getElementById('modal-nc-stock-panel');
+    if (singleBox) singleBox.style.display = 'block';
+    if (multiBox) multiBox.style.display = 'none';
+    if (ncPanel) ncPanel.style.display = 'none';
+
     document.getElementById('modal-pago-general').style.display = 'flex';
 }
 
@@ -578,25 +1030,64 @@ async function handleConfirmarPagoGeneral(e) {
         return;
     }
 
-    btn.disabled = true;
-    btn.innerHTML = `<i class="fa-solid fa-spinner fa-spin"></i> Registrando...`;
+    if (tipo === 'arca') {
+        const round2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
+        const validLines = (modalPagoState.lines || [])
+            .map(l => ({ metodo: l.metodo, monto: round2(l.monto) }))
+            .filter(l => l.monto > 0);
 
-    try {
-        if (tipo === 'arca') {
+        if (validLines.length === 0) {
+            showToast('Ingrese al menos un método de pago con monto mayor a $ 0', 'error');
+            return;
+        }
+        const sumAsignado = round2(validLines.reduce((acc, l) => acc + l.monto, 0));
+        if (Math.abs(sumAsignado - modalPagoState.invoiceTotal) > 0.05) {
+            showToast(`La suma de los pagos (${formatCurrency(sumAsignado)}) debe coincidir exactamente con el total de la factura (${formatCurrency(modalPagoState.invoiceTotal)})`, 'error');
+            return;
+        }
+        const ncUsado = round2(validLines.filter(l => l.metodo === 'Nota de Crédito').reduce((acc, l) => acc + l.monto, 0));
+        if (ncUsado > modalPagoState.ncStockTotal + 0.05) {
+            showToast(`El monto de NC (${formatCurrency(ncUsado)}) supera el stock disponible de este proveedor (${formatCurrency(modalPagoState.ncStockTotal)})`, 'error');
+            return;
+        }
+
+        btn.disabled = true;
+        btn.innerHTML = `<i class="fa-solid fa-spinner fa-spin"></i> Registrando...`;
+
+        try {
             const res = await fetch(`/api/arca_compras/${id}/marcar_pago`, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ metodo_pago: metodo, categoria_pago: categoria, fecha_pago: fecha })
+                body: JSON.stringify({
+                    pagos: validLines,
+                    categoria_pago: categoria,
+                    fecha_pago: fecha
+                })
             });
             const data = await res.json();
             if (data.success) {
-                showToast(`Pago registrado (${categoria} - ${metodo})`, 'success');
+                const ncCount = (data.nc_aplicaciones || []).length;
+                const extraMsg = ncCount > 0 ? ` · ${ncCount} NC actualizada(s) a Aplicada/Parcial` : '';
+                showToast(`Pago registrado (${categoria} · ${data.metodo_pago})${extraMsg}`, 'success');
                 closeModalPagoGeneral();
                 fetchAllData();
             } else {
                 showToast(data.message || 'Error al registrar pago', 'error');
             }
-        } else if (tipo === 'arca_mes') {
+        } catch (ex) {
+            showToast('Error de conexión al registrar pago', 'error');
+        } finally {
+            btn.disabled = false;
+            btn.innerHTML = `<i class="fa-solid fa-check"></i> Confirmar y Registrar Pago`;
+        }
+        return;
+    }
+
+    btn.disabled = true;
+    btn.innerHTML = `<i class="fa-solid fa-spinner fa-spin"></i> Registrando...`;
+
+    try {
+        if (tipo === 'arca_mes') {
             const res = await fetch('/api/test/marcar_mes_pagado', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
@@ -635,11 +1126,135 @@ async function handleConfirmarPagoGeneral(e) {
 
 async function despagarArcaCloud(id) {
     try {
-        await fetch(`/api/arca_compras/${id}/desmarcar_pago`, { method: 'POST' });
-        showToast('Pago desmarcado', 'info');
-        fetchAllData();
+        const res = await fetch(`/api/arca_compras/${id}/desmarcar_pago`, { method: 'POST' });
+        const data = await res.json();
+        if (data.success) {
+            showToast(data.message || 'Pago desmarcado', 'info');
+            fetchAllData();
+        } else {
+            showToast(data.message || 'No se pudo desmarcar el pago', 'error');
+        }
     } catch (e) {
         showToast('Error al desmarcar pago', 'error');
+    }
+}
+
+// ==========================================
+// MODAL GESTIONAR / DESCARTAR NOTA DE CRÉDITO
+// ==========================================
+
+let currentGestionNcId = null;
+
+function openModalGestionNC(id) {
+    const nc = (arcaData || []).find(x => x.id === id);
+    if (!nc || !checkIsNC(nc)) return;
+
+    currentGestionNcId = id;
+    const modal = document.getElementById('modal-gestion-nc');
+    if (!modal) return;
+
+    const compFmt = nc.comprobante_fmt ? `NC ${nc.comprobante_fmt}` : `NC #${nc.id}`;
+    document.getElementById('modal-nc-id').value = id;
+    document.getElementById('modal-nc-prov').textContent = nc.denominacion_emisor || '-';
+    document.getElementById('modal-nc-meta').textContent = `${compFmt} · Emitida el ${nc.fecha_emision || '-'} · CUIT ${nc.nro_doc_emisor || '-'}`;
+    document.getElementById('modal-nc-monto').textContent = `Importe NC: ${formatCurrency(nc.imp_total)}`;
+
+    const formDiscard = document.getElementById('form-descartar-nc');
+    const boxDescartada = document.getElementById('modal-nc-descartada-actions');
+    const boxBloqueada = document.getElementById('modal-nc-bloqueada-info');
+
+    if (formDiscard) formDiscard.style.display = 'none';
+    if (boxDescartada) boxDescartada.style.display = 'none';
+    if (boxBloqueada) boxBloqueada.style.display = 'none';
+
+    const ncEstado = String(nc.estado || 'Pendiente').trim();
+    if (ncEstado === 'Descartada') {
+        const mot = nc.motivo_descarte || 'Omitida / Fuera de registro contable';
+        const elMot = document.getElementById('modal-nc-motivo-actual');
+        if (elMot) {
+            elMot.innerHTML = `<i class="fa-solid fa-ban" style="color: #64748b;"></i> Esta NC está <strong>Descartada (Fuera de registro contable)</strong>.<br><span style="color: #475569; font-weight: 500;">Motivo registrado: ${escapeHtml(mot)}</span>`;
+        }
+        if (boxDescartada) boxDescartada.style.display = 'block';
+    } else if ((ncEstado === 'Parcial' || ncEstado === 'Aplicada') && Number(nc.monto_aplicado || 0) > 0) {
+        const apps = Array.isArray(nc.nc_aplicaciones_facturas) ? nc.nc_aplicaciones_facturas : [];
+        const refs = apps.length > 0
+            ? apps.map(a => `<strong>FC ${escapeHtml(a.comprobante || a.factura_id)}</strong> (${formatCurrency(a.monto)})`).join(', ')
+            : 'una factura pagada';
+        const elMsg = document.getElementById('modal-nc-bloqueada-msg');
+        if (elMsg) {
+            elMsg.innerHTML = `<i class="fa-solid fa-circle-exclamation"></i> Esta Nota de Crédito tiene <strong>${formatCurrency(nc.monto_aplicado)}</strong> ya aplicados a ${refs}.<br>Para poder descartarla fuera del registro contable, primero deshacé el pago de esa(s) factura(s).`;
+        }
+        if (boxBloqueada) boxBloqueada.style.display = 'block';
+    } else {
+        document.getElementById('nc-discard-motivo').value = 'Error técnico';
+        document.getElementById('nc-discard-detalle').value = '';
+        if (formDiscard) formDiscard.style.display = 'block';
+    }
+
+    modal.style.display = 'flex';
+}
+
+function closeModalGestionNC() {
+    const modal = document.getElementById('modal-gestion-nc');
+    if (modal) modal.style.display = 'none';
+    currentGestionNcId = null;
+}
+
+async function handleConfirmDescartarNC(e) {
+    e.preventDefault();
+    const id = document.getElementById('modal-nc-id').value;
+    const motivoBase = document.getElementById('nc-discard-motivo').value || 'Error técnico';
+    const detalle = (document.getElementById('nc-discard-detalle').value || '').trim();
+    const motivoFinal = detalle ? `${motivoBase}: ${detalle}` : motivoBase;
+    const btn = document.getElementById('btn-confirm-descartar-nc');
+
+    if (btn) {
+        btn.disabled = true;
+        btn.innerHTML = `<i class="fa-solid fa-spinner fa-spin"></i> Descartando...`;
+    }
+
+    try {
+        const res = await fetch(`/api/arca_compras/${id}/descartar_nc`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ motivo: motivoFinal })
+        });
+        const data = await res.json();
+        if (data.success) {
+            showToast(data.message || 'Nota de Crédito descartada fuera del registro contable', 'success');
+            closeModalGestionNC();
+            fetchAllData();
+        } else {
+            showToast(data.message || 'No se pudo descartar la Nota de Crédito', 'error');
+        }
+    } catch (err) {
+        showToast('Error de conexión al descartar la NC', 'error');
+    } finally {
+        if (btn) {
+            btn.disabled = false;
+            btn.innerHTML = `<i class="fa-solid fa-ban"></i> Descartar NC (Fuera de registro)`;
+        }
+    }
+}
+
+async function handleConfirmRestaurarNC() {
+    if (!currentGestionNcId) return;
+    await restaurarNcCloud(currentGestionNcId);
+    closeModalGestionNC();
+}
+
+async function restaurarNcCloud(id) {
+    try {
+        const res = await fetch(`/api/arca_compras/${id}/restaurar_nc`, { method: 'POST' });
+        const data = await res.json();
+        if (data.success) {
+            showToast(data.message || 'Nota de Crédito restaurada al stock disponible', 'success');
+            fetchAllData();
+        } else {
+            showToast(data.message || 'No se pudo restaurar la NC', 'error');
+        }
+    } catch (err) {
+        showToast('Error de conexión al restaurar la NC', 'error');
     }
 }
 
@@ -1561,13 +2176,16 @@ function renderHeatmap(mapaCalor) {
 function toggleCategoryManager() {
     const body = document.getElementById('category-manager-body');
     const chevron = document.getElementById('cat-mgr-chevron');
+    const toggleText = document.getElementById('cat-mgr-toggle-text');
     if (!body) return;
     if (body.style.display === 'none' || !body.style.display) {
         body.style.display = 'block';
         if (chevron) chevron.className = 'fa-solid fa-chevron-up';
+        if (toggleText) toggleText.innerHTML = '<i class="fa-solid fa-chevron-up"></i> Ocultar Panel';
     } else {
         body.style.display = 'none';
         if (chevron) chevron.className = 'fa-solid fa-chevron-down';
+        if (toggleText) toggleText.innerHTML = '<i class="fa-solid fa-chevron-down"></i> Mostrar Panel';
     }
 }
 
@@ -1637,7 +2255,7 @@ function renderCategoriesTree() {
 }
 
 async function createNewCategory() {
-    const input = document.getElementById('cat-nuevo-nombre');
+    const input = document.getElementById('new-cat-name') || document.getElementById('cat-nuevo-nombre');
     const selectPadre = document.getElementById('cat-padre-select');
     if (!input) return;
 
@@ -1661,7 +2279,7 @@ async function createNewCategory() {
             input.value = '';
             if (selectPadre) selectPadre.value = '';
             await loadCategories();
-            renderAliasTable(allProveedoresList);
+            applyCurrentAliasFilter();
         } else {
             showToast(data.message || 'Error al crear categoría', 'error');
         }
@@ -1684,7 +2302,7 @@ async function promptAddSubcategory(padreId, padreNombre) {
         if (data.success) {
             showToast(`Subcategoría '${subNombre}' agregada a ${padreNombre}`, 'success');
             await loadCategories();
-            renderAliasTable(allProveedoresList);
+            applyCurrentAliasFilter();
         } else {
             showToast(data.message || 'Error al agregar subcategoría', 'error');
         }
@@ -1704,7 +2322,7 @@ async function deleteCategory(id, name) {
         if (data.success) {
             showToast(`Categoría eliminada`, 'success');
             await loadCategories();
-            renderAliasTable(allProveedoresList);
+            applyCurrentAliasFilter();
         } else {
             showToast(data.message || 'Error al eliminar', 'error');
         }
@@ -1717,17 +2335,49 @@ async function deleteCategory(id, name) {
 // TAB 5: GESTIÓN DE ALIAS Y CATEGORÍAS DE PROVEEDORES
 // ==========================================
 
-async function loadProveedoresAlias() {
+const dirtyAliasIds = new Set();
+const supplierSaveQueues = new Map();
+
+function applyCurrentAliasFilter() {
+    const searchEl = document.getElementById('input-search-alias');
+    const term = searchEl ? searchEl.value : '';
+    filterAliasTable(term);
+}
+
+function markAliasRowDirty(provId) {
+    dirtyAliasIds.add(Number(provId));
+    const btn = document.getElementById(`alias-btn-${provId}`);
+    if (btn && !btn.disabled) {
+        btn.style.background = '#d97706';
+        btn.innerHTML = `<i class="fa-solid fa-floppy-disk"></i> Guardar*`;
+    }
+}
+
+async function loadProveedoresAlias(forceRender = false) {
     try {
+        if (!categoriesTree || categoriesTree.length === 0) {
+            await loadCategories();
+        }
         const res = await fetch('/api/proveedores/alias');
         const data = await res.json();
         allProveedoresList = data.proveedores || [];
         allProveedoresList.forEach(p => {
             if (p.alias) aliasMap[p.nombre] = p.alias;
         });
-        const badge = document.getElementById('alias-count-badge');
-        if (badge) badge.textContent = `${allProveedoresList.length} proveedores`;
-        renderAliasTable(allProveedoresList);
+
+        // Evitar pisar ediciones sin guardar o controles con foco activo en la tabla de proveedores
+        const activeEl = document.activeElement;
+        const tbody = document.getElementById('tbl-alias-body');
+        const isEditingTable = tbody && activeEl && tbody.contains(activeEl);
+        if (!forceRender && (dirtyAliasIds.size > 0 || supplierSaveQueues.size > 0 || isEditingTable)) {
+            const badge = document.getElementById('alias-count-badge');
+            if (badge && !document.getElementById('input-search-alias')?.value) {
+                badge.textContent = `${allProveedoresList.length} proveedores`;
+            }
+            return;
+        }
+
+        applyCurrentAliasFilter();
     } catch (e) {
         console.error("Error cargando alias de proveedores:", e);
     }
@@ -1753,6 +2403,30 @@ function filterAliasTable(search) {
     renderAliasTable(filtered);
 }
 
+function buildSubcategoryOptionsHtml(catName, selectedSubcat = '') {
+    let subcatOptions = `<option value="">-- Ninguna --</option>`;
+    const seenSubcatNames = new Set();
+    const catClean = String(catName || '').trim().toLowerCase();
+    const selClean = String(selectedSubcat || '').trim();
+
+    const matchedCat = (categoriesTree || []).find(c => (c.nombre || '').toLowerCase().trim() === catClean);
+    if (matchedCat && matchedCat.subcategorias) {
+        matchedCat.subcategorias.forEach(s => {
+            const sNom = (s.nombre || '').trim();
+            const subLower = sNom.toLowerCase();
+            if (subLower && !seenSubcatNames.has(subLower)) {
+                seenSubcatNames.add(subLower);
+                const isSelSub = (subLower === selClean.toLowerCase()) ? 'selected' : '';
+                subcatOptions += `<option value="${escapeHtml(sNom)}" ${isSelSub}>${escapeHtml(sNom)}</option>`;
+            }
+        });
+    }
+    if (selClean && !seenSubcatNames.has(selClean.toLowerCase())) {
+        subcatOptions += `<option value="${escapeHtml(selClean)}" selected>${escapeHtml(selClean)}</option>`;
+    }
+    return subcatOptions;
+}
+
 function renderAliasTable(list) {
     const tbody = document.getElementById('tbl-alias-body');
     if (!tbody) return;
@@ -1763,68 +2437,61 @@ function renderAliasTable(list) {
     }
 
     tbody.innerHTML = list.map((p, idx) => {
-        const pId = p.id || idx;
+        const pId = Number(p.id || idx);
         const inputId = `alias-input-${pId}`;
         const btnId = `alias-btn-${pId}`;
         const catSelectId = `cat-select-${pId}`;
         const subcatSelectId = `subcat-select-${pId}`;
         const safeNombre = escapeHtml(p.nombre || '');
         const currentAlias = escapeHtml(p.alias || '');
-        const currentCat = p.categoria || '';
-        const currentSubcat = p.subcategoria || '';
+        const currentCat = (p.categoria && String(p.categoria).trim()) ? String(p.categoria).trim() : 'General';
+        const currentSubcat = (p.subcategoria && String(p.subcategoria).trim()) ? String(p.subcategoria).trim() : '';
 
-        // Opciones de categoría principal únicas
-        let catOptions = `<option value="">-- Sin Rubro --</option>`;
+        // Opciones de categoría principal únicas (siempre con 'General' como base explícita sin valor vacío ambiguo)
+        let catOptions = '';
         const seenCatNames = new Set();
-        categoriesTree.forEach(c => {
-            const catLower = (c.nombre || '').toLowerCase().trim();
-            if (!seenCatNames.has(catLower)) {
+        (categoriesTree || []).forEach(c => {
+            const cNom = (c.nombre || '').trim();
+            const catLower = cNom.toLowerCase();
+            if (catLower && !seenCatNames.has(catLower)) {
                 seenCatNames.add(catLower);
-                const isSel = (catLower === currentCat.toLowerCase().trim()) ? 'selected' : '';
-                catOptions += `<option value="${escapeHtml(c.nombre)}" ${isSel}>${escapeHtml(c.nombre)}</option>`;
+                const isSel = (catLower === currentCat.toLowerCase()) ? 'selected' : '';
+                catOptions += `<option value="${escapeHtml(cNom)}" ${isSel}>${escapeHtml(cNom)}</option>`;
             }
         });
-        if (currentCat && !seenCatNames.has(currentCat.toLowerCase().trim())) {
+        if (!seenCatNames.has('general')) {
+            const isSelGen = (currentCat.toLowerCase() === 'general') ? 'selected' : '';
+            catOptions += `<option value="General" ${isSelGen}>General</option>`;
+            seenCatNames.add('general');
+        }
+        if (currentCat && !seenCatNames.has(currentCat.toLowerCase())) {
             catOptions += `<option value="${escapeHtml(currentCat)}" selected>${escapeHtml(currentCat)}</option>`;
         }
 
-        // Opciones de subcategoría según la categoría actual
-        let subcatOptions = `<option value="">-- Ninguna --</option>`;
-        const seenSubcatNames = new Set();
-        const matchedCat = categoriesTree.find(c => (c.nombre || '').toLowerCase().trim() === currentCat.toLowerCase().trim());
-        if (matchedCat && matchedCat.subcategorias) {
-            matchedCat.subcategorias.forEach(s => {
-                const subLower = (s.nombre || '').toLowerCase().trim();
-                if (!seenSubcatNames.has(subLower)) {
-                    seenSubcatNames.add(subLower);
-                    const isSelSub = (subLower === currentSubcat.toLowerCase().trim()) ? 'selected' : '';
-                    subcatOptions += `<option value="${escapeHtml(s.nombre)}" ${isSelSub}>${escapeHtml(s.nombre)}</option>`;
-                }
-            });
-        }
-        if (currentSubcat && !seenSubcatNames.has(currentSubcat.toLowerCase().trim())) {
-            subcatOptions += `<option value="${escapeHtml(currentSubcat)}" selected>${escapeHtml(currentSubcat)}</option>`;
-        }
+        const subcatOptions = buildSubcategoryOptionsHtml(currentCat, currentSubcat);
+        const isCategorized = currentCat.toLowerCase() !== 'general';
+        const catSelectBorder = isCategorized ? '#93c5fd' : '#cbd5e1';
+        const catSelectBg = isCategorized ? '#f8fbff' : '#ffffff';
 
         return `
-            <tr>
-                <td style="font-weight: 700; color: #0f172a;" title="${safeNombre}">${truncateText(safeNombre, 35)}</td>
+            <tr data-prov-id="${pId}">
+                <td style="font-weight: 700; color: #0f172a;" title="${safeNombre}">${truncateText(p.nombre || '', 35)}</td>
                 <td style="font-family: monospace; color: #64748b; font-size: 0.82rem;">${escapeHtml(p.cuit || '-')}</td>
                 <td>
-                    <select id="${catSelectId}" class="form-control" style="font-size: 0.82rem; font-weight: 600; padding: 0.25rem 0.5rem; border-radius: 6px; border: 1px solid #cbd5e1; width: 100%; min-width: 130px;" onchange="onCategorySelectChange('${catSelectId}', '${subcatSelectId}')">
+                    <select id="${catSelectId}" class="form-control" style="font-size: 0.82rem; font-weight: 700; color: #0f172a; background: ${catSelectBg}; padding: 0.25rem 0.5rem; border-radius: 6px; border: 1px solid ${catSelectBorder}; width: 100%; min-width: 130px;" onchange="onCategorySelectChange(${pId})">
                         ${catOptions}
                     </select>
                 </td>
                 <td>
-                    <select id="${subcatSelectId}" class="form-control" style="font-size: 0.82rem; font-weight: 600; padding: 0.25rem 0.5rem; border-radius: 6px; border: 1px solid #cbd5e1; width: 100%; min-width: 120px;">
+                    <select id="${subcatSelectId}" class="form-control" style="font-size: 0.82rem; font-weight: 600; color: #0f172a; padding: 0.25rem 0.5rem; border-radius: 6px; border: 1px solid #cbd5e1; width: 100%; min-width: 120px;" onchange="onSubcategorySelectChange(${pId})">
                         ${subcatOptions}
                     </select>
                 </td>
                 <td>
-                    <input type="text" id="${inputId}" class="form-control" placeholder="Ej: PEPE CONGELADOS" value="${currentAlias}" style="width: 100%; padding: 0.35rem 0.6rem; font-size: 0.85rem; font-weight: 700; border-radius: 6px; border: 1px solid #cbd5e1;" onkeydown="if(event.key==='Enter') saveProveedorAlias('${safeNombre}', '${inputId}', '${btnId}', '${catSelectId}', '${subcatSelectId}')">
+                    <input type="text" id="${inputId}" class="form-control" placeholder="Ej: PEPE CONGELADOS" value="${currentAlias}" style="width: 100%; padding: 0.35rem 0.6rem; font-size: 0.85rem; font-weight: 700; color: #0f172a; border-radius: 6px; border: 1px solid #cbd5e1;" oninput="markAliasRowDirty(${pId})" onkeydown="if(event.key==='Enter'){ event.preventDefault(); saveProveedorAlias(${pId}); }">
                 </td>
                 <td style="text-align: center;">
-                    <button id="${btnId}" class="btn btn-sm" style="background: var(--primary-accent); color: #ffffff; border: none; font-weight: 700; border-radius: 6px; padding: 5px 12px; cursor: pointer;" onclick="saveProveedorAlias('${safeNombre}', '${inputId}', '${btnId}', '${catSelectId}', '${subcatSelectId}')">
+                    <button id="${btnId}" class="btn btn-sm" style="background: var(--primary-accent); color: #ffffff; border: none; font-weight: 700; border-radius: 6px; padding: 5px 12px; cursor: pointer;" onclick="saveProveedorAlias(${pId})">
                         <i class="fa-solid fa-floppy-disk"></i> Guardar
                     </button>
                 </td>
@@ -1833,35 +2500,82 @@ function renderAliasTable(list) {
     }).join('');
 }
 
-function onCategorySelectChange(catSelectId, subcatSelectId) {
-    const catSelect = document.getElementById(catSelectId);
-    const subcatSelect = document.getElementById(subcatSelectId);
+function onCategorySelectChange(provId) {
+    const pId = Number(provId);
+    const catSelect = document.getElementById(`cat-select-${pId}`);
+    const subcatSelect = document.getElementById(`subcat-select-${pId}`);
     if (!catSelect || !subcatSelect) return;
 
-    const selectedCatName = catSelect.value.trim().toLowerCase();
-    subcatSelect.innerHTML = '<option value="">-- Ninguna --</option>';
+    const selectedCatName = (catSelect.value || 'General').trim();
+    subcatSelect.innerHTML = buildSubcategoryOptionsHtml(selectedCatName, '');
+    const isCategorized = selectedCatName.toLowerCase() !== 'general';
+    catSelect.style.borderColor = isCategorized ? '#93c5fd' : '#cbd5e1';
+    catSelect.style.background = isCategorized ? '#f8fbff' : '#ffffff';
 
-    const matchedCat = categoriesTree.find(c => c.nombre.toLowerCase() === selectedCatName);
-    if (matchedCat && matchedCat.subcategorias) {
-        matchedCat.subcategorias.forEach(s => {
-            subcatSelect.innerHTML += `<option value="${escapeHtml(s.nombre)}">${escapeHtml(s.nombre)}</option>`;
-        });
-    }
+    // Persistir inmediatamente el cambio de categoría principal para evitar pérdida por cierre o cambio de pestaña
+    saveProveedorAlias(pId, { autoSave: true, categoryExplicitChange: true });
 }
 
-async function saveProveedorAlias(nombre, inputId, btnId, catSelectId, subcatSelectId) {
-    const input = document.getElementById(inputId);
-    const btn = document.getElementById(btnId);
-    const catSelect = document.getElementById(catSelectId);
-    const subcatSelect = document.getElementById(subcatSelectId);
-    if (!input) return;
+function onSubcategorySelectChange(provId) {
+    const pId = Number(provId);
+    saveProveedorAlias(pId, { autoSave: true, categoryExplicitChange: false });
+}
 
-    const newAlias = input.value.trim();
-    const categoria = catSelect ? catSelect.value.trim() : '';
-    const subcategoria = subcatSelect ? subcatSelect.value.trim() : '';
+function saveProveedorAlias(provIdOrName, optionsOrInputId = {}) {
+    // Soportar llamada moderna por provId numérico y compatibilidad con firma antigua
+    let provObj = null;
+    let opts = {};
+    if (typeof provIdOrName === 'number' || /^\d+$/.test(String(provIdOrName))) {
+        const pid = Number(provIdOrName);
+        provObj = (allProveedoresList || []).find(p => Number(p.id) === pid);
+        opts = (typeof optionsOrInputId === 'object' && optionsOrInputId !== null) ? optionsOrInputId : {};
+    } else {
+        const targetName = String(provIdOrName || '').trim();
+        provObj = (allProveedoresList || []).find(p => (p.nombre || '').trim().toLowerCase() === targetName.toLowerCase());
+    }
+    if (!provObj) {
+        showToast('No se encontró el proveedor seleccionado', 'error');
+        return Promise.resolve();
+    }
+
+    const pId = Number(provObj.id);
+    const prevQueue = supplierSaveQueues.get(pId) || Promise.resolve();
+
+    const runSave = prevQueue.catch(() => {}).then(() => _executeSaveProveedorAlias(pId, opts));
+    supplierSaveQueues.set(pId, runSave);
+    runSave.finally(() => {
+        if (supplierSaveQueues.get(pId) === runSave) {
+            supplierSaveQueues.delete(pId);
+        }
+    });
+    return runSave;
+}
+
+async function _executeSaveProveedorAlias(pId, opts = {}) {
+    const provObj = (allProveedoresList || []).find(p => Number(p.id) === pId);
+    if (!provObj) return;
+
+    const input = document.getElementById(`alias-input-${pId}`);
+    const btn = document.getElementById(`alias-btn-${pId}`);
+    const catSelect = document.getElementById(`cat-select-${pId}`);
+    const subcatSelect = document.getElementById(`subcat-select-${pId}`);
+
+    const newAlias = input ? input.value.trim() : (provObj.alias || '');
+    const selectedCat = catSelect ? (catSelect.value.trim() || 'General') : (provObj.categoria || 'General');
+    const selectedSubcat = subcatSelect ? subcatSelect.value.trim() : (provObj.subcategoria || '');
+    const prevCat = (provObj.categoria || 'General').trim();
+
+    // Permitir reset a 'General' ÚNICAMENTE cuando el usuario cambió explícitamente la categoría a 'General' sin subcategoría
+    const allowResetCategoria = Boolean(
+        selectedCat.toLowerCase() === 'general' &&
+        !selectedSubcat &&
+        (opts.categoryExplicitChange || !opts.autoSave) &&
+        prevCat.toLowerCase() !== 'general'
+    );
 
     if (btn) {
         btn.disabled = true;
+        btn.style.background = 'var(--primary-accent)';
         btn.innerHTML = `<i class="fa-solid fa-spinner fa-spin"></i>`;
     }
 
@@ -1870,22 +2584,53 @@ async function saveProveedorAlias(nombre, inputId, btnId, catSelectId, subcatSel
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
-                nombre: nombre,
+                id: pId,
+                nombre: provObj.nombre,
                 alias: newAlias,
-                categoria: categoria,
-                subcategoria: subcategoria
+                categoria: selectedCat,
+                subcategoria: selectedSubcat,
+                allow_reset_categoria: allowResetCategoria
             })
         });
         const data = await res.json();
         if (data.success) {
-            showToast(`Datos actualizados para ${nombre}`, 'success');
-            aliasMap[nombre] = newAlias;
-            const provObj = allProveedoresList.find(p => p.nombre === nombre);
-            if (provObj) {
-                provObj.alias = newAlias;
-                provObj.categoria = categoria;
-                provObj.subcategoria = subcategoria;
+            const saved = data.proveedor || {
+                alias: newAlias,
+                categoria: selectedCat,
+                subcategoria: selectedSubcat
+            };
+            dirtyAliasIds.delete(pId);
+            aliasMap[provObj.nombre] = saved.alias || '';
+            provObj.alias = saved.alias || '';
+            provObj.categoria = saved.categoria || 'General';
+            provObj.subcategoria = saved.subcategoria || '';
+
+            // Sincronizar los desplegables con el valor autoritativo guardado en SQLite (p. ej. si se infirió categoría padre)
+            if (catSelect && catSelect.value !== provObj.categoria) {
+                if (!Array.from(catSelect.options).some(o => o.value.toLowerCase() === provObj.categoria.toLowerCase())) {
+                    const opt = document.createElement('option');
+                    opt.value = provObj.categoria;
+                    opt.textContent = provObj.categoria;
+                    catSelect.appendChild(opt);
+                }
+                catSelect.value = provObj.categoria;
             }
+            if (catSelect) {
+                const isCat = provObj.categoria.toLowerCase() !== 'general';
+                catSelect.style.borderColor = isCat ? '#93c5fd' : '#cbd5e1';
+                catSelect.style.background = isCat ? '#f8fbff' : '#ffffff';
+            }
+            if (subcatSelect) {
+                subcatSelect.innerHTML = buildSubcategoryOptionsHtml(provObj.categoria, provObj.subcategoria);
+                subcatSelect.value = provObj.subcategoria;
+            }
+
+            if (opts.autoSave) {
+                showToast(`Rubro guardado: ${provObj.categoria}${provObj.subcategoria ? ' > ' + provObj.subcategoria : ''}`, 'success');
+            } else {
+                showToast(`Datos guardados para ${provObj.nombre}`, 'success');
+            }
+
             renderArcaCloudTable();
             fetchCuentasPagarCloud();
             fetchDashboardStats();
@@ -1897,9 +2642,13 @@ async function saveProveedorAlias(nombre, inputId, btnId, catSelectId, subcatSel
     } finally {
         if (btn) {
             btn.disabled = false;
-            btn.innerHTML = `<i class="fa-solid fa-check"></i> Listo`;
+            btn.style.background = '#059669';
+            btn.innerHTML = `<i class="fa-solid fa-check"></i> Guardado`;
             setTimeout(() => {
-                if (btn) btn.innerHTML = `<i class="fa-solid fa-floppy-disk"></i> Guardar`;
+                if (btn && !dirtyAliasIds.has(pId)) {
+                    btn.style.background = 'var(--primary-accent)';
+                    btn.innerHTML = `<i class="fa-solid fa-floppy-disk"></i> Guardar`;
+                }
             }, 2000);
         }
     }
@@ -2056,8 +2805,10 @@ function renderDesgloseMetodosYCategorias(mObj = {}, cObj = {}, totalPagado = 0)
     const valTarjeta = Number(mObj['Tarjeta crédito'] || mObj['Tarjeta credito'] || mObj['Tarjeta']) || 0;
     const valMP = Number(mObj['Mercado Pago']) || 0;
     const valEfectivo = Number(mObj['Efectivo']) || 0;
+    const valNC = Number(mObj['Nota de Crédito'] || mObj['Nota de Credito'] || mObj['NC']) || 0;
 
-    const totMetodos = valGalicia + valTarjeta + valMP + valEfectivo;
+    const totDesembolso = valGalicia + valTarjeta + valMP + valEfectivo;
+    const totMetodos = totDesembolso + valNC;
 
     // 2. Valores absolutos de Categorías
     const valLeloir = Number(cObj['Leloir']) || 0;
@@ -2067,8 +2818,8 @@ function renderDesgloseMetodosYCategorias(mObj = {}, cObj = {}, totalPagado = 0)
 
     const totCategorias = valLeloir + valPinamar + valSocios + valSinCat;
 
-    // Total de referencia para porcentajes
-    const totalRef = totalPagado && totalPagado > 0 ? totalPagado : Math.max(totMetodos, totCategorias);
+    // Total de referencia para cabecera (desembolso real)
+    const totalRef = totalPagado && totalPagado > 0 ? totalPagado : Math.max(totDesembolso, totCategorias);
 
     // Cálculos porcentuales seguros
     const calcPct = (val, base) => base > 0 ? Math.round((val / base) * 1000) / 10 : 0;
@@ -2076,6 +2827,7 @@ function renderDesgloseMetodosYCategorias(mObj = {}, cObj = {}, totalPagado = 0)
     const pctTarjeta = calcPct(valTarjeta, totMetodos);
     const pctMP = calcPct(valMP, totMetodos);
     const pctEfectivo = calcPct(valEfectivo, totMetodos);
+    const pctNC = calcPct(valNC, totMetodos);
 
     const pctLeloir = calcPct(valLeloir, totCategorias);
     const pctPinamar = calcPct(valPinamar, totCategorias);
@@ -2107,7 +2859,8 @@ function renderDesgloseMetodosYCategorias(mObj = {}, cObj = {}, totalPagado = 0)
         { name: 'Galicia', val: valGalicia, pct: pctGalicia },
         { name: 'Tarjeta Crédito', val: valTarjeta, pct: pctTarjeta },
         { name: 'Mercado Pago', val: valMP, pct: pctMP },
-        { name: 'Efectivo', val: valEfectivo, pct: pctEfectivo }
+        { name: 'Efectivo', val: valEfectivo, pct: pctEfectivo },
+        { name: 'Nota de Crédito', val: valNC, pct: pctNC }
     ].sort((a, b) => b.val - a.val);
 
     const elCanalDom = document.getElementById('metodos-kpi-canal-dominante');
@@ -2148,6 +2901,10 @@ function renderDesgloseMetodosYCategorias(mObj = {}, cObj = {}, totalPagado = 0)
     setElemText('metodo-pct-efectivo', `${pctEfectivo}%`);
     setElemWidth('metodo-bar-efectivo', pctEfectivo);
 
+    setElemText('metodo-val-nc', formatCurrency(valNC));
+    setElemText('metodo-pct-nc', `${pctNC}%`);
+    setElemWidth('metodo-bar-nc', pctNC);
+
     // 5. Actualizar Tarjetas KPI de Categorías
     setElemText('cat-val-leloir', formatCurrency(valLeloir));
     setElemText('cat-pct-leloir', `${pctLeloir}%`);
@@ -2170,15 +2927,16 @@ function renderDesgloseMetodosYCategorias(mObj = {}, cObj = {}, totalPagado = 0)
     if (tbody) {
         const rows = [
             // Medios
-            { dim: 'Medio de Pago', icon: 'fa-building-columns', color: '#ea580c', bgBadge: '#fff7ed', borderBadge: '#fed7aa', name: 'Banco Galicia', val: valGalicia, pct: pctGalicia },
-            { dim: 'Medio de Pago', icon: 'fa-credit-card', color: '#7c3aed', bgBadge: '#faf5ff', borderBadge: '#e9d5ff', name: 'Tarjeta de Crédito Corporativa', val: valTarjeta, pct: pctTarjeta },
-            { dim: 'Medio de Pago', icon: 'fa-mobile-screen', color: '#2563eb', bgBadge: '#eff6ff', borderBadge: '#bfdbfe', name: 'Mercado Pago (Digital)', val: valMP, pct: pctMP },
-            { dim: 'Medio de Pago', icon: 'fa-money-bill-wave', color: '#059669', bgBadge: '#ecfdf5', borderBadge: '#a7f3d0', name: 'Efectivo / Caja Chica', val: valEfectivo, pct: pctEfectivo },
+            { dim: 'Medio de Pago', icon: 'fa-building-columns', color: '#ea580c', bgBadge: '#fff7ed', borderBadge: '#fed7aa', name: 'Banco Galicia', val: valGalicia, pct: pctGalicia, statusTxt: 'Liquidado' },
+            { dim: 'Medio de Pago', icon: 'fa-credit-card', color: '#7c3aed', bgBadge: '#faf5ff', borderBadge: '#e9d5ff', name: 'Tarjeta de Crédito Corporativa', val: valTarjeta, pct: pctTarjeta, statusTxt: 'Liquidado' },
+            { dim: 'Medio de Pago', icon: 'fa-mobile-screen', color: '#2563eb', bgBadge: '#eff6ff', borderBadge: '#bfdbfe', name: 'Mercado Pago (Digital)', val: valMP, pct: pctMP, statusTxt: 'Liquidado' },
+            { dim: 'Medio de Pago', icon: 'fa-money-bill-wave', color: '#059669', bgBadge: '#ecfdf5', borderBadge: '#a7f3d0', name: 'Efectivo / Caja Chica', val: valEfectivo, pct: pctEfectivo, statusTxt: 'Liquidado' },
+            { dim: 'Medio de Pago', icon: 'fa-file-invoice-dollar', color: '#0d9488', bgBadge: '#f0fdfa', borderBadge: '#99f6e4', name: 'Nota de Crédito (Stock Aplicado)', val: valNC, pct: pctNC, statusTxt: 'Aplicada' },
             // Centros
-            { dim: 'Centro de Costo', icon: 'fa-tree', color: '#16a34a', bgBadge: '#f0fdf4', borderBadge: '#bbf7d0', name: 'Sede Parque Leloir', val: valLeloir, pct: pctLeloir },
-            { dim: 'Centro de Costo', icon: 'fa-umbrella-beach', color: '#0284c7', bgBadge: '#f0f9ff', borderBadge: '#bae6fd', name: 'Sucursal Pinamar', val: valPinamar, pct: pctPinamar },
-            { dim: 'Centro de Costo', icon: 'fa-handshake', color: '#d97706', bgBadge: '#fffbeb', borderBadge: '#fde68a', name: 'Cuentas de Socios', val: valSocios, pct: pctSocios },
-            { dim: 'Centro de Costo', icon: 'fa-tags', color: '#64748b', bgBadge: '#f8fafc', borderBadge: '#cbd5e1', name: 'Sin Asignar / Pendientes', val: valSinCat, pct: pctSinCat },
+            { dim: 'Centro de Costo', icon: 'fa-tree', color: '#16a34a', bgBadge: '#f0fdf4', borderBadge: '#bbf7d0', name: 'Sede Parque Leloir', val: valLeloir, pct: pctLeloir, statusTxt: 'Liquidado' },
+            { dim: 'Centro de Costo', icon: 'fa-umbrella-beach', color: '#0284c7', bgBadge: '#f0f9ff', borderBadge: '#bae6fd', name: 'Sucursal Pinamar', val: valPinamar, pct: pctPinamar, statusTxt: 'Liquidado' },
+            { dim: 'Centro de Costo', icon: 'fa-handshake', color: '#d97706', bgBadge: '#fffbeb', borderBadge: '#fde68a', name: 'Cuentas de Socios', val: valSocios, pct: pctSocios, statusTxt: 'Liquidado' },
+            { dim: 'Centro de Costo', icon: 'fa-tags', color: '#64748b', bgBadge: '#f8fafc', borderBadge: '#cbd5e1', name: 'Sin Asignar / Pendientes', val: valSinCat, pct: pctSinCat, statusTxt: 'Liquidado' },
         ];
 
         let html = '';
@@ -2208,7 +2966,7 @@ function renderDesgloseMetodosYCategorias(mObj = {}, cObj = {}, totalPagado = 0)
                     </td>
                     <td style="padding: 0.7rem 0.85rem; text-align: center;">
                         <span style="display: inline-flex; align-items: center; gap: 4px; font-size: 0.72rem; font-weight: 700; padding: 2px 8px; border-radius: 9999px; ${hasMovements ? 'background: #ecfdf5; color: #059669; border: 1px solid #a7f3d0;' : 'background: #f8fafc; color: #94a3b8; border: 1px solid #e2e8f0;'}">
-                            <i class="fa-solid ${hasMovements ? 'fa-check' : 'fa-minus'}"></i> ${hasMovements ? 'Liquidado' : 'Sin mov.'}
+                            <i class="fa-solid ${hasMovements ? 'fa-check' : 'fa-minus'}"></i> ${hasMovements ? (r.statusTxt || 'Liquidado') : 'Sin mov.'}
                         </span>
                     </td>
                 </tr>
@@ -2222,8 +2980,8 @@ function renderDesgloseMetodosYCategorias(mObj = {}, cObj = {}, totalPagado = 0)
     // 7. Instanciar / Actualizar Gráficos Chart.js
     renderDesgloseCharts({
         metodos: {
-            labels: ['Banco Galicia', 'Tarjeta de Crédito', 'Mercado Pago', 'Efectivo'],
-            values: [valGalicia, valTarjeta, valMP, valEfectivo],
+            labels: ['Banco Galicia', 'Tarjeta de Crédito', 'Mercado Pago', 'Efectivo', 'Nota de Crédito'],
+            values: [valGalicia, valTarjeta, valMP, valEfectivo, valNC],
             total: totMetodos
         },
         categorias: {
@@ -2249,7 +3007,7 @@ function renderDesgloseCharts(payload) {
                 datasets: [{
                     data: hasData ? payload.metodos.values : [1],
                     backgroundColor: hasData 
-                        ? ['#ea580c', '#7c3aed', '#2563eb', '#10b981'] 
+                        ? ['#ea580c', '#7c3aed', '#2563eb', '#10b981', '#0d9488'] 
                         : ['#e2e8f0'],
                     borderColor: '#ffffff',
                     borderWidth: 2,
@@ -2340,8 +3098,8 @@ function updateDashboardConsolidado(resStats) {
     if (!resStats) return;
     const bruto = resStats.total_bruto || 0;
     const nc = resStats.total_nc || 0;
-    const ncCnt = resStats.notas_credito || 0;
-    const neto = resStats.total_neto || (bruto - nc);
+    const ncCnt = resStats.notas_credito;
+    const neto = resStats.total_neto !== undefined ? resStats.total_neto : (bruto - nc);
     const pnr = resStats.total_no_registrados || 0;
     const pnrCnt = resStats.cantidad_no_registrados || 0;
     const total = resStats.total_consolidado !== undefined ? resStats.total_consolidado : (neto + pnr);
@@ -2353,7 +3111,9 @@ function updateDashboardConsolidado(resStats) {
     if (elNc) elNc.textContent = `-${formatCurrency(nc)}`;
 
     const elNcCount = document.getElementById('dash-consolidado-nc-count');
-    if (elNcCount) elNcCount.textContent = `${ncCnt} notas de crédito`;
+    if (elNcCount && ncCnt !== undefined && ncCnt !== null) {
+        elNcCount.textContent = `${ncCnt} nota${ncCnt === 1 ? '' : 's'} de crédito`;
+    }
 
     const elNeto = document.getElementById('dash-consolidado-neto');
     if (elNeto) elNeto.textContent = formatCurrency(neto);
@@ -2722,6 +3482,16 @@ window.onPnrCategoryChange = onPnrCategoryChange;
 window.onPnrSubcategoryChange = onPnrSubcategoryChange;
 window.onPnrProveedorInput = onPnrProveedorInput;
 window.updateDashboardConsolidado = updateDashboardConsolidado;
+window.applyQuickNcStock = applyQuickNcStock;
+window.addPaymentSplitLine = addPaymentSplitLine;
+window.removePaymentSplitLine = removePaymentSplitLine;
+window.onPaymentSplitMethodChange = onPaymentSplitMethodChange;
+window.onPaymentSplitAmountInput = onPaymentSplitAmountInput;
+window.openModalGestionNC = openModalGestionNC;
+window.closeModalGestionNC = closeModalGestionNC;
+window.handleConfirmDescartarNC = handleConfirmDescartarNC;
+window.handleConfirmRestaurarNC = handleConfirmRestaurarNC;
+window.restaurarNcCloud = restaurarNcCloud;
 window.escapeHtml = escapeHtml;
 window.escapeHTML = escapeHtml;
 

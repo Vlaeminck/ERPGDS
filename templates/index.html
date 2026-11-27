@@ -686,11 +686,14 @@
                                     <input type="checkbox" id="cbx-pagar-mes" onchange="handleMarcarMesPagado(this)"> Pagado
                                 </label>
                                 <select id="arca-filter" class="form-control"
-                                    style="width: 155px; font-size: 0.82rem; padding: 0.35rem 0.6rem;" onchange="renderArcaCompras()">
+                                    style="width: 185px; font-size: 0.82rem; padding: 0.35rem 0.6rem;" onchange="renderArcaCompras()">
                                     <option value="all">Todas</option>
                                     <option value="pendiente">Pendientes de Pago</option>
                                     <option value="pagado">Pagadas</option>
-                                    <option value="nc">Notas de Crédito 🔴</option>
+                                    <option value="nc">Notas de Crédito 🔴 (Todas)</option>
+                                    <option value="nc_disponible">NC en Stock Disponible 🏷️</option>
+                                    <option value="nc_aplicada">NC Aplicadas ✅</option>
+                                    <option value="nc_descartada">NC Descartadas 🚫</option>
                                     <option value="retroactiva">Retroactivas 🟠</option>
                                     <option value="recibida">Recibidas Físicas</option>
                                     <option value="no_recibida">Faltantes Físicas</option>
@@ -2410,6 +2413,133 @@
                             class="fa-solid fa-floppy-disk"></i> Guardar Pago</button>
                 </div>
             </form>
+        </div>
+    </div>
+
+    <!-- Modal Local: Pago Múltiple de Factura ARCA + Stock de Notas de Crédito del Proveedor -->
+    <div id="modal-local-pago-arca" class="modal-overlay"
+        style="display: none; position: fixed; inset: 0; background: rgba(15, 23, 42, 0.55); backdrop-filter: blur(6px); z-index: 10001; align-items: center; justify-content: center;">
+        <div class="glass-card"
+            style="width: 540px; max-width: 94vw; max-height: 92vh; overflow-y: auto; padding: 1.75rem; border: 1px solid #cbd5e1; background: #ffffff; color: #0f172a; box-shadow: 0 20px 35px rgba(15,23,42,0.18);">
+            <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 0.9rem; border-bottom: 1px solid #e2e8f0; padding-bottom: 0.75rem;">
+                <h3 style="margin: 0; font-size: 1.12rem; font-weight: 800; color: #0f172a; display: flex; align-items: center; gap: 8px;">
+                    <i class="fa-solid fa-wallet" style="color: #2563eb;"></i> Registrar Pago de Factura
+                </h3>
+                <button type="button" class="btn btn-secondary btn-icon" onclick="closeModalLocalPagoArca()">
+                    <i class="fa-solid fa-xmark"></i>
+                </button>
+            </div>
+
+            <p id="local-pago-arca-desc" style="font-weight: 700; color: #0f172a; margin: 0 0 4px; font-size: 0.94rem;"></p>
+            <p id="local-pago-arca-monto" style="font-size: 1.22rem; font-weight: 800; color: #2563eb; margin: 0 0 1rem;"></p>
+
+            <div id="local-nc-stock-panel" style="margin-bottom: 1rem;"></div>
+
+            <form id="form-local-pago-arca" onsubmit="handleConfirmLocalPagoArca(event)">
+                <div style="margin-bottom: 1rem;">
+                    <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px;">
+                        <label style="font-size: 0.82rem; font-weight: 700; color: #0f172a; margin: 0;">Métodos de Pago:</label>
+                        <button type="button" onclick="addLocalArcaSplitLine()" style="background: #eff6ff; color: #1d4ed8; border: 1px solid #bfdbfe; border-radius: 6px; padding: 3px 9px; font-size: 0.76rem; font-weight: 700; cursor: pointer;">
+                            <i class="fa-solid fa-plus"></i> Agregar método
+                        </button>
+                    </div>
+                    <div id="local-pago-arca-lines" style="display: flex; flex-direction: column; gap: 8px;"></div>
+                    <div id="local-pago-arca-balance" style="margin-top: 8px; padding: 0.55rem 0.75rem; border-radius: 8px; background: #f8fafc; border: 1px solid #e2e8f0; font-size: 0.8rem; font-weight: 700; color: #0f172a; display: flex; justify-content: space-between; align-items: center; gap: 6px;">
+                        <span>Asignado: <strong id="local-pago-arca-sum">$ 0</strong></span>
+                        <span id="local-pago-arca-rest">Restante: $ 0</span>
+                    </div>
+                    <div id="local-pago-arca-warn" style="display: none; margin-top: 6px; padding: 0.5rem 0.75rem; border-radius: 8px; background: #fef2f2; border: 1px solid #fecaca; color: #b91c1c; font-size: 0.78rem; font-weight: 700;"></div>
+                </div>
+
+                <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-bottom: 1.2rem;">
+                    <div>
+                        <label style="font-size: 0.8rem; font-weight: 700; color: #0f172a; display: block; margin-bottom: 4px;">Categoría (Opcional):</label>
+                        <select id="local-pago-arca-cat" class="form-control" style="width: 100%; font-weight: 600; color: #0f172a;">
+                            <option value="">-- Sin Categoría --</option>
+                            <option value="Pinamar">🏖️ Pinamar</option>
+                            <option value="Leloir">🌳 Leloir</option>
+                            <option value="Socios">🤝 Socios</option>
+                        </select>
+                    </div>
+                    <div>
+                        <label style="font-size: 0.8rem; font-weight: 700; color: #0f172a; display: block; margin-bottom: 4px;">Fecha de Pago:</label>
+                        <input type="date" id="local-pago-arca-fecha" class="form-control" style="width: 100%; font-weight: 600; color: #0f172a;" required>
+                    </div>
+                </div>
+
+                <div style="display: flex; justify-content: flex-end; gap: 8px; border-top: 1px solid #e2e8f0; padding-top: 0.9rem;">
+                    <button type="button" class="btn btn-secondary" onclick="closeModalLocalPagoArca()">Cancelar</button>
+                    <button type="submit" class="btn btn-primary" id="btn-confirm-local-pago-arca" style="font-weight: 700;">
+                        <i class="fa-solid fa-check"></i> Confirmar Pago
+                    </button>
+                </div>
+            </form>
+        </div>
+    </div>
+
+    <!-- Modal Local: Gestionar / Descartar Nota de Crédito -->
+    <div id="modal-local-gestion-nc" class="modal-overlay"
+        style="display: none; position: fixed; inset: 0; background: rgba(15, 23, 42, 0.55); backdrop-filter: blur(6px); z-index: 10002; align-items: center; justify-content: center;">
+        <div class="glass-card"
+            style="width: 490px; max-width: 94vw; padding: 1.75rem; border: 1px solid #cbd5e1; background: #ffffff; color: #0f172a; box-shadow: 0 20px 35px rgba(15,23,42,0.18);">
+            <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 0.9rem; border-bottom: 1px solid #e2e8f0; padding-bottom: 0.75rem;">
+                <h3 style="margin: 0; font-size: 1.12rem; font-weight: 800; color: #0f172a; display: flex; align-items: center; gap: 8px;">
+                    <i class="fa-solid fa-file-circle-xmark" style="color: #dc2626;"></i> Gestionar Nota de Crédito
+                </h3>
+                <button type="button" class="btn btn-secondary btn-icon" onclick="closeModalLocalGestionNC()">
+                    <i class="fa-solid fa-xmark"></i>
+                </button>
+            </div>
+
+            <div style="background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 10px; padding: 0.8rem 0.95rem; margin-bottom: 1rem;">
+                <div id="local-nc-prov" style="font-weight: 800; color: #0f172a; font-size: 0.95rem;"></div>
+                <div id="local-nc-meta" style="font-size: 0.78rem; color: #64748b; font-weight: 600; margin-top: 2px;"></div>
+                <div id="local-nc-monto" style="font-size: 1.2rem; font-weight: 800; color: #0f766e; margin-top: 5px;"></div>
+            </div>
+
+            <form id="form-local-descartar-nc" onsubmit="handleConfirmLocalDescartarNC(event)" style="display: none;">
+                <input type="hidden" id="local-nc-id" value="">
+                <div style="background: #fef2f2; border: 1px solid #fecaca; border-radius: 8px; padding: 0.65rem 0.85rem; margin-bottom: 0.95rem; font-size: 0.8rem; color: #991b1b; font-weight: 600;">
+                    <i class="fa-solid fa-triangle-exclamation"></i>
+                    Al descartarla pasa a <strong>Descartada (Fuera de registro contable)</strong>: no suma, no resta ni figura en stock en ningún período.
+                </div>
+                <div style="margin-bottom: 0.85rem;">
+                    <label style="font-size: 0.82rem; font-weight: 700; color: #0f172a; display: block; margin-bottom: 4px;">Motivo de descarte:</label>
+                    <select id="local-nc-discard-motivo" class="form-control" style="width: 100%; font-weight: 700; color: #0f172a;" required>
+                        <option value="Error técnico">Error técnico</option>
+                        <option value="Error de tipeo">Error de tipeo</option>
+                        <option value="Se omite su uso en todos los períodos">Se omite su uso en todos los períodos</option>
+                        <option value="Otro motivo">Otro motivo</option>
+                    </select>
+                </div>
+                <div style="margin-bottom: 1.1rem;">
+                    <label style="font-size: 0.82rem; font-weight: 700; color: #0f172a; display: block; margin-bottom: 4px;">Detalle adicional (Opcional):</label>
+                    <input type="text" id="local-nc-discard-detalle" class="form-control" placeholder="Ej: emitida por error por el proveedor..." style="width: 100%; color: #0f172a;">
+                </div>
+                <div style="display: flex; justify-content: flex-end; gap: 8px;">
+                    <button type="button" class="btn btn-secondary" onclick="closeModalLocalGestionNC()">Cancelar</button>
+                    <button type="submit" class="btn" style="background: #dc2626; color: #ffffff; border: none; font-weight: 700; padding: 0.55rem 1rem; border-radius: 8px; cursor: pointer;">
+                        <i class="fa-solid fa-ban"></i> Descartar NC (Fuera de registro)
+                    </button>
+                </div>
+            </form>
+
+            <div id="local-nc-descartada-actions" style="display: none;">
+                <div id="local-nc-motivo-actual" style="background: #f8fafc; border: 1px solid #cbd5e1; border-radius: 8px; padding: 0.7rem 0.85rem; margin-bottom: 1rem; font-size: 0.82rem; color: #334155; font-weight: 600;"></div>
+                <div style="display: flex; justify-content: flex-end; gap: 8px;">
+                    <button type="button" class="btn btn-secondary" onclick="closeModalLocalGestionNC()">Cerrar</button>
+                    <button type="button" onclick="handleConfirmLocalRestaurarNC()" style="background: #0d9488; color: #ffffff; border: none; font-weight: 700; padding: 0.55rem 1rem; border-radius: 8px; cursor: pointer;">
+                        <i class="fa-solid fa-rotate-left"></i> Restaurar al Stock NC
+                    </button>
+                </div>
+            </div>
+
+            <div id="local-nc-bloqueada-info" style="display: none;">
+                <div id="local-nc-bloqueada-msg" style="background: #fffbeb; border: 1px solid #fde68a; border-radius: 8px; padding: 0.7rem 0.85rem; margin-bottom: 1rem; font-size: 0.82rem; color: #92400e; font-weight: 600;"></div>
+                <div style="display: flex; justify-content: flex-end;">
+                    <button type="button" class="btn btn-secondary" onclick="closeModalLocalGestionNC()">Entendido</button>
+                </div>
+            </div>
         </div>
     </div>
 

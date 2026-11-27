@@ -3602,8 +3602,13 @@ document.addEventListener('DOMContentLoaded', () => {
             const brutoTot = data.resumen.total_bruto !== undefined ? data.resumen.total_bruto : netTot;
             const ncTot = data.resumen.total_nc || 0;
 
-            if (el_pend) el_pend.textContent = data.resumen.pendientes || 0;
-            if (el_pag) el_pag.innerHTML = `${data.resumen.pagados || 0} (<span style="color:var(--text-secondary); font-size:0.85em;">${formatCurrency(data.resumen.pagados_total || 0)}</span>)`;
+            if (el_pend) el_pend.innerHTML = `${data.resumen.pendientes || 0} (<span style="color:var(--text-secondary); font-size:0.85em;">${formatCurrency(data.resumen.pendientes_total || 0)}</span>)`;
+            if (el_pag) {
+                const ncPagExtra = Number(data.resumen.pagados_con_nc || 0) > 0.01
+                    ? ` + ${formatCurrency(data.resumen.pagados_con_nc)} NC`
+                    : '';
+                el_pag.innerHTML = `${data.resumen.pagados || 0} (<span style="color:var(--text-secondary); font-size:0.85em;">${formatCurrency(data.resumen.pagados_total || 0)}${ncPagExtra}</span>)`;
+            }
             if (el_tot) {
                 if (ncTot > 0) {
                     el_tot.innerHTML = `${formatCurrency(netTot)} <span style="font-size:0.75rem; font-weight:600; opacity:0.85; margin-left:4px;" title="Facturado Bruto: ${formatCurrency(brutoTot)} | NCs: -${formatCurrency(ncTot)}">(Bruto: ${formatCurrency(brutoTot)})</span>`;
@@ -3620,7 +3625,10 @@ document.addEventListener('DOMContentLoaded', () => {
 
             if (el_nc_cnt && el_nc_badge) {
                 const ncCnt = data.resumen.notas_credito || 0;
+                const ncDisp = data.resumen.nc_disponibles || 0;
+                const ncApl = data.resumen.nc_aplicadas || 0;
                 el_nc_cnt.textContent = ncCnt;
+                el_nc_badge.setAttribute('title', `Notas de Crédito: ${ncCnt} (${ncApl} aplicadas / ${ncDisp} en stock disponible)`);
                 el_nc_badge.style.display = ncCnt > 0 ? 'inline-flex' : 'none';
             }
 
@@ -3631,13 +3639,26 @@ document.addEventListener('DOMContentLoaded', () => {
         }
     }
 
-    const AFIP_NC_CODES = ['3', '8', '13', '15', '53', '03', '08', '003', '008', '013', '053'];
+    const AFIP_NC_CODES = ['3', '8', '13', '21', '53', '03', '08', '003', '008', '013', '021', '053', '112', '113', '114', '203', '208', '213'];
 
     function checkIsNC(c) {
         if (!c) return false;
         if (c.is_nc) return true;
         const t = String(c.tipo_comprobante || '').trim().toLowerCase();
         return AFIP_NC_CODES.includes(t) || (t.includes('nota') && (t.includes('cr') || t.includes('credito'))) || t === 'nc';
+    }
+
+    function getLocalMetodoObj(metodoStr) {
+        const low = String(metodoStr || '').trim().toLowerCase();
+        if (low.includes('nota') || low === 'nc') {
+            return { key: 'Nota de Crédito', label: '🏷️ Nota de Crédito', bg: '#f0fdfa', color: '#0f766e', border: '#99f6e4' };
+        }
+        let mObj = METODOS_PAGO.find(m => m.key.toLowerCase() === low);
+        if (mObj) return mObj;
+        if (low.includes('efect') || low === 'm1' || low.includes('caja')) return METODOS_PAGO[0];
+        if (low.includes('gali') || low.includes('banc')) return METODOS_PAGO[1];
+        if (low.includes('mercado') || low === 'm2' || low === 'mp') return METODOS_PAGO[2];
+        return METODOS_PAGO[3];
     }
 
     function formatNumeroFactura(puntoVenta, nroComprobante) {
@@ -3673,9 +3694,12 @@ document.addEventListener('DOMContentLoaded', () => {
         let filtered = [...arcaData];
         if (filterVal === 'recibida') filtered = filtered.filter(c => c.factura_recibida);
         if (filterVal === 'no_recibida') filtered = filtered.filter(c => !c.factura_recibida);
-        if (filterVal === 'pendiente') filtered = filtered.filter(c => c.estado !== 'Pagado');
-        if (filterVal === 'pagado') filtered = filtered.filter(c => c.estado === 'Pagado');
+        if (filterVal === 'pendiente') filtered = filtered.filter(c => !checkIsNC(c) && c.estado !== 'Pagado');
+        if (filterVal === 'pagado') filtered = filtered.filter(c => !checkIsNC(c) && c.estado === 'Pagado');
         if (filterVal === 'nc') filtered = filtered.filter(c => checkIsNC(c));
+        if (filterVal === 'nc_disponible') filtered = filtered.filter(c => checkIsNC(c) && c.estado !== 'Descartada' && Number(c.saldo_disponible || 0) > 0.009);
+        if (filterVal === 'nc_aplicada') filtered = filtered.filter(c => checkIsNC(c) && (c.estado === 'Aplicada' || c.estado === 'Parcial' || c.estado === 'Pagado'));
+        if (filterVal === 'nc_descartada') filtered = filtered.filter(c => checkIsNC(c) && c.estado === 'Descartada');
         if (filterVal === 'retroactiva') filtered = filtered.filter(c => c.es_retroactiva == 1);
 
         if (arcaSortKey) {
@@ -3698,48 +3722,6 @@ document.addEventListener('DOMContentLoaded', () => {
         }
 
         tbody.innerHTML = filtered.map(c => {
-            const recibida = c.factura_recibida
-                ? `<span title="Factura física recibida y escaneada" style="color: #047857; font-size: 1.1rem;"><i class="fa-solid fa-circle-check"></i></span>`
-                : `<button class="btn btn-secondary btn-sm" style="font-size: 0.72rem; padding: 2px 7px;" onclick="marcarArcaRecibida(${c.id})" title="Marcar como factura recibida físicamente"><i class="fa-solid fa-qrcode"></i> Recibir</button>`;
-
-            const estadoBadge = c.estado === 'Pagado'
-                ? `<span style="color: #047857; font-weight: 700; font-size: 0.8rem;"><i class="fa-solid fa-check"></i> Pagado</span>
-                   <br><small style="color: var(--text-secondary); font-size: 0.7rem;">${escapeHtml(c.metodo_pago || '')}</small>`
-                : `<span style="color: #f59e0b; font-size: 0.8rem;"><i class="fa-solid fa-clock"></i> Pendiente</span>`;
-
-            let metodoColContent = '';
-            if (c.estado !== 'Pagado') {
-                metodoColContent = `
-                    <select class="form-control" style="font-size: 0.78rem; padding: 3px 6px; height: 30px; border-radius: 8px; font-weight: 600; cursor: pointer; background: var(--card-bg); color: var(--text-primary); border: 1px solid var(--border-color); width: 155px; display: inline-block;"
-                        onchange="if(this.value) pagarArcaCompra(${c.id}, this.value)">
-                        <option value="" disabled selected style="color: var(--text-secondary);">Pagar con...</option>
-                        <option value="Efectivo" style="color: #10b981; font-weight: 700; background: #ecfdf5;">🟩 Efectivo</option>
-                        <option value="Galicia" style="color: #ea580c; font-weight: 700; background: #fff7ed;">🟧 Galicia</option>
-                        <option value="Mercado Pago" style="color: #2563eb; font-weight: 700; background: #eff6ff;">🟦 Mercado Pago</option>
-                        <option value="Tarjeta crédito" style="color: #7c3aed; font-weight: 700; background: #faf5ff;">🟪 Tarjeta crédito</option>
-                    </select>
-                `;
-            } else {
-                let mObj = METODOS_PAGO.find(m => m.key.toLowerCase() === (c.metodo_pago || '').toLowerCase());
-                if (!mObj) {
-                    if (c.metodo_pago === 'Efectivo' || c.metodo_pago === 'M1' || c.metodo_pago === 'Efectivo/Caja Chica') mObj = METODOS_PAGO[0];
-                    else if (c.metodo_pago === 'Galicia') mObj = METODOS_PAGO[1];
-                    else if (c.metodo_pago === 'Mercado Pago' || c.metodo_pago === 'M2') mObj = METODOS_PAGO[2];
-                    else mObj = METODOS_PAGO[3];
-                }
-
-                metodoColContent = `
-                    <div style="display: flex; align-items: center; justify-content: center; gap: 6px;">
-                        <span class="badge" style="background: ${mObj.bg}; color: ${mObj.color}; border: 1px solid ${mObj.border}; font-weight: 700; font-size: 0.78rem; padding: 4px 10px; border-radius: 8px;">
-                            ${escapeHtml(mObj.label)}
-                        </span>
-                        <button class="btn btn-secondary btn-sm" style="font-size: 0.72rem; padding: 3px 7px;" onclick="despagarArcaCompra(${c.id})" title="Deshacer Pago">
-                            <i class="fa-solid fa-rotate-left"></i>
-                        </button>
-                    </div>
-                `;
-            }
-
             const esNC = checkIsNC(c);
             const esRetro = c.es_retroactiva == 1;
             const facNum = formatNumeroFactura(c.punto_venta, c.nro_comprobante);
@@ -3747,16 +3729,139 @@ document.addEventListener('DOMContentLoaded', () => {
             const invTooltip = facNum ? `${labelTipo}: ${facNum}` : '';
             const invAttr = invTooltip ? `title="${escapeHtml(invTooltip)}"` : '';
 
+            const recibida = c.factura_recibida
+                ? `<span title="Factura física recibida y escaneada" style="color: #047857; font-size: 1.1rem;"><i class="fa-solid fa-circle-check"></i></span>`
+                : `<button class="btn btn-secondary btn-sm" style="font-size: 0.72rem; padding: 2px 7px;" onclick="marcarArcaRecibida(${c.id})" title="Marcar como factura recibida físicamente"><i class="fa-solid fa-qrcode"></i> Recibir</button>`;
+
+            let estadoBadge = '';
+            let metodoColContent = '';
+
+            if (esNC) {
+                const ncEstado = String(c.estado || 'Pendiente').trim();
+                const saldoDisp = Number(c.saldo_disponible || 0);
+                const montoApl = Number(c.monto_aplicado || 0);
+                const apps = Array.isArray(c.nc_aplicaciones_facturas) ? c.nc_aplicaciones_facturas : [];
+                const appsTitle = apps.length > 0
+                    ? apps.map(a => `FC ${a.comprobante || a.factura_id} (${formatCurrency(a.monto)})`).join(' | ')
+                    : '';
+
+                if (ncEstado === 'Descartada') {
+                    const motDesc = String(c.motivo_descarte || 'Fuera de registro contable').trim();
+                    estadoBadge = `<span style="color: #64748b; font-weight: 700; font-size: 0.8rem;" title="${escapeHtml(motDesc)}"><i class="fa-solid fa-ban"></i> Descartada</span>`;
+                    metodoColContent = `
+                        <div style="display: flex; align-items: center; justify-content: center; gap: 6px;">
+                            <button type="button" onclick="openModalLocalGestionNC(${c.id})" class="badge" style="background: #f1f5f9; color: #475569; border: 1px solid #cbd5e1; font-weight: 700; font-size: 0.72rem; padding: 3px 8px; border-radius: 6px; cursor: pointer;" title="Motivo: ${escapeHtml(motDesc)}">
+                                🚫 Fuera de registro
+                            </button>
+                            <button type="button" class="btn btn-secondary btn-sm" style="font-size: 0.72rem; padding: 3px 7px;" onclick="restaurarLocalNc(${c.id})" title="Restaurar NC al stock disponible">
+                                <i class="fa-solid fa-rotate-left"></i>
+                            </button>
+                        </div>
+                    `;
+                } else if (ncEstado === 'Aplicada') {
+                    estadoBadge = `<span style="color: #0f766e; font-weight: 700; font-size: 0.8rem;" title="${escapeHtml(appsTitle)}"><i class="fa-solid fa-check-double"></i> Aplicada</span>`;
+                    metodoColContent = `
+                        <div style="display: flex; flex-direction: column; align-items: center; gap: 2px;" title="${escapeHtml(appsTitle)}">
+                            <span class="badge" style="background: #f0fdfa; color: #0f766e; border: 1px solid #99f6e4; font-weight: 700; font-size: 0.74rem; padding: 3px 8px; border-radius: 6px;">
+                                🏷️ NC Aplicada
+                            </span>
+                            ${apps.length > 0 ? `<small style="font-size: 0.68rem; color: var(--text-secondary);">${escapeHtml(apps.map(a => 'FC ' + (a.comprobante || a.factura_id)).join(', '))}</small>` : ''}
+                        </div>
+                    `;
+                } else if (ncEstado === 'Parcial') {
+                    estadoBadge = `<span style="color: #0284c7; font-weight: 700; font-size: 0.8rem;" title="${escapeHtml(appsTitle)}"><i class="fa-solid fa-circle-half-stroke"></i> Parcial</span>`;
+                    metodoColContent = `
+                        <div style="display: flex; flex-direction: column; align-items: center; gap: 2px;">
+                            <button type="button" onclick="openModalLocalGestionNC(${c.id})" class="badge" style="background: #e0f2fe; color: #0369a1; border: 1px solid #7dd3fc; font-weight: 700; font-size: 0.74rem; padding: 3px 8px; border-radius: 6px; cursor: pointer;">
+                                Stock: ${formatCurrency(saldoDisp)}
+                            </button>
+                            <small style="font-size: 0.68rem; color: var(--text-secondary);">Aplicado: ${formatCurrency(montoApl)}</small>
+                        </div>
+                    `;
+                } else if (ncEstado === 'Pagado') {
+                    estadoBadge = `<span style="color: #047857; font-weight: 700; font-size: 0.8rem;"><i class="fa-solid fa-check"></i> Aplicada (Hist.)</span>`;
+                    metodoColContent = `
+                        <div style="display: flex; align-items: center; justify-content: center; gap: 6px;">
+                            <button type="button" onclick="openModalLocalGestionNC(${c.id})" class="badge" style="background: #ecfdf5; color: #047857; border: 1px solid #a7f3d0; font-weight: 700; font-size: 0.74rem; padding: 3px 8px; border-radius: 6px; cursor: pointer;">Histórica</button>
+                            <button class="btn btn-secondary btn-sm" style="font-size: 0.72rem; padding: 3px 7px;" onclick="despagarArcaCompra(${c.id})" title="Devolver NC al stock disponible">
+                                <i class="fa-solid fa-rotate-left"></i>
+                            </button>
+                        </div>
+                    `;
+                } else {
+                    estadoBadge = `<span style="color: #0f766e; font-weight: 700; font-size: 0.8rem;"><i class="fa-solid fa-boxes-stacked"></i> Stock NC</span>`;
+                    metodoColContent = `
+                        <button type="button" onclick="openModalLocalGestionNC(${c.id})" class="badge" style="background: #f0fdfa; color: #0f766e; border: 1.5px solid #5eead4; font-weight: 700; font-size: 0.75rem; padding: 4px 10px; border-radius: 8px; cursor: pointer;" title="Clic para gestionar o descartar esta Nota de Crédito (fuera del registro contable)">
+                            🏷️ Disp: ${formatCurrency(saldoDisp > 0 ? saldoDisp : c.imp_total)}
+                        </button>
+                    `;
+                }
+            } else {
+                estadoBadge = c.estado === 'Pagado'
+                    ? `<span style="color: #047857; font-weight: 700; font-size: 0.8rem;"><i class="fa-solid fa-check"></i> Pagado</span>
+                       <br><small style="color: var(--text-secondary); font-size: 0.7rem;">${escapeHtml(c.metodo_pago || '')}</small>`
+                    : `<span style="color: #f59e0b; font-size: 0.8rem;"><i class="fa-solid fa-clock"></i> Pendiente</span>`;
+
+                if (c.estado !== 'Pagado') {
+                    const provStock = Number(c.proveedor_nc_stock || 0);
+                    const stockPill = provStock > 0.01
+                        ? `<div style="margin-top: 3px;"><span class="badge" style="background: #f0fdfa; color: #0f766e; border: 1px solid #99f6e4; font-weight: 700; font-size: 0.68rem; padding: 1px 6px; border-radius: 5px;">🏷️ NC disp: ${formatCurrency(provStock)}</span></div>`
+                        : '';
+                    metodoColContent = `
+                        <div style="display: flex; flex-direction: column; align-items: center;">
+                            <button class="btn btn-primary btn-sm" style="font-size: 0.78rem; padding: 4px 12px; border-radius: 8px; font-weight: 700;" onclick="openModalLocalPagoArca(${c.id})">
+                                <i class="fa-solid fa-dollar-sign"></i> Pagar...
+                            </button>
+                            ${stockPill}
+                        </div>
+                    `;
+                } else {
+                    const dets = Array.isArray(c.pagos_detalle) && c.pagos_detalle.length > 0
+                        ? c.pagos_detalle
+                        : [{ metodo: c.metodo_pago || 'Abonado', monto: c.imp_total }];
+
+                    let badgesHtml = '';
+                    if (dets.length > 1) {
+                        badgesHtml = `<div style="display: flex; flex-direction: column; gap: 3px; align-items: flex-end;">` +
+                            dets.map(d => {
+                                const mObj = getLocalMetodoObj(d.metodo);
+                                return `<span class="badge" style="background: ${mObj.bg}; color: ${mObj.color}; border: 1px solid ${mObj.border}; font-weight: 700; font-size: 0.71rem; padding: 2px 7px; border-radius: 6px; white-space: nowrap;">
+                                    ${escapeHtml(mObj.label)}: ${formatCurrency(d.monto)}
+                                </span>`;
+                            }).join('') + `</div>`;
+                    } else {
+                        const mObj = getLocalMetodoObj(dets[0].metodo);
+                        badgesHtml = `<span class="badge" style="background: ${mObj.bg}; color: ${mObj.color}; border: 1px solid ${mObj.border}; font-weight: 700; font-size: 0.78rem; padding: 4px 10px; border-radius: 8px;">
+                            ${escapeHtml(mObj.label)}
+                        </span>`;
+                    }
+
+                    metodoColContent = `
+                        <div style="display: flex; align-items: center; justify-content: center; gap: 6px;">
+                            ${badgesHtml}
+                            <button class="btn btn-secondary btn-sm" style="font-size: 0.72rem; padding: 3px 7px;" onclick="despagarArcaCompra(${c.id})" title="Deshacer Pago">
+                                <i class="fa-solid fa-rotate-left"></i>
+                            </button>
+                        </div>
+                    `;
+                }
+            }
+
             const ncTag = esNC ? ` <span class="badge" style="background: rgba(239, 68, 68, 0.18); color: #ef4444; border: 1px solid rgba(239, 68, 68, 0.4); font-weight:700; font-size:0.68rem; padding: 2px 5px;" title="${escapeHtml(c.tipo_comprobante || 'Nota de Crédito')}"><i class="fa-solid fa-file-invoice-dollar"></i> NC</span>` : '';
             const retroTag = esRetro ? ` <span class="badge" style="background: rgba(245, 158, 11, 0.18); color: #d97706; border: 1px solid rgba(245, 158, 11, 0.4); font-weight:700; font-size:0.68rem; padding: 2px 5px; cursor: help;" title="Factura Retroactiva: Comprobante cuya fecha de emisión es anterior a la fecha máxima previamente sincronizada para este proveedor en el mes (inserción de factura atrasada)."><i class="fa-solid fa-clock-rotate-left"></i> Retroactiva</span>` : '';
 
-            const rowBg = esNC 
-                ? 'background: rgba(239, 68, 68, 0.06);' 
-                : (c.estado === 'Pagado' ? 'background: rgba(52,211,153,0.04);' : (c.factura_recibida ? 'background: rgba(59,130,246,0.05);' : ''));
+            const esDescartada = esNC && c.estado === 'Descartada';
+            const rowBg = esDescartada
+                ? 'background: #f8fafc; opacity: 0.75;'
+                : (esNC 
+                    ? (c.estado === 'Aplicada' ? 'background: rgba(13, 148, 136, 0.05);' : 'background: rgba(239, 68, 68, 0.06);')
+                    : (c.estado === 'Pagado' ? 'background: rgba(52,211,153,0.04);' : (c.factura_recibida ? 'background: rgba(59,130,246,0.05);' : '')));
 
-            const amountStyle = esNC 
-                ? 'text-align: right; font-size: 0.88rem; font-weight: 700; color: #ef4444;' 
-                : 'text-align: right; font-size: 0.88rem; font-weight: 700; color: var(--text-primary);';
+            const amountStyle = esDescartada
+                ? 'text-align: right; font-size: 0.88rem; font-weight: 700; color: #94a3b8; text-decoration: line-through;'
+                : (esNC 
+                    ? 'text-align: right; font-size: 0.88rem; font-weight: 700; color: #ef4444;' 
+                    : 'text-align: right; font-size: 0.88rem; font-weight: 700; color: var(--text-primary);');
 
             const denom = escapeHtml(c.denominacion_emisor || '-');
             const shortDenom = denom.length > 25 ? denom.substring(0, 22) + '...' : denom;
@@ -3766,7 +3871,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 <tr style="${rowBg}" ${invAttr}>
                     <td style="font-family: monospace; font-size: 0.82rem;" ${invAttr}>${escapeHtml(c.fecha_emision || '-')}${retroTag}</td>
                     <td title="${supplierTitle}"><strong>${shortDenom}</strong>${ncTag}</td>
-                    <td style="text-align: right; color: ${esNC ? '#ef4444' : '#f59e0b'};" ${invAttr}>${formatCurrency(c.total_iva)}</td>
+                    <td style="text-align: right; color: ${esDescartada ? '#94a3b8; text-decoration: line-through' : (esNC ? '#ef4444' : '#f59e0b')};" ${invAttr}>${formatCurrency(c.total_iva)}</td>
                     <td style="${amountStyle}" ${invAttr}>${formatCurrency(c.imp_total)}</td>
                     <td style="text-align: center;">${recibida}</td>
                     <td style="text-align: center;">${estadoBadge}</td>
@@ -3774,6 +3879,239 @@ document.addEventListener('DOMContentLoaded', () => {
                 </tr>
             `;
         }).join('');
+    };
+
+    // --- Modal Local de Pago Múltiple + Stock NC ---
+    let localPagoState = { invoiceId: null, invoiceTotal: 0, ncStockTotal: 0, ncStockList: [], lines: [] };
+
+    window.openModalLocalPagoArca = async function (id) {
+        const comp = (arcaData || []).find(x => x.id === id);
+        if (!comp) return;
+        if (checkIsNC(comp)) {
+            showToast('Las Notas de Crédito se acumulan como stock y se usan al pagar facturas del mismo proveedor.', 'info');
+            return;
+        }
+        const round2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
+        const tot = round2(comp.imp_total || 0);
+        localPagoState = {
+            invoiceId: id,
+            invoiceTotal: tot,
+            ncStockTotal: round2(comp.proveedor_nc_stock || 0),
+            ncStockList: [],
+            lines: [{ metodo: 'Galicia', monto: tot }]
+        };
+
+        const modal = document.getElementById('modal-local-pago-arca');
+        if (!modal) return;
+        const compFmt = comp.comprobante_fmt ? ` · FC ${comp.comprobante_fmt}` : '';
+        document.getElementById('local-pago-arca-desc').textContent = `Proveedor: ${comp.denominacion_emisor || '-'}${compFmt}`;
+        document.getElementById('local-pago-arca-monto').textContent = `Total Factura: ${formatCurrency(tot)}`;
+        document.getElementById('local-pago-arca-cat').value = '';
+        document.getElementById('local-pago-arca-fecha').value = new Date().toISOString().split('T')[0];
+
+        const ncPanel = document.getElementById('local-nc-stock-panel');
+        if (ncPanel) {
+            ncPanel.innerHTML = `<div style="background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px; padding: 0.55rem 0.75rem; font-size: 0.78rem; color: #475569;">
+                <i class="fa-solid fa-spinner fa-spin"></i> Consultando stock de NC de este proveedor...
+            </div>`;
+        }
+        renderLocalArcaSplitLines();
+        modal.style.display = 'flex';
+
+        try {
+            const res = await fetch(`/api/arca_compras/${id}/nc_disponibles`);
+            const data = await res.json();
+            if (data && data.success && localPagoState.invoiceId === id) {
+                localPagoState.ncStockTotal = round2(data.total_disponible || 0);
+                localPagoState.ncStockList = Array.isArray(data.ncs) ? data.ncs : [];
+                renderLocalNcStockPanel();
+                renderLocalArcaSplitLines();
+            }
+        } catch (e) {
+            renderLocalNcStockPanel();
+        }
+    };
+
+    window.closeModalLocalPagoArca = function () {
+        const modal = document.getElementById('modal-local-pago-arca');
+        if (modal) modal.style.display = 'none';
+    };
+
+    function renderLocalNcStockPanel() {
+        const ncPanel = document.getElementById('local-nc-stock-panel');
+        if (!ncPanel) return;
+        const stock = Number(localPagoState.ncStockTotal || 0);
+        const list = localPagoState.ncStockList || [];
+        if (stock > 0.009) {
+            const usable = Math.min(stock, localPagoState.invoiceTotal);
+            const btnLabel = stock >= localPagoState.invoiceTotal - 0.01
+                ? `Cubrir 100% con NC (${formatCurrency(usable)})`
+                : `Usar stock NC (${formatCurrency(usable)}) + Resto`;
+            const items = list.map(nc => `
+                <div style="display:flex; justify-content:space-between; font-size:0.74rem; color:#134e4a; padding:2px 0; border-top:1px dashed #99f6e4;">
+                    <span><strong>${escapeHtml(nc.fecha_emision || '-')}</strong> · NC ${escapeHtml(nc.comprobante || nc.id)}</span>
+                    <strong>${formatCurrency(nc.saldo_disponible)}</strong>
+                </div>
+            `).join('');
+            ncPanel.innerHTML = `
+                <div style="background:#f0fdfa; border:1.5px solid #5eead4; border-radius:10px; padding:0.7rem 0.85rem;">
+                    <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap; margin-bottom:5px;">
+                        <div>
+                            <div style="font-size:0.72rem; font-weight:800; text-transform:uppercase; color:#0f766e;">Stock NC del Proveedor (${list.length} disp.)</div>
+                            <div style="font-size:1.1rem; font-weight:800; color:#0f172a;">${formatCurrency(stock)}</div>
+                        </div>
+                        <button type="button" onclick="applyLocalQuickNcStock()" style="background:#0d9488; color:#ffffff; border:none; border-radius:8px; padding:6px 10px; font-size:0.76rem; font-weight:700; cursor:pointer;">
+                            <i class="fa-solid fa-wand-magic-sparkles"></i> ${btnLabel}
+                        </button>
+                    </div>
+                    <div style="max-height:86px; overflow-y:auto;">${items}</div>
+                </div>
+            `;
+        } else {
+            ncPanel.innerHTML = `<div style="background:#f8fafc; border:1px solid #e2e8f0; border-radius:8px; padding:0.5rem 0.75rem; font-size:0.78rem; color:#475569; font-weight:600;">
+                Este proveedor no tiene Notas de Crédito disponibles en stock.
+            </div>`;
+        }
+    }
+
+    window.applyLocalQuickNcStock = function () {
+        const round2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
+        const stock = round2(localPagoState.ncStockTotal || 0);
+        const tot = round2(localPagoState.invoiceTotal || 0);
+        if (stock <= 0.009) return;
+        const useNc = round2(Math.min(stock, tot));
+        const rem = round2(tot - useNc);
+        const sec = (localPagoState.lines || []).find(l => l.metodo !== 'Nota de Crédito')?.metodo || 'Tarjeta crédito';
+        localPagoState.lines = rem <= 0.01
+            ? [{ metodo: 'Nota de Crédito', monto: tot }]
+            : [{ metodo: 'Nota de Crédito', monto: useNc }, { metodo: sec, monto: rem }];
+        renderLocalArcaSplitLines();
+    };
+
+    window.addLocalArcaSplitLine = function () {
+        const round2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
+        const sum = round2((localPagoState.lines || []).reduce((a, l) => a + (Number(l.monto) || 0), 0));
+        const rem = round2(Math.max(0, localPagoState.invoiceTotal - sum));
+        const used = new Set((localPagoState.lines || []).map(l => l.metodo));
+        const opts = ['Tarjeta crédito', 'Galicia', 'Efectivo', 'Mercado Pago'];
+        if (localPagoState.ncStockTotal > 0.009 && !used.has('Nota de Crédito')) opts.unshift('Nota de Crédito');
+        const nextM = opts.find(m => !used.has(m)) || 'Galicia';
+        const initAmt = nextM === 'Nota de Crédito' ? round2(Math.min(rem > 0 ? rem : localPagoState.ncStockTotal, localPagoState.ncStockTotal)) : rem;
+        localPagoState.lines.push({ metodo: nextM, monto: initAmt });
+        renderLocalArcaSplitLines();
+    };
+
+    window.removeLocalArcaSplitLine = function (idx) {
+        if (localPagoState.lines.length <= 1) return;
+        localPagoState.lines.splice(idx, 1);
+        renderLocalArcaSplitLines();
+    };
+
+    window.onLocalArcaSplitMethodChange = function (idx, val) {
+        if (!localPagoState.lines[idx]) return;
+        localPagoState.lines[idx].metodo = val;
+        const round2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
+        if (val === 'Nota de Crédito' && localPagoState.ncStockTotal > 0.009 && Number(localPagoState.lines[idx].monto || 0) > localPagoState.ncStockTotal) {
+            const cap = round2(Math.min(localPagoState.ncStockTotal, localPagoState.invoiceTotal));
+            localPagoState.lines[idx].monto = cap;
+            const rem = round2(localPagoState.invoiceTotal - cap);
+            if (rem > 0.01 && localPagoState.lines.length === 1) {
+                localPagoState.lines.push({ metodo: 'Tarjeta crédito', monto: rem });
+            }
+            renderLocalArcaSplitLines();
+            return;
+        }
+        updateLocalArcaSplitBalance();
+    };
+
+    window.onLocalArcaSplitAmtInput = function (idx, val) {
+        if (!localPagoState.lines[idx]) return;
+        const parsed = parseFloat(val);
+        localPagoState.lines[idx].monto = isNaN(parsed) ? 0 : parsed;
+        updateLocalArcaSplitBalance();
+    };
+
+    function renderLocalArcaSplitLines() {
+        const box = document.getElementById('local-pago-arca-lines');
+        if (!box) return;
+        const hasStock = Number(localPagoState.ncStockTotal || 0) > 0.009;
+        const canRem = localPagoState.lines.length > 1;
+        box.innerHTML = localPagoState.lines.map((l, idx) => `
+            <div style="display:grid; grid-template-columns: 1fr 140px ${canRem ? '32px' : ''}; gap:8px; align-items:center;">
+                <select class="form-control" onchange="onLocalArcaSplitMethodChange(${idx}, this.value)" style="font-weight:700; font-size:0.85rem; color:#0f172a;">
+                    <option value="Galicia" ${l.metodo === 'Galicia' ? 'selected' : ''}>🟧 Galicia</option>
+                    <option value="Mercado Pago" ${l.metodo === 'Mercado Pago' ? 'selected' : ''}>🟦 Mercado Pago</option>
+                    <option value="Efectivo" ${l.metodo === 'Efectivo' ? 'selected' : ''}>🟩 Efectivo</option>
+                    <option value="Tarjeta crédito" ${l.metodo === 'Tarjeta crédito' ? 'selected' : ''}>🟪 Tarjeta crédito</option>
+                    <option value="Nota de Crédito" ${l.metodo === 'Nota de Crédito' ? 'selected' : ''} ${!hasStock ? 'disabled' : ''}>🏷️ Nota de Crédito ${hasStock ? '(Stock: ' + formatCurrency(localPagoState.ncStockTotal) + ')' : '(Sin stock)'}</option>
+                </select>
+                <input type="number" step="0.01" min="0.01" class="form-control" value="${l.monto > 0 ? l.monto : ''}" oninput="onLocalArcaSplitAmtInput(${idx}, this.value)" style="text-align:right; font-weight:800; color:#0f172a;" required>
+                ${canRem ? `<button type="button" onclick="removeLocalArcaSplitLine(${idx})" style="background:#fef2f2; color:#dc2626; border:1px solid #fecaca; border-radius:8px; height:34px; cursor:pointer; font-weight:800;">&times;</button>` : ''}
+            </div>
+        `).join('');
+        updateLocalArcaSplitBalance();
+    }
+
+    function updateLocalArcaSplitBalance() {
+        const round2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
+        const sum = round2((localPagoState.lines || []).reduce((a, l) => a + (Number(l.monto) || 0), 0));
+        const rem = round2(localPagoState.invoiceTotal - sum);
+        const ncUsed = round2((localPagoState.lines || []).filter(l => l.metodo === 'Nota de Crédito').reduce((a, l) => a + (Number(l.monto) || 0), 0));
+        const elSum = document.getElementById('local-pago-arca-sum');
+        const elRest = document.getElementById('local-pago-arca-rest');
+        const elWarn = document.getElementById('local-pago-arca-warn');
+        if (elSum) elSum.textContent = formatCurrency(sum);
+        if (elRest) {
+            if (Math.abs(rem) <= 0.05) elRest.innerHTML = `<span style="color:#059669;">Exacto ($ 0)</span>`;
+            else if (rem > 0.05) elRest.innerHTML = `<span style="color:#d97706;">Faltan: ${formatCurrency(rem)}</span>`;
+            else elRest.innerHTML = `<span style="color:#dc2626;">Excede: ${formatCurrency(Math.abs(rem))}</span>`;
+        }
+        if (elWarn) {
+            if (ncUsed > localPagoState.ncStockTotal + 0.05) {
+                elWarn.textContent = `El monto de NC (${formatCurrency(ncUsed)}) supera el stock del proveedor (${formatCurrency(localPagoState.ncStockTotal)}).`;
+                elWarn.style.display = 'block';
+                elWarn.style.background = '#fef2f2';
+                elWarn.style.borderColor = '#fecaca';
+                elWarn.style.color = '#b91c1c';
+            } else {
+                elWarn.style.display = 'none';
+            }
+        }
+    }
+
+    window.handleConfirmLocalPagoArca = async function (e) {
+        e.preventDefault();
+        const round2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
+        const validLines = (localPagoState.lines || []).map(l => ({ metodo: l.metodo, monto: round2(l.monto) })).filter(l => l.monto > 0);
+        const sum = round2(validLines.reduce((a, l) => a + l.monto, 0));
+        if (Math.abs(sum - localPagoState.invoiceTotal) > 0.05) {
+            showToast('La suma de los pagos debe coincidir con el total de la factura', 'error');
+            return;
+        }
+        const ncUsed = round2(validLines.filter(l => l.metodo === 'Nota de Crédito').reduce((a, l) => a + l.monto, 0));
+        if (ncUsed > localPagoState.ncStockTotal + 0.05) {
+            showToast('El monto de NC supera el stock disponible de este proveedor', 'error');
+            return;
+        }
+        const cat = document.getElementById('local-pago-arca-cat')?.value || '';
+        const fecha = document.getElementById('local-pago-arca-fecha')?.value || '';
+        try {
+            const res = await fetch(`/api/arca_compras/${localPagoState.invoiceId}/marcar_pago`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ pagos: validLines, categoria_pago: cat, fecha_pago: fecha })
+            });
+            const data = await res.json();
+            if (data.success) {
+                showToast(`Pagado (${data.metodo_pago})`);
+                closeModalLocalPagoArca();
+                fetchArcaCompras();
+            } else {
+                showToast(data.message || 'Error al registrar pago', 'error');
+            }
+        } catch (err) {
+            showToast('Error al registrar pago', 'error');
+        }
     };
 
     window.pagarArcaCompra = async function (id, metodo) {
@@ -3787,6 +4125,8 @@ document.addEventListener('DOMContentLoaded', () => {
             if (data.success) {
                 showToast(`Pagado con ${metodo}`);
                 fetchArcaCompras();
+            } else {
+                showToast(data.message || 'Error al marcar pago', 'error');
             }
         } catch (e) { showToast('Error al marcar pago', 'error'); }
     };
@@ -3802,7 +4142,7 @@ document.addEventListener('DOMContentLoaded', () => {
             return;
         }
 
-        if (!confirm(`¿Estás seguro de marcar TODAS las facturas de ${mes} como PAGADAS?`)) {
+        if (!confirm(`¿Estás seguro de marcar TODAS las facturas de ${mes} como PAGADAS? (Las Notas de Crédito quedarán en stock)`)) {
             cbx.checked = false;
             return;
         }
@@ -3829,12 +4169,110 @@ document.addEventListener('DOMContentLoaded', () => {
     };
 
     window.despagarArcaCompra = async function (id) {
-        if (!confirm('¿Deshacer el pago de esta compra?')) return;
+        if (!confirm('¿Deshacer el pago de este comprobante?')) return;
         try {
-            await fetch(`/api/arca_compras/${id}/desmarcar_pago`, { method: 'POST' });
-            showToast('Pago deshecho');
-            fetchArcaCompras();
+            const res = await fetch(`/api/arca_compras/${id}/desmarcar_pago`, { method: 'POST' });
+            const data = await res.json();
+            if (data.success) {
+                showToast(data.message || 'Pago deshecho');
+                fetchArcaCompras();
+            } else {
+                showToast(data.message || 'No se pudo deshacer el pago', 'error');
+            }
         } catch (e) { showToast('Error', 'error'); }
+    };
+
+    // --- Modal Local: Gestionar / Descartar Nota de Crédito ---
+    let currentLocalNcId = null;
+
+    window.openModalLocalGestionNC = function (id) {
+        const nc = (arcaData || []).find(x => x.id === id);
+        if (!nc || !checkIsNC(nc)) return;
+        currentLocalNcId = id;
+        const modal = document.getElementById('modal-local-gestion-nc');
+        if (!modal) return;
+
+        const compFmt = nc.comprobante_fmt ? `NC ${nc.comprobante_fmt}` : `NC #${nc.id}`;
+        document.getElementById('local-nc-id').value = id;
+        document.getElementById('local-nc-prov').textContent = nc.denominacion_emisor || '-';
+        document.getElementById('local-nc-meta').textContent = `${compFmt} · Emitida ${nc.fecha_emision || '-'} · CUIT ${nc.nro_doc_emisor || '-'}`;
+        document.getElementById('local-nc-monto').textContent = `Importe NC: ${formatCurrency(nc.imp_total)}`;
+
+        const fDesc = document.getElementById('form-local-descartar-nc');
+        const bDesc = document.getElementById('local-nc-descartada-actions');
+        const bBloq = document.getElementById('local-nc-bloqueada-info');
+        if (fDesc) fDesc.style.display = 'none';
+        if (bDesc) bDesc.style.display = 'none';
+        if (bBloq) bBloq.style.display = 'none';
+
+        const est = String(nc.estado || 'Pendiente').trim();
+        if (est === 'Descartada') {
+            const mot = nc.motivo_descarte || 'Fuera de registro contable';
+            document.getElementById('local-nc-motivo-actual').innerHTML = `Estado actual: <strong>Descartada (Fuera de registro)</strong><br>Motivo: ${escapeHtml(mot)}`;
+            if (bDesc) bDesc.style.display = 'block';
+        } else if ((est === 'Parcial' || est === 'Aplicada') && Number(nc.monto_aplicado || 0) > 0) {
+            const apps = Array.isArray(nc.nc_aplicaciones_facturas) ? nc.nc_aplicaciones_facturas : [];
+            const refs = apps.length > 0 ? apps.map(a => `FC ${escapeHtml(a.comprobante || a.factura_id)}`).join(', ') : 'una factura pagada';
+            document.getElementById('local-nc-bloqueada-msg').innerHTML = `Esta NC ya tiene ${formatCurrency(nc.monto_aplicado)} aplicados a ${refs}. Primero deshacé el pago de esa(s) factura(s) para descartarla.`;
+            if (bBloq) bBloq.style.display = 'block';
+        } else {
+            document.getElementById('local-nc-discard-motivo').value = 'Error técnico';
+            document.getElementById('local-nc-discard-detalle').value = '';
+            if (fDesc) fDesc.style.display = 'block';
+        }
+        modal.style.display = 'flex';
+    };
+
+    window.closeModalLocalGestionNC = function () {
+        const modal = document.getElementById('modal-local-gestion-nc');
+        if (modal) modal.style.display = 'none';
+        currentLocalNcId = null;
+    };
+
+    window.handleConfirmLocalDescartarNC = async function (e) {
+        e.preventDefault();
+        const id = document.getElementById('local-nc-id').value;
+        const mBase = document.getElementById('local-nc-discard-motivo').value || 'Error técnico';
+        const det = (document.getElementById('local-nc-discard-detalle').value || '').trim();
+        const motivo = det ? `${mBase}: ${det}` : mBase;
+        try {
+            const res = await fetch(`/api/arca_compras/${id}/descartar_nc`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ motivo })
+            });
+            const data = await res.json();
+            if (data.success) {
+                showToast(data.message || 'Nota de Crédito descartada');
+                closeModalLocalGestionNC();
+                fetchArcaCompras();
+            } else {
+                showToast(data.message || 'No se pudo descartar', 'error');
+            }
+        } catch (err) {
+            showToast('Error al descartar la NC', 'error');
+        }
+    };
+
+    window.handleConfirmLocalRestaurarNC = async function () {
+        if (!currentLocalNcId) return;
+        await window.restaurarLocalNc(currentLocalNcId);
+        closeModalLocalGestionNC();
+    };
+
+    window.restaurarLocalNc = async function (id) {
+        try {
+            const res = await fetch(`/api/arca_compras/${id}/restaurar_nc`, { method: 'POST' });
+            const data = await res.json();
+            if (data.success) {
+                showToast(data.message || 'Nota de Crédito restaurada al stock');
+                fetchArcaCompras();
+            } else {
+                showToast(data.message || 'No se pudo restaurar', 'error');
+            }
+        } catch (err) {
+            showToast('Error al restaurar la NC', 'error');
+        }
     };
 
     window.marcarArcaRecibida = async function (id) {

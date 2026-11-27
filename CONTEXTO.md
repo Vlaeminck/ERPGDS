@@ -32,8 +32,8 @@ Este documento sirve como **Guía Completa de Contexto Técnico** para desarroll
    - Acceso seguro mediante PIN configurable (`STAKEHOLDER_PIN = '2203'`).
    - **Sincronización Automática con Firebase al Ingresar**: Al entrar al portal, se ejecuta una sincronización de deltas liviana en segundo plano contra el documento testigo, sin descargar colecciones completas ni requerir pulsar el botón manual.
    - **Modo Privacidad**: Opción de ocultar montos y totales con asteriscos (`$ ***.***`) para visualización discreta en público.
-   - Consulta y control de compras ARCA, estado de pagos y asignación obligatoria de categoría de pago (*Pinamar, Leloir, Socios*) y método (*Galicia, Mercado Pago, Efectivo, Tarjeta crédito*).
-   - Dashboard analítico con evolución mensual, métodos de pago, top proveedores y distribución por rubros.
+   - Consulta y control de compras ARCA, estado de pagos, asignación obligatoria de categoría de pago (*Pinamar, Leloir, Socios*) y soporte de **pagos múltiples** (*Galicia, Mercado Pago, Efectivo, Tarjeta crédito, Nota de Crédito*).
+   - Dashboard analítico con consolidación general de gastos (Bruto − NC + Pagos No Registrados), evolución mensual, métodos de pago (incluyendo NC aplicadas), top proveedores, mapa de calor y distribución por rubros.
 8. **Gestor de Categorías & Subcategorías de Gastos (Rubros)**:
    - Árbol jerárquico de categorías y subcategorías (ej: *Carnes > Vacuno, Limpieza > Químicos*).
    - Sincronización bidireccional automática con Firestore (`categorias_gastos`).
@@ -52,6 +52,12 @@ Este documento sirve como **Guía Completa de Contexto Técnico** para desarroll
     - **Persistencia de Marcas de Tiempo**: Guarda marcas `last_pull_{table}` en SQLite (`configuraciones`), evitando lecturas redundantes tras reinicios.
     - **Ahorro de Cuota**: Eliminación de reconciliaciones ciegas periódicas que causaban picos de lecturas masivas.
     - **Protección de Concurrencia**: Semáforo global `_sync_lock` (Lock), transacciones atómicas por tabla sobre la misma conexión abierta (prevención total de self-locks), `busy_timeout` a 60s en SQLite y un solo proceso maestro (`--workers=1`) en entornos Cloud.
+13. **Stock de Notas de Crédito por Proveedor, Pagos Múltiples y Descarte Contable** (`db_manager.py`, `app.py`, `app_cloud.py`):
+    - **Acumulación en Stock por Proveedor (CUIT)**: Las Notas de Crédito recibidas se agrupan automáticamente como stock disponible en todos los períodos exclusivamente para el mismo proveedor que las emitió (emparejado por CUIT normalizado, consumo FIFO de la más antigua a la más reciente).
+    - **Pagos Múltiples (Split Payments)**: Al registrar el pago de una factura (en Portal Stakeholders y ERP Desktop), se pueden combinar múltiples métodos de pago (ej: `Nota de Crédito` + `Tarjeta crédito`, o cubrir el 100% con NC) con validación de cuadre exacto y tope estricto contra el stock disponible de ese proveedor.
+    - **Ciclo de Vida de una NC**: `Pendiente` (*Stock NC* disponible) → `Parcial` (consumida parcialmente con saldo remanente para futuras facturas del mismo proveedor) → **`Aplicada`** (saldo agotado). Al deshacer el pago de una factura, el saldo consumido se restituye automáticamente a cada NC original; además se impide deshacer o descartar directamente una NC que esté aplicada a una factura pagada.
+    - **Descarte Fuera del Registro Contable (`Descartada`)**: Al hacer clic en el botón `Disp: $ ...` de cualquier NC no aplicada, puede descartarse con motivo (`Error técnico`, `Error de tipeo`, `Se omite su uso en todos los períodos`, `Otro motivo` + detalle). Las NC en estado `Descartada` se excluyen completamente de todos los cálculos contables, KPIs, stock de NC, Cuentas por Pagar, Dashboard, Evolución Mensual y Ranking en todos los períodos, se conservan en SQLite para impedir su re-importación en futuras descargas de ARCA CSV y pueden restaurarse al stock en cualquier momento.
+    - **Métricas Contables Exactas y Compatibilidad Histórica**: `Pendiente de Pago` suma únicamente facturas impagas (excluyendo NC), `Total Pagado` refleja el desembolso real neto (excluyendo el monto cubierto por NC y manteniendo compatibilidad con NC históricas en estado `Pagado`).
 
 ---
 
@@ -115,7 +121,7 @@ ERPGDS/
 
 ## 🗄️ 4. Esquema Completo de Base de Datos (`control_interno.db`)
 
-La base de datos contiene **14 tablas relacionales**:
+La base de datos contiene **15 tablas relacionales**:
 
 1. **`recaudacion_diaria`**:
    - `id`, `fecha` (TEXT UNIQUE), `dia_nombre`, `efectivo_cub`, `cubiertos` (INTEGER), `nave_real`, `nave_maxi`, `diff_nave`, `efectivo_real`, `efectivo_maxi`, `diff_efectivo`, `py_real`, `py_maxi`, `diff_py`, `mp_real`, `mp_maxi`, `diff_mp`, `banco_real`, `banco_maxi`, `diff_banco`, `total_diario`, `diferencia_total`, `proyeccion_recaudacion`, `comentario`, `diff_proyeccion`, `lotes_json`, `es_feriado`, `uuid`, `updated_at`, `sync_status`.
@@ -130,19 +136,19 @@ La base de datos contiene **14 tablas relacionales**:
 6. **`gastos_fijos`**:
    - `id`, `concepto`, `monto_mensual`, `mes`, `uuid`, `updated_at`, `sync_status`.
 7. **`arca_compras_csv`**:
-   - `id`, `fecha_emision`, `punto_venta`, `nro_doc_emisor`, `denominacion_emisor`, `total_iva`, `imp_total`, `mes`, `estado`, `factura_recibida`, `metodo_pago`, `fecha_pago`, `cae`, `nro_comprobante`, `tipo_comprobante`, `es_retroactiva`, `fecha_importacion`, `categoria_pago`, `uuid`, `updated_at`, `sync_status`.
+   - `id`, `fecha_emision`, `punto_venta`, `nro_doc_emisor`, `denominacion_emisor`, `total_iva`, `imp_total`, `mes`, `estado` (`'Pendiente'`, `'Pagado'`, `'Parcial'`, `'Aplicada'`, `'Descartada'`), `factura_recibida`, `metodo_pago`, `fecha_pago`, `cae`, `nro_comprobante`, `tipo_comprobante`, `es_retroactiva`, `fecha_importacion`, `categoria_pago`, `pagos_detalle_json` (JSON de pagos múltiples en facturas o historial de facturas cubiertas en NC), `monto_aplicado` (saldo ya consumido de una NC), `nc_monto_aplicado` (monto de una factura cubierto con stock de NC), `motivo_descarte` (motivo registrado al descartar una NC fuera del registro contable), `uuid`, `updated_at`, `sync_status`.
 8. **`arca_compras_snapshots`**:
    - `id`, `timestamp`, `origen`, `total_compras_pre`, `max_fechas_mes_json`, `max_fechas_proveedor_json`.
 9. **`proveedores_cuentas_pagar`**:
    - `id`, `proveedor_nombre`, `factura_numero`, `fecha`, `monto_total`, `estado`, `monto_pagado`, `fecha_pago`, `medio_pago`, `categoria_pago`, `uuid`, `updated_at`, `sync_status`.
 10. **`proveedores`**:
-    - `id`, `nombre` (TEXT UNIQUE), `cuit`, `categoria`, `keywords`, `detalles`, `alias`, `subcategoria`, `is_deleted`, `uuid`, `updated_at`, `sync_status`.
+    - `id`, `nombre` (TEXT UNIQUE), `cuit`, `categoria`, `keywords`, `detalles`, `alias`, `subcategoria`, `is_deleted`, `uuid`, `updated_at`, `categoria_updated_at`, `sync_status`.
 11. **`facturas_procesadas`**:
     - `id`, `year`, `month`, `supplier`, `filename`, `filepath`, `total`, `cuit`, `cae`, `fecha`, `fecha_procesado`, `arca_match`, `arca_id`, `match_date`, `match_metodo`, `uuid`, `updated_at`, `sync_status`.
 12. **`retiros_recaudacion`**:
     - `id`, `fecha`, `monto`, `medio_pago` ('Efectivo', 'MercadoPago', 'Banco'), `motivo`, `responsable`, `comentario`, `origen`, `uuid`, `updated_at`, `sync_status`.
 13. **`categorias_gastos`**:
-    - `id`, `nombre` (TEXT NOT NULL), `padre_id` (INTEGER, para subcategorías), `icono`, `color`, `uuid` (UNIQUE), `updated_at`, `sync_status`.
+    - `id`, `nombre` (TEXT NOT NULL), `padre_id` (INTEGER, para subcategorías), `padre_nombre` (TEXT, referencia portable entre entornos), `icono`, `color`, `uuid` (UNIQUE), `updated_at`, `sync_status`.
 14. **`pagos_no_registrados`**:
     - `id`, `fecha`, `proveedor`, `monto`, `motivo`, `categoria`, `metodo_pago`, `uuid` (UNIQUE), `updated_at`, `sync_status`. Gastos directos o pagos a proveedores en negro / fuera de ARCA que suman al costo total del período.
 15. **`configuraciones`**:
@@ -169,7 +175,7 @@ La base de datos contiene **14 tablas relacionales**:
 - `POST /api/proveedores/<id>/categoria`: Actualiza exclusivamente categoría y subcategoría.
 
 ### 📊 Dashboard & Métricas Cloud
-- `GET /api/dashboard/stats?mes=YYYY-MM`: Retorna métricas de compras, evolución mensual, distribución por métodos de pago y desglose por rubro para Stakeholders.
+- `GET /api/dashboard/stats?mes=YYYY-MM`: Retorna métricas de compras (excluyendo NC en estado `Descartada`), evolución mensual, distribución por métodos de pago (con soporte de pagos múltiples y `Nota de Crédito`), conteo de `notas_credito`, top proveedores, mapa de calor y desglose por rubro para Stakeholders.
 - `GET /api/dashboard/empresa?mes=YYYY-MM`: Resumen financiero integral (ingresos, egresos, rentabilidad neta, cubiertos).
 - `GET /api/meses_disponibles`: Lista los meses con actividad registrada en el sistema.
 
@@ -178,14 +184,17 @@ La base de datos contiene **14 tablas relacionales**:
 - `POST /api/firebase/sync_now`: Ejecuta un ciclo inmediato de push y pull basado en el documento testigo (consumo mínimo).
 - `POST /api/firebase/full_resync`: Reconciliación completa forzada contra Firestore (uso manual exclusivo para resolución de inconsistencias o mantenimiento).
 
-### 🧾 Compras ARCA & Cuentas por Pagar
-- `GET /api/arca_compras?mes=YYYY-MM`: Lista de compras ARCA para el período (incluye `total_bruto`, `total_nc`, `total_neto`, `total_no_registrados` y `total_consolidado`).
-- `POST /api/arca_compras/<id>/marcar_pago`: Registra pago asignando categoría obligatoria (*Pinamar, Leloir, Socios*) y método.
-- `POST /api/arca_compras/<id>/desmarcar_pago`: Revierte el pago de un comprobante.
-- `POST /api/arca_compras/<id>/toggle_recibida`: Alterna el estado de factura física recibida.
+### 🧾 Compras ARCA, Stock de Notas de Crédito & Cuentas por Pagar
+- `GET /api/arca_compras?mes=YYYY-MM`: Lista de compras ARCA para el período enriquecida con `saldo_disponible`, `pagos_detalle`, `proveedor_nc_stock` y `nc_stock_por_proveedor`. El `resumen` incluye `total_bruto`, `total_nc`, `total_neto`, `total_no_registrados`, `total_consolidado`, `pendientes_total` (facturas reales impagas), `pagados_total` (desembolso neto), `pagados_con_nc`, `notas_credito`, `nc_aplicadas`, `nc_parciales`, `nc_disponibles`, `nc_descartadas` y `pagos_por_metodo` (incluyendo `Nota de Crédito`). Excluye NC `Descartada` de todos los totales.
+- `GET /api/arca_compras/<id>/nc_disponibles`: Consulta el stock acumulado de Notas de Crédito disponibles (en todos los períodos, orden FIFO) exclusivamente del mismo proveedor de la factura `<id>`.
+- `POST /api/arca_compras/<id>/marcar_pago`: Registra pago simple o **múltiple** (`pagos: [{metodo, monto}, ...]`), asignando categoría obligatoria en Cloud (*Pinamar, Leloir, Socios*). Si incluye `Nota de Crédito`, descuenta FIFO del stock del mismo proveedor y actualiza las NC a `Parcial` o `Aplicada`.
+- `POST /api/arca_compras/<id>/desmarcar_pago`: Revierte el pago de una factura y restaura automáticamente el saldo consumido en las Notas de Crédito vinculadas (impide deshacer huérfanamente una NC aplicada).
+- `POST /api/arca_compras/<id>/descartar_nc`: Marca una Nota de Crédito no aplicada como `Descartada` (fuera del registro contable en todos los períodos) guardando `motivo_descarte` y sincronizando con Firebase.
+- `POST /api/arca_compras/<id>/restaurar_nc`: Restaura una Nota de Crédito `Descartada` devolviéndola al stock disponible (`Pendiente`).
+- `POST /api/arca_compras/<id>/marcar_recibida`: Marca una factura física como recibida.
 - `GET /api/arca_compras/export_excel?mes=YYYY-MM`: Exportación a formato Excel `.xlsx`.
 - `POST /api/arca_compras/import_excel`: Importación masiva desde archivo Excel.
-- `GET /api/cuentas_por_pagar?mes=YYYY-MM`: Reporte de saldos adeudados por proveedor.
+- `GET /api/cuentas_por_pagar?mes=YYYY-MM`: Reporte de saldos adeudados por proveedor (excluyendo NC `Descartada`).
 - `POST /api/cuentas_por_pagar/registrar_pago`: Pago de saldo en cuenta corriente.
 
 ### 💵 Pagos No Registrados (Gastos fuera de ARCA)

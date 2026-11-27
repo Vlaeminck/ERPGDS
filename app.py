@@ -45,10 +45,11 @@ def api_firebase_sync_now():
 
 @app.route('/api/firebase/full_resync', methods=['POST', 'GET'])
 def api_firebase_full_resync():
+    cleanup_res = firebase_sync.cleanup_firestore_duplicates()
     reconciled = firebase_sync.reconcile_with_firestore()
     firebase_sync.pull_remote_changes(force_full=True)
     firebase_sync.push_local_changes()
-    return jsonify({"success": True, "reconciled": reconciled, "status": firebase_sync.get_sync_status()})
+    return jsonify({"success": True, "reconciled": reconciled, "cleanup": cleanup_res, "status": firebase_sync.get_sync_status()})
 
 app.config['UPLOAD_FOLDER'] = config.CSV_ARCA_FOLDER
 app.config['MAX_CONTENT_LENGTH'] = 16 * 1024 * 1024 # 16 MB max
@@ -107,18 +108,26 @@ def get_suppliers():
     import json
     conn = db_manager.get_connection()
     cursor = conn.cursor()
-    cursor.execute("SELECT nombre, cuit, categoria, keywords, detalles FROM proveedores ORDER BY nombre ASC")
-    rows = cursor.fetchall()
-    conn.close()
+    try:
+        cursor.execute("SELECT id, nombre, cuit, categoria, subcategoria, alias, keywords, detalles FROM proveedores WHERE is_deleted = 0 ORDER BY nombre ASC")
+        rows = cursor.fetchall()
+    finally:
+        conn.close()
 
     suppliers = []
     for r in rows:
         kw = json.loads(r['keywords']) if r['keywords'] else []
         det = json.loads(r['detalles']) if r['detalles'] else {}
+        cat_val = r['categoria'] or 'General'
         suppliers.append({
+            "id": r['id'],
             "name": r['nombre'],
+            "nombre": r['nombre'],
             "cuit": r['cuit'] or '',
-            "category": r['categoria'] or 'General',
+            "category": cat_val,
+            "categoria": cat_val,
+            "subcategoria": r['subcategoria'] or '',
+            "alias": r['alias'] or '',
             "keywords": kw,
             "regex": det.get("invoice_regex", r"(\d{4,5}\s*-\s*\d{8})")
         })
@@ -1235,26 +1244,39 @@ def api_cuentas_por_pagar():
         conn.commit()
         
     mes = request.args.get('mes')
+    SQL_IS_NC = db_manager.SQL_IS_NC
     if mes and mes != 'all':
         cursor.execute("SELECT * FROM proveedores_cuentas_pagar WHERE fecha LIKE ? ORDER BY id DESC", (f"{mes}%",))
         raw_rows = [dict(r) for r in cursor.fetchall()]
         
-        SQL_IS_NC = "(tipo_comprobante IN ('3','8','13','53','03','08','013','053','112','113','114') OR LOWER(tipo_comprobante) LIKE '%credito%' OR LOWER(tipo_comprobante) LIKE '%nota%cr%' OR LOWER(tipo_comprobante) = 'nc')"
-        cursor.execute(f"SELECT SUM(CASE WHEN {SQL_IS_NC} THEN -imp_total ELSE imp_total END) FROM arca_compras_csv WHERE mes = ?", (mes,))
+        cursor.execute(f"SELECT SUM(CASE WHEN {SQL_IS_NC} THEN -imp_total ELSE imp_total END) FROM arca_compras_csv WHERE mes = ? AND estado != 'Descartada'", (mes,))
         tot_fact = cursor.fetchone()[0] or 0
-        cursor.execute(f"SELECT SUM(CASE WHEN {SQL_IS_NC} THEN -imp_total ELSE imp_total END) FROM arca_compras_csv WHERE mes = ? AND estado = 'Pagado'", (mes,))
+        cursor.execute(f"""
+            SELECT SUM(CASE
+                WHEN NOT {SQL_IS_NC} AND estado = 'Pagado' THEN (imp_total - COALESCE(nc_monto_aplicado, 0))
+                WHEN {SQL_IS_NC} AND estado = 'Pagado' THEN -imp_total
+                ELSE 0 END)
+            FROM arca_compras_csv WHERE mes = ? AND estado != 'Descartada'
+        """, (mes,))
         tot_pag = cursor.fetchone()[0] or 0
+        cursor.execute(f"SELECT SUM(imp_total) FROM arca_compras_csv WHERE mes = ? AND estado NOT IN ('Pagado', 'Descartada') AND NOT {SQL_IS_NC}", (mes,))
+        pendiente = cursor.fetchone()[0] or 0
     else:
         cursor.execute("SELECT * FROM proveedores_cuentas_pagar ORDER BY id DESC")
         raw_rows = [dict(r) for r in cursor.fetchall()]
         
-        SQL_IS_NC = "(tipo_comprobante IN ('3','8','13','53','03','08','013','053','112','113','114') OR LOWER(tipo_comprobante) LIKE '%credito%' OR LOWER(tipo_comprobante) LIKE '%nota%cr%' OR LOWER(tipo_comprobante) = 'nc')"
-        cursor.execute(f"SELECT SUM(CASE WHEN {SQL_IS_NC} THEN -imp_total ELSE imp_total END) FROM arca_compras_csv")
+        cursor.execute(f"SELECT SUM(CASE WHEN {SQL_IS_NC} THEN -imp_total ELSE imp_total END) FROM arca_compras_csv WHERE estado != 'Descartada'")
         tot_fact = cursor.fetchone()[0] or 0
-        cursor.execute(f"SELECT SUM(CASE WHEN {SQL_IS_NC} THEN -imp_total ELSE imp_total END) FROM arca_compras_csv WHERE estado = 'Pagado'")
+        cursor.execute(f"""
+            SELECT SUM(CASE
+                WHEN NOT {SQL_IS_NC} AND estado = 'Pagado' THEN (imp_total - COALESCE(nc_monto_aplicado, 0))
+                WHEN {SQL_IS_NC} AND estado = 'Pagado' THEN -imp_total
+                ELSE 0 END)
+            FROM arca_compras_csv WHERE estado != 'Descartada'
+        """)
         tot_pag = cursor.fetchone()[0] or 0
-        
-    pendiente = tot_fact - tot_pag
+        cursor.execute(f"SELECT SUM(imp_total) FROM arca_compras_csv WHERE estado NOT IN ('Pagado', 'Descartada') AND NOT {SQL_IS_NC}")
+        pendiente = cursor.fetchone()[0] or 0
 
     # 2. Agrupar por Proveedor (Razón Social) para desglose interactivo acumulado
     from collections import defaultdict
@@ -1446,14 +1468,16 @@ def api_dashboard_empresa():
 
     # EGRESOS
     cursor.execute(f"SELECT SUM(monto_mensual) FROM gastos_fijos {filter_gf}", param_gf)
-    SQL_IS_NC = "(tipo_comprobante IN ('3','8','13','53','03','08','013','053','112','113','114') OR LOWER(tipo_comprobante) LIKE '%credito%' OR LOWER(tipo_comprobante) LIKE '%nota%cr%' OR LOWER(tipo_comprobante) = 'nc')"
-    cursor.execute(f"SELECT SUM(CASE WHEN {SQL_IS_NC} THEN -imp_total ELSE imp_total END) FROM arca_compras_csv {filter_arca}", param_arca)
+    egreso_fijos = cursor.fetchone()[0] or 0
+    SQL_IS_NC = db_manager.SQL_IS_NC
+    arca_active_where = f"{filter_arca} AND estado != 'Descartada'" if filter_arca else "WHERE estado != 'Descartada'"
+    cursor.execute(f"SELECT SUM(CASE WHEN {SQL_IS_NC} THEN -imp_total ELSE imp_total END) FROM arca_compras_csv {arca_active_where}", param_arca)
     egreso_arca = cursor.fetchone()[0] or 0
     
     if filter_arca:
-        cursor.execute(f"SELECT SUM(CASE WHEN {SQL_IS_NC} THEN -imp_total ELSE imp_total END) FROM arca_compras_csv WHERE mes = ? AND estado != 'Pagado'", (mes,))
+        cursor.execute(f"SELECT SUM(imp_total) FROM arca_compras_csv WHERE mes = ? AND estado NOT IN ('Pagado', 'Descartada') AND NOT {SQL_IS_NC}", (mes,))
     else:
-        cursor.execute(f"SELECT SUM(CASE WHEN {SQL_IS_NC} THEN -imp_total ELSE imp_total END) FROM arca_compras_csv WHERE estado != 'Pagado'")
+        cursor.execute(f"SELECT SUM(imp_total) FROM arca_compras_csv WHERE estado NOT IN ('Pagado', 'Descartada') AND NOT {SQL_IS_NC}")
     pendiente_proveedores = cursor.fetchone()[0] or 0
     
     cursor.execute(f"SELECT SUM(monto_retirado) FROM caja_chica_movimientos {filter_caja}", param_caja)
@@ -1789,110 +1813,53 @@ def api_arca_compras():
     conn = db_manager.get_connection()
     cursor = conn.cursor()
     mes = request.args.get('mes')
-    
-    if mes and mes != 'all':
-        cursor.execute("SELECT * FROM arca_compras_csv WHERE mes = ? ORDER BY fecha_emision DESC", (mes,))
+    try:
+        if mes and mes != 'all':
+            cursor.execute("SELECT * FROM arca_compras_csv WHERE mes = ? ORDER BY fecha_emision DESC", (mes,))
+        else:
+            cursor.execute("SELECT * FROM arca_compras_csv ORDER BY fecha_emision DESC")
         rows = [dict(r) for r in cursor.fetchall()]
-        cursor.execute("SELECT SUM(imp_total), SUM(total_iva) FROM arca_compras_csv WHERE mes = ?", (mes,))
-    else:
-        cursor.execute("SELECT * FROM arca_compras_csv ORDER BY fecha_emision DESC")
-        rows = [dict(r) for r in cursor.fetchall()]
-        cursor.execute("SELECT SUM(imp_total), SUM(total_iva) FROM arca_compras_csv")
-    
-    tot_imp, tot_iva = cursor.fetchone()
-    tot_imp = tot_imp or 0
-    tot_iva = tot_iva or 0
-    
-    AFIP_NC_CODES = {'3', '8', '13', '53', '03', '08', '013', '053', '112', '113', '114'}
-    def _is_nc(tipo):
-        t = str(tipo or '').strip().lower()
-        return t in AFIP_NC_CODES or ('nota' in t and ('cr' in t or 'credito' in t)) or t == 'nc'
 
-    for r in rows:
-        r['is_nc'] = _is_nc(r.get('tipo_comprobante'))
+        enriched = db_manager.enrich_and_summarize_arca_rows(conn, rows, mes=mes)
+        alias_map = db_manager.get_suppliers_alias_map()
+    finally:
+        conn.close()
 
-    # Totales Neto, Bruto y Notas de Crédito
-    total_bruto = sum(float(r.get('imp_total') or 0) for r in rows if not r.get('is_nc'))
-    total_nc = sum(float(r.get('imp_total') or 0) for r in rows if r.get('is_nc'))
-    total_neto = total_bruto - total_nc
-
-    total_iva_bruto = sum(float(r.get('total_iva') or 0) for r in rows if not r.get('is_nc'))
-    total_iva_nc = sum(float(r.get('total_iva') or 0) for r in rows if r.get('is_nc'))
-    total_iva_neto = total_iva_bruto - total_iva_nc
-
-    # Contar pendientes, pagados, retroactivas y notas de crédito (netos de NC)
-    pendientes = sum(1 for r in rows if r.get('estado') == 'Pendiente')
-    pagados_count = sum(1 for r in rows if r.get('estado') == 'Pagado')
-    
-    pagados_bruto = sum(float(r.get('imp_total') or 0) for r in rows if r.get('estado') == 'Pagado' and not r.get('is_nc'))
-    pagados_nc = sum(float(r.get('imp_total') or 0) for r in rows if r.get('estado') == 'Pagado' and r.get('is_nc'))
-    pagados_total = pagados_bruto - pagados_nc
-
-    pendientes_bruto = sum(float(r.get('imp_total') or 0) for r in rows if r.get('estado') != 'Pagado' and not r.get('is_nc'))
-    pendientes_nc = sum(float(r.get('imp_total') or 0) for r in rows if r.get('estado') != 'Pagado' and r.get('is_nc'))
-    pendientes_total = pendientes_bruto - pendientes_nc
-
-    retroactivas_count = sum(1 for r in rows if r.get('es_retroactiva') == 1)
-    nc_count = sum(1 for r in rows if r.get('is_nc'))
-
-    # Métricas por método de pago para stakeholders
-    pagos_por_metodo = {
-        "Efectivo": sum(float(r.get('imp_total') or 0) * (-1 if r.get('is_nc') else 1) for r in rows if r.get('estado') == 'Pagado' and 'Efectivo' in str(r.get('metodo_pago', ''))),
-        "Galicia": sum(float(r.get('imp_total') or 0) * (-1 if r.get('is_nc') else 1) for r in rows if r.get('estado') == 'Pagado' and 'Galicia' in str(r.get('metodo_pago', ''))),
-        "Mercado Pago": sum(float(r.get('imp_total') or 0) * (-1 if r.get('is_nc') else 1) for r in rows if r.get('estado') == 'Pagado' and 'Mercado' in str(r.get('metodo_pago', ''))),
-        "Tarjeta crédito": sum(float(r.get('imp_total') or 0) * (-1 if r.get('is_nc') else 1) for r in rows if r.get('estado') == 'Pagado' and 'Tarjeta' in str(r.get('metodo_pago', '')))
-    }
-
-    # Métricas por categoría de pago
-    pagos_por_categoria = {
-        "Pinamar": sum(float(r.get('imp_total') or 0) * (-1 if r.get('is_nc') else 1) for r in rows if r.get('estado') == 'Pagado' and r.get('categoria_pago') == 'Pinamar'),
-        "Leloir": sum(float(r.get('imp_total') or 0) * (-1 if r.get('is_nc') else 1) for r in rows if r.get('estado') == 'Pagado' and r.get('categoria_pago') == 'Leloir'),
-        "Socios": sum(float(r.get('imp_total') or 0) * (-1 if r.get('is_nc') else 1) for r in rows if r.get('estado') == 'Pagado' and r.get('categoria_pago') == 'Socios'),
-        "Sin Categorizar": sum(float(r.get('imp_total') or 0) * (-1 if r.get('is_nc') else 1) for r in rows if r.get('estado') == 'Pagado' and not r.get('categoria_pago'))
-    }
-
-    # Totales de Pagos No Registrados (Gastos no facturados)
-    if mes and mes != 'all':
-        cursor.execute("SELECT SUM(monto), COUNT(*) FROM pagos_no_registrados WHERE fecha LIKE ?", (f"{mes}%",))
-    else:
-        cursor.execute("SELECT SUM(monto), COUNT(*) FROM pagos_no_registrados")
-    pnr_row = cursor.fetchone()
-    total_no_registrados = float(pnr_row[0] or 0) if pnr_row else 0.0
-    cantidad_no_registrados = int(pnr_row[1] or 0) if pnr_row else 0
-    total_consolidado = total_neto + total_no_registrados
-
-    alias_map = db_manager.get_suppliers_alias_map()
-    conn.close()
     return jsonify({
         "compras": rows,
         "alias_map": alias_map,
-        "resumen": {
-            "total_compras": len(rows),
-            "total_importe": round(total_neto, 2),
-            "total_neto": round(total_neto, 2),
-            "total_bruto": round(total_bruto, 2),
-            "total_nc": round(total_nc, 2),
-            "total_no_registrados": round(total_no_registrados, 2),
-            "cantidad_no_registrados": cantidad_no_registrados,
-            "total_consolidado": round(total_consolidado, 2),
-            "total_iva": round(total_iva_neto, 2),
-            "total_iva_neto": round(total_iva_neto, 2),
-            "total_iva_bruto": round(total_iva_bruto, 2),
-            "total_iva_nc": round(total_iva_nc, 2),
-            "pendientes": pendientes,
-            "pendientes_total": round(pendientes_total, 2),
-            "pendientes_bruto": round(pendientes_bruto, 2),
-            "pendientes_nc": round(pendientes_nc, 2),
-            "pagados": pagados_count,
-            "pagados_total": round(pagados_total, 2),
-            "pagados_bruto": round(pagados_bruto, 2),
-            "pagados_nc": round(pagados_nc, 2),
-            "retroactivas": retroactivas_count,
-            "notas_credito": nc_count,
-            "pagos_por_metodo": pagos_por_metodo,
-            "pagos_por_categoria": pagos_por_categoria
-        }
+        "resumen": enriched["resumen"],
+        "nc_stock_por_proveedor": enriched["nc_stock_por_proveedor"]
     })
+
+
+@app.route('/api/arca_compras/<int:item_id>/nc_disponibles', methods=['GET'])
+def api_arca_nc_disponibles(item_id):
+    conn = db_manager.get_connection()
+    cursor = conn.cursor()
+    try:
+        cursor.execute("SELECT * FROM arca_compras_csv WHERE id = ?", (item_id,))
+        row = cursor.fetchone()
+        if not row:
+            return jsonify({"success": False, "message": "Comprobante no encontrado"}), 404
+        inv = dict(row)
+        total_disp, ncs = db_manager.get_available_ncs_for_provider(
+            conn, inv.get('nro_doc_emisor'), inv.get('denominacion_emisor')
+        )
+        return jsonify({
+            "success": True,
+            "factura_id": inv['id'],
+            "denominacion_emisor": inv.get('denominacion_emisor') or '',
+            "nro_doc_emisor": inv.get('nro_doc_emisor') or '',
+            "comprobante": db_manager.format_comprobante_label(inv.get('punto_venta'), inv.get('nro_comprobante')),
+            "imp_total": round(float(inv.get('imp_total') or 0), 2),
+            "is_nc": db_manager.is_nc_comprobante(inv.get('tipo_comprobante')),
+            "total_disponible": total_disp,
+            "cantidad_ncs": len(ncs),
+            "ncs": ncs
+        })
+    finally:
+        conn.close()
 
 # ==========================================
 # RUTAS PAGOS NO REGISTRADOS (Gastos Fuera de ARCA)
@@ -1982,83 +1949,65 @@ def api_update_pago_no_registrado(item_id):
 
 @app.route('/api/arca_compras/<int:item_id>/marcar_pago', methods=['POST'])
 def api_arca_marcar_pago(item_id):
-    conn = db_manager.get_connection()
-    cursor = conn.cursor()
     data = request.json or {}
-    metodo = data.get('metodo_pago', '')  # 'Efectivo/Caja Chica', 'Banco/Transferencia', 'MercadoPago/Digital'
+    pagos = data.get('pagos')
+    metodo = str(data.get('metodo_pago', '')).strip()
+    categoria_pago = str(data.get('categoria_pago', '')).strip()
     fecha_pago = data.get('fecha_pago', datetime.now().strftime('%Y-%m-%d'))
-    now_iso = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
-    
-    cursor.execute("SELECT * FROM arca_compras_csv WHERE id=?", (item_id,))
-    arca_row = cursor.fetchone()
-    
-    cursor.execute(
-        "UPDATE arca_compras_csv SET estado='Pagado', metodo_pago=?, fecha_pago=?, updated_at=?, sync_status=0 WHERE id=?",
-        (metodo, fecha_pago, now_iso, item_id)
+
+    result = db_manager.registrar_pago_arca(
+        item_id,
+        pagos_input=pagos,
+        metodo_pago=metodo,
+        categoria_pago=categoria_pago,
+        fecha_pago=fecha_pago,
+        require_categoria=False
     )
-    
-    # Sincronizar pago con Cuentas por Pagar (Archivos procesados)
-    if arca_row:
-        import re
-        pv_str = str(arca_row['punto_venta']).strip()
-        nro_str = str(arca_row['nro_comprobante']).strip()
-        pv = int(pv_str) if pv_str.isdigit() else 0
-        nro = int(nro_str) if nro_str.isdigit() else 0
-        if pv > 0 and nro > 0:
-            cp_metodo = 'Caja Chica'
-            if 'Banco' in metodo: cp_metodo = 'Banco'
-            if 'MercadoPago' in metodo: cp_metodo = 'MercadoPago'
-            
-            cursor.execute("SELECT id, factura_numero FROM proveedores_cuentas_pagar")
-            for cp_row in cursor.fetchall():
-                cp_fn = str(cp_row['factura_numero'])
-                match = re.search(r'(\d+)\s*-\s*(\d+)', cp_fn)
-                if match and int(match.group(1)) == pv and int(match.group(2)) == nro:
-                    cursor.execute('''
-                        UPDATE proveedores_cuentas_pagar
-                        SET estado='Pagado', monto_pagado=monto_total, fecha_pago=?, medio_pago=?, updated_at=?, sync_status=0
-                        WHERE id=?
-                    ''', (fecha_pago, cp_metodo, now_iso, cp_row['id']))
-    conn.commit()
-    conn.close()
-    return jsonify({"success": True})
+    status_code = result.pop('status_code', 200)
+    if result.get('success'):
+        try:
+            firebase_sync.sync_cycle()
+        except Exception as e_sync:
+            print(f"[Sync] Error sync tras marcar_pago local: {e_sync}")
+    return jsonify(result), status_code
 
 
 @app.route('/api/arca_compras/<int:item_id>/desmarcar_pago', methods=['POST'])
 def api_arca_desmarcar_pago(item_id):
-    conn = db_manager.get_connection()
-    cursor = conn.cursor()
-    now_iso = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
-    cursor.execute("SELECT * FROM arca_compras_csv WHERE id=?", (item_id,))
-    arca_row = cursor.fetchone()
+    result = db_manager.desmarcar_pago_arca(item_id)
+    status_code = result.pop('status_code', 200)
+    if result.get('success'):
+        try:
+            firebase_sync.sync_cycle()
+        except Exception as e_sync:
+            print(f"[Sync] Error sync tras desmarcar_pago local: {e_sync}")
+    return jsonify(result), status_code
 
-    cursor.execute(
-        "UPDATE arca_compras_csv SET estado='Pendiente', metodo_pago='', fecha_pago='', updated_at=?, sync_status=0 WHERE id=?",
-        (now_iso, item_id)
-    )
-    
-    # Sincronizar desmarcar pago con Cuentas por Pagar
-    if arca_row:
-        import re
-        pv_str = str(arca_row['punto_venta']).strip()
-        nro_str = str(arca_row['nro_comprobante']).strip()
-        pv = int(pv_str) if pv_str.isdigit() else 0
-        nro = int(nro_str) if nro_str.isdigit() else 0
-        if pv > 0 and nro > 0:
-            cursor.execute("SELECT id, factura_numero FROM proveedores_cuentas_pagar")
-            for cp_row in cursor.fetchall():
-                cp_fn = str(cp_row['factura_numero'])
-                match = re.search(r'(\d+)\s*-\s*(\d+)', cp_fn)
-                if match and int(match.group(1)) == pv and int(match.group(2)) == nro:
-                    cursor.execute('''
-                        UPDATE proveedores_cuentas_pagar
-                        SET estado='Pendiente', monto_pagado=0, fecha_pago='', medio_pago='', updated_at=?, sync_status=0
-                        WHERE id=?
-                    ''', (now_iso, cp_row['id']))
-                    
-    conn.commit()
-    conn.close()
-    return jsonify({"success": True})
+
+@app.route('/api/arca_compras/<int:item_id>/descartar_nc', methods=['POST'])
+def api_arca_descartar_nc(item_id):
+    data = request.json or {}
+    motivo = str(data.get('motivo', '')).strip()
+    result = db_manager.descartar_nc_arca(item_id, motivo=motivo)
+    status_code = result.pop('status_code', 200)
+    if result.get('success'):
+        try:
+            firebase_sync.sync_cycle()
+        except Exception as e_sync:
+            print(f"[Sync] Error sync tras descartar_nc local: {e_sync}")
+    return jsonify(result), status_code
+
+
+@app.route('/api/arca_compras/<int:item_id>/restaurar_nc', methods=['POST'])
+def api_arca_restaurar_nc(item_id):
+    result = db_manager.restaurar_nc_arca(item_id)
+    status_code = result.pop('status_code', 200)
+    if result.get('success'):
+        try:
+            firebase_sync.sync_cycle()
+        except Exception as e_sync:
+            print(f"[Sync] Error sync tras restaurar_nc local: {e_sync}")
+    return jsonify(result), status_code
 
 
 @app.route('/api/arca_compras/<int:item_id>/marcar_recibida', methods=['POST'])
@@ -2553,7 +2502,7 @@ def api_arca_import_excel():
 
 @app.route('/api/test/marcar_mes_pagado', methods=['POST'])
 def api_test_marcar_mes_pagado():
-    data = request.json
+    data = request.json or {}
     mes = data.get('mes')
     if not mes:
         return jsonify({"success": False, "message": "Mes no proporcionado"})
@@ -2561,20 +2510,21 @@ def api_test_marcar_mes_pagado():
     conn = db_manager.get_connection()
     cursor = conn.cursor()
     now_iso = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
-    cursor.execute('''
-        UPDATE arca_compras_csv 
-        SET estado = 'Pagado', metodo_pago = 'M1', fecha_pago = date('now'), updated_at=?, sync_status=0
-        WHERE mes = ? AND estado != 'Pagado'
-    ''', (now_iso, mes))
+    try:
+        cursor.execute(f'''
+            UPDATE arca_compras_csv 
+            SET estado = 'Pagado', metodo_pago = 'Efectivo', fecha_pago = date('now'), updated_at=?, sync_status=0
+            WHERE mes = ? AND estado != 'Pagado' AND NOT {db_manager.SQL_IS_NC}
+        ''', (now_iso, mes))
+        actualizados = cursor.rowcount
+        conn.commit()
+    finally:
+        conn.close()
     
-    actualizados = cursor.rowcount
-    conn.commit()
-    conn.close()
-    
-    actualizados = cursor.rowcount
-    conn.commit()
-    conn.close()
-    
+    try:
+        firebase_sync.sync_cycle()
+    except Exception:
+        pass
     return jsonify({"success": True, "actualizados": actualizados})
 
 
@@ -2615,37 +2565,65 @@ def api_delete_categoria(cat_id):
 @app.route('/api/proveedores/<int:prov_id>/categoria', methods=['POST'])
 def api_update_proveedor_categoria(prov_id):
     data = request.json or {}
-    categoria = str(data.get('categoria', 'General')).strip()
-    subcategoria = str(data.get('subcategoria', '')).strip()
+    raw_cat = data.get('categoria')
+    categoria = str(raw_cat).strip() if raw_cat is not None else None
+    raw_sub = data.get('subcategoria')
+    subcategoria = str(raw_sub).strip() if raw_sub is not None else ''
+    allow_reset = bool(data.get('allow_reset_categoria', False))
 
-    db_manager.update_supplier_category(prov_id, categoria, subcategoria)
-    firebase_sync.sync_cycle()
-    return jsonify({"success": True, "message": "Categoría de proveedor actualizada exitosamente"})
+    updated = db_manager.update_supplier_category(
+        prov_id,
+        categoria,
+        subcategoria,
+        allow_reset_categoria=allow_reset
+    )
+    if not updated:
+        return jsonify({"success": False, "message": f"Proveedor #{prov_id} no encontrado"}), 404
+    try:
+        firebase_sync.sync_cycle()
+    except Exception as e_sync:
+        print(f"[Sync] Error sync tras actualizar categoría de proveedor: {e_sync}")
+    return jsonify({"success": True, "proveedor": updated, "message": "Categoría de proveedor actualizada exitosamente"})
 
 
 @app.route('/api/proveedores/alias', methods=['GET', 'POST'])
 def api_proveedores_alias():
     if request.method == 'POST':
         data = request.json or {}
+        prov_id = data.get('id')
         nombre = str(data.get('nombre', '')).strip()
-        alias = str(data.get('alias', '')).strip()
+        alias = data.get('alias')
         categoria = data.get('categoria')
         subcategoria = data.get('subcategoria')
-        
-        if not nombre:
-            return jsonify({"success": False, "message": "El nombre del proveedor es obligatorio"}), 400
-            
-        ok = db_manager.update_supplier_meta(
-            nombre, 
-            alias=alias, 
-            categoria=str(categoria).strip() if categoria is not None else None, 
-            subcategoria=str(subcategoria).strip() if subcategoria is not None else None
-        )
-        if not ok:
-            return jsonify({"success": False, "message": f"Proveedor '{nombre}' no encontrado"}), 404
+        allow_reset = bool(data.get('allow_reset_categoria', False))
 
-        firebase_sync.sync_cycle()
-        return jsonify({"success": True, "message": f"Datos guardados correctamente para {nombre}"})
+        target_ref = prov_id if (prov_id is not None and str(prov_id).strip().isdigit()) else nombre
+        if not target_ref:
+            return jsonify({"success": False, "message": "El identificador o nombre del proveedor es obligatorio"}), 400
+
+        updated = db_manager.update_supplier_meta(
+            target_ref,
+            alias=str(alias).strip() if alias is not None else None,
+            categoria=str(categoria).strip() if categoria is not None else None,
+            subcategoria=str(subcategoria).strip() if subcategoria is not None else None,
+            allow_reset_categoria=allow_reset
+        )
+        if not updated and nombre and target_ref != nombre:
+            updated = db_manager.update_supplier_meta(
+                nombre,
+                alias=str(alias).strip() if alias is not None else None,
+                categoria=str(categoria).strip() if categoria is not None else None,
+                subcategoria=str(subcategoria).strip() if subcategoria is not None else None,
+                allow_reset_categoria=allow_reset
+            )
+        if not updated:
+            return jsonify({"success": False, "message": f"Proveedor '{nombre or prov_id}' no encontrado"}), 404
+
+        try:
+            firebase_sync.sync_cycle()
+        except Exception as e_sync:
+            print(f"[Sync] Error sync tras guardar alias/categoría de proveedor: {e_sync}")
+        return jsonify({"success": True, "proveedor": updated, "message": f"Datos guardados correctamente para {updated['nombre']}"})
     else:
         rows = db_manager.get_all_unique_suppliers()
         return jsonify({"proveedores": rows})
@@ -2662,18 +2640,21 @@ def api_dashboard_stats():
     conn = db_manager.get_connection()
     cursor = conn.cursor()
 
-    SQL_IS_NC_C = "(c.tipo_comprobante IN ('3','8','13','53','03','08','013','053','112','113','114') OR LOWER(c.tipo_comprobante) LIKE '%credito%' OR LOWER(c.tipo_comprobante) LIKE '%nota%cr%' OR LOWER(c.tipo_comprobante) = 'nc')"
-    SQL_IS_NC = "(tipo_comprobante IN ('3','8','13','53','03','08','013','053','112','113','114') OR LOWER(tipo_comprobante) LIKE '%credito%' OR LOWER(tipo_comprobante) LIKE '%nota%cr%' OR LOWER(tipo_comprobante) = 'nc')"
+    SQL_IS_NC_C = db_manager.SQL_IS_NC_C
+    SQL_IS_NC = db_manager.SQL_IS_NC
 
     cursor.execute(f'''
         SELECT mes, 
                SUM(CASE WHEN {SQL_IS_NC} THEN -imp_total ELSE imp_total END) as total_facturado,
                SUM(CASE WHEN NOT {SQL_IS_NC} THEN imp_total ELSE 0 END) as total_bruto,
                SUM(CASE WHEN {SQL_IS_NC} THEN imp_total ELSE 0 END) as total_nc,
-               SUM(CASE WHEN estado = 'Pagado' THEN (CASE WHEN {SQL_IS_NC} THEN -imp_total ELSE imp_total END) ELSE 0 END) as total_pagado,
-               SUM(CASE WHEN estado != 'Pagado' THEN (CASE WHEN {SQL_IS_NC} THEN -imp_total ELSE imp_total END) ELSE 0 END) as total_pendiente
+               SUM(CASE
+                   WHEN NOT {SQL_IS_NC} AND estado = 'Pagado' THEN (imp_total - COALESCE(nc_monto_aplicado, 0))
+                   WHEN {SQL_IS_NC} AND estado = 'Pagado' THEN -imp_total
+                   ELSE 0 END) as total_pagado,
+               SUM(CASE WHEN NOT {SQL_IS_NC} AND estado != 'Pagado' THEN imp_total ELSE 0 END) as total_pendiente
         FROM arca_compras_csv
-        WHERE mes IS NOT NULL AND mes != ''
+        WHERE mes IS NOT NULL AND mes != '' AND estado != 'Descartada'
         GROUP BY mes
         ORDER BY mes ASC
     ''')
@@ -2687,7 +2668,7 @@ def api_dashboard_stats():
         "pendiente": [round(float(r['total_pendiente'] or 0), 2) for r in evolucion_rows]
     }
 
-    where_clauses = ["1=1"]
+    where_clauses = ["c.estado != 'Descartada'"]
     params = []
 
     if mes and mes != 'all':
@@ -2703,17 +2684,19 @@ def api_dashboard_stats():
         params.append(subcategoria_filtro)
 
     if metodo_filtro and metodo_filtro != 'all':
-        where_clauses.append("c.metodo_pago = ?")
-        params.append(metodo_filtro)
+        where_clauses.append("(c.metodo_pago LIKE ? OR c.pagos_detalle_json LIKE ?)")
+        params.extend([f"%{metodo_filtro}%", f"%{metodo_filtro}%"])
 
     if estado_filtro and estado_filtro != 'all':
         if estado_filtro == 'Pagado':
             where_clauses.append("c.estado = 'Pagado'")
         elif estado_filtro == 'Pendiente':
-            where_clauses.append("c.estado != 'Pagado'")
+            where_clauses.append(f"(NOT {SQL_IS_NC_C} AND c.estado != 'Pagado')")
+        elif estado_filtro == 'Aplicada':
+            where_clauses.append(f"({SQL_IS_NC_C} AND c.estado IN ('Aplicada', 'Parcial'))")
 
     where_sql = "WHERE " + " AND ".join(where_clauses)
-    where_mes_only = "WHERE c.mes = ?" if (mes and mes != 'all') else "WHERE 1=1"
+    where_mes_only = "WHERE c.mes = ? AND c.estado != 'Descartada'" if (mes and mes != 'all') else "WHERE c.estado != 'Descartada'"
     params_mes_only = (mes,) if (mes and mes != 'all') else ()
 
     cursor.execute(f'''
@@ -2721,7 +2704,7 @@ def api_dashboard_stats():
                SUM(CASE WHEN {SQL_IS_NC_C} THEN -c.imp_total ELSE c.imp_total END) as total,
                COUNT(c.id) as comprobantes_count
         FROM arca_compras_csv c
-        LEFT JOIN proveedores p ON (
+        LEFT JOIN proveedores p ON p.is_deleted = 0 AND (
             (c.nro_doc_emisor IS NOT NULL AND c.nro_doc_emisor != '' AND REPLACE(p.cuit, '-', '') = REPLACE(c.nro_doc_emisor, '-', ''))
             OR (TRIM(c.denominacion_emisor) = TRIM(p.nombre) COLLATE NOCASE)
         )
@@ -2755,7 +2738,7 @@ def api_dashboard_stats():
                SUM(CASE WHEN {SQL_IS_NC_C} THEN -c.imp_total ELSE c.imp_total END) as total,
                COUNT(c.id) as comprobantes_count
         FROM arca_compras_csv c
-        LEFT JOIN proveedores p ON (
+        LEFT JOIN proveedores p ON p.is_deleted = 0 AND (
             (c.nro_doc_emisor IS NOT NULL AND c.nro_doc_emisor != '' AND REPLACE(p.cuit, '-', '') = REPLACE(c.nro_doc_emisor, '-', ''))
             OR (TRIM(c.denominacion_emisor) = TRIM(p.nombre) COLLATE NOCASE)
         )
@@ -2790,9 +2773,11 @@ def api_dashboard_stats():
 
     cursor.execute(f'''
         SELECT COALESCE(NULLIF(c.categoria_pago, ''), 'Sin Categorizar') as cat,
-               SUM(CASE WHEN {SQL_IS_NC_C} THEN -c.imp_total ELSE c.imp_total END) as total
+               SUM(CASE
+                   WHEN NOT {SQL_IS_NC_C} THEN (c.imp_total - COALESCE(c.nc_monto_aplicado, 0))
+                   ELSE -c.imp_total END) as total
         FROM arca_compras_csv c
-        LEFT JOIN proveedores p ON (
+        LEFT JOIN proveedores p ON p.is_deleted = 0 AND (
             (c.nro_doc_emisor IS NOT NULL AND c.nro_doc_emisor != '' AND REPLACE(p.cuit, '-', '') = REPLACE(c.nro_doc_emisor, '-', ''))
             OR (TRIM(c.denominacion_emisor) = TRIM(p.nombre) COLLATE NOCASE)
         )
@@ -2803,29 +2788,47 @@ def api_dashboard_stats():
     gastos_categoria = {r['cat']: round(float(r['total'] or 0), 2) for r in cat_rows}
 
     cursor.execute(f'''
-        SELECT COALESCE(NULLIF(c.metodo_pago, ''), 'Sin Definir') as metodo,
-               SUM(CASE WHEN {SQL_IS_NC_C} THEN -c.imp_total ELSE c.imp_total END) as total
+        SELECT c.tipo_comprobante, c.estado, c.metodo_pago, c.imp_total, c.pagos_detalle_json
         FROM arca_compras_csv c
-        LEFT JOIN proveedores p ON (
+        LEFT JOIN proveedores p ON p.is_deleted = 0 AND (
             (c.nro_doc_emisor IS NOT NULL AND c.nro_doc_emisor != '' AND REPLACE(p.cuit, '-', '') = REPLACE(c.nro_doc_emisor, '-', ''))
             OR (TRIM(c.denominacion_emisor) = TRIM(p.nombre) COLLATE NOCASE)
         )
         {where_sql} AND c.estado = 'Pagado'
-        GROUP BY metodo
     ''', params)
-    metodo_rows = cursor.fetchall()
-    gastos_metodo = {r['metodo']: round(float(r['total'] or 0), 2) for r in metodo_rows}
+    gastos_metodo_acc = {}
+    for mr in cursor.fetchall():
+        mrd = dict(mr)
+        if db_manager.is_nc_comprobante(mrd.get('tipo_comprobante')):
+            m_norm = db_manager.normalize_payment_method(mrd.get('metodo_pago')) or 'Sin Definir'
+            if m_norm != 'Nota de Crédito':
+                gastos_metodo_acc[m_norm] = gastos_metodo_acc.get(m_norm, 0.0) - float(mrd.get('imp_total') or 0)
+        else:
+            det = db_manager.parse_pagos_detalle(mrd)
+            if det:
+                for p_line in det:
+                    m_norm = db_manager.normalize_payment_method(p_line.get('metodo')) or 'Sin Definir'
+                    gastos_metodo_acc[m_norm] = gastos_metodo_acc.get(m_norm, 0.0) + float(p_line.get('monto') or 0)
+            else:
+                m_norm = db_manager.normalize_payment_method(mrd.get('metodo_pago')) or 'Sin Definir'
+                gastos_metodo_acc[m_norm] = gastos_metodo_acc.get(m_norm, 0.0) + float(mrd.get('imp_total') or 0)
+    gastos_metodo = {k: round(v, 2) for k, v in gastos_metodo_acc.items() if abs(v) > 0.009}
 
     cursor.execute(f'''
         SELECT SUM(CASE WHEN {SQL_IS_NC_C} THEN -c.imp_total ELSE c.imp_total END) as gran_total,
                SUM(CASE WHEN NOT {SQL_IS_NC_C} THEN c.imp_total ELSE 0 END) as total_bruto,
                SUM(CASE WHEN {SQL_IS_NC_C} THEN c.imp_total ELSE 0 END) as total_nc,
-               SUM(CASE WHEN c.estado = 'Pagado' THEN (CASE WHEN {SQL_IS_NC_C} THEN -c.imp_total ELSE c.imp_total END) ELSE 0 END) as total_pagado,
-               SUM(CASE WHEN c.estado != 'Pagado' THEN (CASE WHEN {SQL_IS_NC_C} THEN -c.imp_total ELSE c.imp_total END) ELSE 0 END) as total_pendiente,
+               SUM(CASE WHEN {SQL_IS_NC_C} THEN 1 ELSE 0 END) as notas_credito_count,
+               SUM(CASE
+                   WHEN NOT {SQL_IS_NC_C} AND c.estado = 'Pagado' THEN (c.imp_total - COALESCE(c.nc_monto_aplicado, 0))
+                   WHEN {SQL_IS_NC_C} AND c.estado = 'Pagado' THEN -c.imp_total
+                   ELSE 0 END) as total_pagado,
+               SUM(CASE WHEN NOT {SQL_IS_NC_C} AND c.estado = 'Pagado' THEN COALESCE(c.nc_monto_aplicado, 0) ELSE 0 END) as pagados_con_nc,
+               SUM(CASE WHEN NOT {SQL_IS_NC_C} AND c.estado != 'Pagado' THEN c.imp_total ELSE 0 END) as total_pendiente,
                COUNT(c.id) as total_comprobantes,
                COUNT(DISTINCT c.denominacion_emisor) as total_proveedores
         FROM arca_compras_csv c
-        LEFT JOIN proveedores p ON (
+        LEFT JOIN proveedores p ON p.is_deleted = 0 AND (
             (c.nro_doc_emisor IS NOT NULL AND c.nro_doc_emisor != '' AND REPLACE(p.cuit, '-', '') = REPLACE(c.nro_doc_emisor, '-', ''))
             OR (TRIM(c.denominacion_emisor) = TRIM(p.nombre) COLLATE NOCASE)
         )
@@ -2835,7 +2838,9 @@ def api_dashboard_stats():
     gran_total = float(tot_row['gran_total'] or 0)
     total_bruto = float(tot_row['total_bruto'] or 0)
     total_nc = float(tot_row['total_nc'] or 0)
+    notas_credito_count = int(tot_row['notas_credito_count'] or 0)
     total_pagado = float(tot_row['total_pagado'] or 0)
+    pagados_con_nc = float(tot_row['pagados_con_nc'] or 0)
     total_pendiente = float(tot_row['total_pendiente'] or 0)
     total_comprobantes = int(tot_row['total_comprobantes'] or 0)
     total_proveedores_unicos = int(tot_row['total_proveedores'] or 0)
@@ -2845,14 +2850,18 @@ def api_dashboard_stats():
                c.nro_doc_emisor,
                MAX(p.nombre) as prov_nombre,
                MAX(p.alias) as prov_alias,
-               COALESCE(NULLIF(MAX(p.categoria), ''), 'General') as categoria,
-               COALESCE(NULLIF(MAX(p.subcategoria), ''), '') as subcategoria,
+               COALESCE(
+                   NULLIF(MAX(CASE WHEN LOWER(TRIM(COALESCE(p.categoria, ''))) NOT IN ('', 'general') THEN TRIM(p.categoria) END), ''),
+                   NULLIF(TRIM(MAX(p.categoria)), ''),
+                   'General'
+               ) as categoria,
+               COALESCE(NULLIF(MAX(TRIM(p.subcategoria)), ''), '') as subcategoria,
                SUM(CASE WHEN {SQL_IS_NC_C} THEN -c.imp_total ELSE c.imp_total END) as total,
                SUM(CASE WHEN NOT {SQL_IS_NC_C} THEN c.imp_total ELSE 0 END) as total_bruto,
                SUM(CASE WHEN {SQL_IS_NC_C} THEN c.imp_total ELSE 0 END) as total_nc,
                COUNT(c.id) as comprobantes_count
         FROM arca_compras_csv c
-        LEFT JOIN proveedores p ON (
+        LEFT JOIN proveedores p ON p.is_deleted = 0 AND (
             (c.nro_doc_emisor IS NOT NULL AND c.nro_doc_emisor != '' AND REPLACE(p.cuit, '-', '') = REPLACE(c.nro_doc_emisor, '-', ''))
             OR (TRIM(c.denominacion_emisor) = TRIM(p.nombre) COLLATE NOCASE)
         )
@@ -2896,7 +2905,7 @@ def api_dashboard_stats():
                COUNT(c.id) as cantidad,
                SUM(CASE WHEN {SQL_IS_NC_C} THEN -c.imp_total ELSE c.imp_total END) as total_monto
         FROM arca_compras_csv c
-        LEFT JOIN proveedores p ON (
+        LEFT JOIN proveedores p ON p.is_deleted = 0 AND (
             (c.nro_doc_emisor IS NOT NULL AND c.nro_doc_emisor != '' AND REPLACE(p.cuit, '-', '') = REPLACE(c.nro_doc_emisor, '-', ''))
             OR (TRIM(c.denominacion_emisor) = TRIM(p.nombre) COLLATE NOCASE)
         )
@@ -2949,7 +2958,7 @@ def api_dashboard_stats():
                COUNT(c.id) as cantidad,
                SUM(CASE WHEN {SQL_IS_NC_C} THEN -c.imp_total ELSE c.imp_total END) as total_monto
         FROM arca_compras_csv c
-        LEFT JOIN proveedores p ON (
+        LEFT JOIN proveedores p ON p.is_deleted = 0 AND (
             (c.nro_doc_emisor IS NOT NULL AND c.nro_doc_emisor != '' AND REPLACE(p.cuit, '-', '') = REPLACE(c.nro_doc_emisor, '-', ''))
             OR (TRIM(c.denominacion_emisor) = TRIM(p.nombre) COLLATE NOCASE)
         )
@@ -3012,10 +3021,12 @@ def api_dashboard_stats():
             "total_neto": round(gran_total, 2),
             "total_bruto": round(total_bruto, 2),
             "total_nc": round(total_nc, 2),
+            "notas_credito": notas_credito_count,
             "total_no_registrados": round(pnr_tot, 2),
             "cantidad_no_registrados": pnr_cnt,
             "total_consolidado": round(total_consolidado, 2),
             "total_pagado": round(total_pagado, 2),
+            "pagados_con_nc": round(pagados_con_nc, 2),
             "total_pendiente": round(total_pendiente, 2),
             "total_comprobantes": total_comprobantes,
             "total_proveedores": total_proveedores_unicos

@@ -297,10 +297,8 @@ def update_config_suppliers():
                     cuit = k
                     break
             det = {k: v for k, v in s_info.items() if k != 'keywords'}
-            db_manager.save_supplier(s_name, keywords=kw, cuit=cuit, detalles=det)
+            db_manager.save_supplier(s_name, keywords=kw, cuit=cuit, categoria=None, detalles=det)
 
-        with open(SUPPLIERS_PATH, 'w', encoding='utf-8') as f:
-            json.dump(final_suppliers, f, indent=4, ensure_ascii=False)
         with open(SUPPLIERS_PATH, 'w', encoding='utf-8') as f:
             json.dump(final_suppliers, f, indent=4, ensure_ascii=False)
             

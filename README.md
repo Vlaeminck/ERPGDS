@@ -14,9 +14,10 @@ Los archivos procesados se organizan de forma jerárquica en el sistema de archi
 La **Rama Web** incorpora una solución integral para socios, directivos y auditores externos:
 1. **Acceso Seguro por PIN:** Autenticación protegida para stakeholders con interfaz optimizada para dispositivos móviles, tablets y navegadores de escritorio.
 2. **Tablero de Control de Compras & Comprobantes ARCA:**
-   - Visualización de comprobantes recibidos, detalle de montos totales e IVA.
-   - Estado de pago (*Pagado / Pendiente*) y asignación rápida de método de pago (*Efectivo, Galicia, Mercado Pago, Tarjeta de Crédito*).
-   - Detección y badge para compras con asignaciones retroactivas.
+   - Visualización de comprobantes recibidos, detalle de montos totales e IVA, más gestión de **Pagos No Registrados** (gastos fuera de ARCA).
+   - **Pagos Múltiples y Stock de Notas de Crédito por Proveedor:** Las Notas de Crédito se acumulan como stock exclusivo del proveedor que las emitió (por CUIT, en orden FIFO) y pueden usarse como método de pago combinado junto a *Efectivo, Galicia, Mercado Pago o Tarjeta de Crédito*, pasando automáticamente a estado **`Parcial`** o **`Aplicada`** (con restitución automática si se deshace el pago de la factura).
+   - **Descarte de NC Fuera de Registro Contable:** Desde el botón `Disp: $ ...` de cualquier NC no aplicada, es posible descartarla por error técnico, error de tipeo u omisión en todos los períodos (`Descartada`), excluyéndola de todos los totales, stock y gráficos sin perder trazabilidad y permitiendo restaurarla.
+   - Detección y badge para compras retroactivas y filtros dedicados para NC disponibles, aplicadas y descartadas.
 3. **Gestor Jerárquico de Categorías & Subcategorías (Rubros):**
    - Árbol de categorías principales (ej: *Carnes, Limpieza, Bebidas, Lácteos*) y subcategorías (ej: *Vacuno, Químicos*).
    - Creación, edición y eliminación sincronizadas en tiempo real con Firebase Firestore.
@@ -48,14 +49,15 @@ Toda la plataforma utiliza la base de datos **SQLite (`control_interno.db`)** co
 4. `caja_chica_movimientos`: Registro de egresos e ingresos de caja chica con categorías y responsables.
 5. `caja_chica_arqueo`: Arqueo físico de billetes y desglose de efectivo en caja.
 6. `gastos_fijos`: Dashboard mensual de gastos estructurales y cálculo de ganancia neta.
-7. `arca_compras_csv`: Reportes y estado de comprobantes de "Mis Comprobantes Recibidos" de ARCA.
+7. `arca_compras_csv`: Reportes y estado de comprobantes de "Mis Comprobantes Recibidos" de ARCA (incluye pagos múltiples en `pagos_detalle_json`, stock/saldo aplicado de Notas de Crédito en `monto_aplicado`/`nc_monto_aplicado` y descarte fuera de registro en `motivo_descarte`).
 8. `arca_compras_snapshots`: Historial de estados previos de comprobantes para trazabilidad.
 9. `proveedores_cuentas_pagar`: Seguimiento de deudas y pagos a proveedores.
 10. `proveedores`: Catálogo central de proveedores, CUITs, categorías, subcategorías, alias (nombres de fantasía) y huellas digitales de coincidencia OCR.
 11. `facturas_procesadas`: Registro de facturas digitalizadas y comprobantes reconocidos.
 12. `retiros_recaudacion`: Salidas de dinero directas de fondos recaudados con especificación de origen y responsable.
 13. `categorias_gastos`: Árbol de rubros y subcategorías de compras y gastos.
-14. `configuraciones`: Configuración del sistema (API Keys, CUIT empresa, credenciales ARCA, tours de usuario y preferencias).
+14. `pagos_no_registrados`: Gastos directos o pagos a proveedores fuera del circuito ARCA consolidados en los reportes del período.
+15. `configuraciones`: Configuración del sistema (API Keys, CUIT empresa, credenciales ARCA, tours de usuario y preferencias).
 
 ---
 
