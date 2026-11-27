@@ -28,6 +28,8 @@ let chartTop = null;
 let chartRubro = null;
 let chartDesgloseMetodos = null;
 let chartDesgloseCategorias = null;
+let chartImpCargaFiscal = null;
+let chartImpTopProveedores = null;
 
 // Categorías y Subcategorías
 let categoriesTree = [];
@@ -38,6 +40,7 @@ const METODOS_PAGO = [
     { key: 'Galicia', label: '🟧 Galicia', bg: '#fff7ed', color: '#c2410c', border: '#fed7aa' },
     { key: 'Mercado Pago', label: '🟦 Mercado Pago', bg: '#eff6ff', color: '#1d4ed8', border: '#bfdbfe' },
     { key: 'Tarjeta crédito', label: '🟪 Tarjeta crédito', bg: '#faf5ff', color: '#6d28d9', border: '#e9d5ff' },
+    { key: 'Cheque', label: '🧾 Cheque', bg: '#ecfeff', color: '#0e7490', border: '#a5f3fc' },
     { key: 'Nota de Crédito', label: '🏷️ Nota de Crédito', bg: '#f0fdfa', color: '#0f766e', border: '#99f6e4' }
 ];
 
@@ -46,12 +49,35 @@ function getMetodoBadgeObj(metodoStr) {
     const low = raw.toLowerCase();
     let mObj = METODOS_PAGO.find(m => m.key.toLowerCase() === low);
     if (mObj) return mObj;
-    if (low.includes('nota') || low === 'nc') return METODOS_PAGO[4];
+    if (low.includes('nota') || low === 'nc') return METODOS_PAGO[5];
+    if (low.includes('cheq') || low.includes('chq') || low.includes('echeq')) return METODOS_PAGO[4];
     if (low.includes('efect') || low === 'm1' || low.includes('caja')) return METODOS_PAGO[0];
     if (low.includes('gali') || low.includes('banc')) return METODOS_PAGO[1];
     if (low.includes('mercado') || low === 'm2' || low === 'mp') return METODOS_PAGO[2];
     if (low.includes('tarj') || low.includes('cred')) return METODOS_PAGO[3];
     return { key: raw || 'Otro', label: raw || 'Abonado', bg: '#f1f5f9', color: '#334155', border: '#cbd5e1' };
+}
+
+function formatDateShortAR(isoStr) {
+    if (!isoStr) return '';
+    const s = String(isoStr).trim().slice(0, 10);
+    const parts = s.split('-');
+    if (parts.length === 3) return `${parts[2]}/${parts[1]}/${parts[0]}`;
+    return s;
+}
+
+function isFutureIsoDate(isoStr) {
+    if (!isoStr) return false;
+    const todayIso = new Date().toISOString().split('T')[0];
+    return String(isoStr).trim().slice(0, 10) > todayIso;
+}
+
+function formatCurrencyExact(num) {
+    if (isPrivacyMode()) return '$ ***.***,**';
+    if (num === null || num === undefined || isNaN(num)) return '$ 0,00';
+    const val = Number(num);
+    const sign = val < 0 ? '-' : '';
+    return sign + '$ ' + Math.abs(val).toLocaleString('es-AR', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 }
 
 // --- Privacy Mode (Ocultar Montos con Asteriscos) ---
@@ -347,13 +373,18 @@ function onMonthChange(val) {
 
 async function fetchAllData() {
     await loadCategories();
-    await Promise.all([
+    const tasks = [
         fetchArcaComprasCloud(),
         fetchCuentasPagarCloud(),
         loadPagosNoRegistradosCloud(),
         fetchDashboardStats(),
         loadProveedoresAlias()
-    ]);
+    ];
+    const impTab = document.getElementById('tab-impositivo');
+    if (impTab && impTab.style.display !== 'none') {
+        tasks.push(fetchImpositivoData());
+    }
+    await Promise.all(tasks);
 }
 
 // ==========================================
@@ -652,23 +683,41 @@ function renderArcaCloudTable() {
             } else {
                 const dets = Array.isArray(c.pagos_detalle) && c.pagos_detalle.length > 0
                     ? c.pagos_detalle
-                    : [{ metodo: c.metodo_pago || 'Abonado', monto: c.imp_total }];
+                    : [{ metodo: c.metodo_pago || 'Abonado', monto: c.imp_total, fecha_acreditacion: c.fecha_acreditacion || '' }];
+
+                const buildChequeSub = (fAcred) => {
+                    if (!fAcred) return '';
+                    const pend = isFutureIsoDate(fAcred);
+                    const clr = pend ? '#b45309' : '#0e7490';
+                    const bg = pend ? '#fffbeb' : '#ecfeff';
+                    const brd = pend ? '#fde68a' : '#a5f3fc';
+                    const lbl = pend ? `Acred. ${formatDateShortAR(fAcred)}` : `Acred. ${formatDateShortAR(fAcred)} ✓`;
+                    return `<div style="margin-top: 2px;"><span style="background: ${bg}; color: ${clr}; border: 1px solid ${brd}; font-size: 0.66rem; font-weight: 700; padding: 1px 5px; border-radius: 5px;" title="Fecha de acreditación del cheque al proveedor">${lbl}</span></div>`;
+                };
 
                 let badgesHtml = '';
                 if (dets.length > 1) {
                     badgesHtml = `<div style="display: flex; flex-direction: column; gap: 3px; align-items: flex-end;">` +
                         dets.map(d => {
                             const mObj = getMetodoBadgeObj(d.metodo);
-                            return `<span class="badge" style="background: ${mObj.bg}; color: ${mObj.color}; border: 1px solid ${mObj.border}; font-weight: 700; font-size: 0.71rem; padding: 2px 7px; border-radius: 6px; white-space: nowrap;">
-                                ${escapeHtml(mObj.label)}: ${formatCurrency(d.monto)}
-                            </span>`;
+                            const fAc = d.fecha_acreditacion || (mObj.key === 'Cheque' ? (c.cheque_fecha_acreditacion || c.fecha_acreditacion || '') : '');
+                            return `<div style="display: flex; flex-direction: column; align-items: flex-end;">
+                                <span class="badge" style="background: ${mObj.bg}; color: ${mObj.color}; border: 1px solid ${mObj.border}; font-weight: 700; font-size: 0.71rem; padding: 2px 7px; border-radius: 6px; white-space: nowrap;">
+                                    ${escapeHtml(mObj.label)}: ${formatCurrency(d.monto)}
+                                </span>
+                                ${mObj.key === 'Cheque' ? buildChequeSub(fAc) : ''}
+                            </div>`;
                         }).join('') +
                         `</div>`;
                 } else {
                     const mObj = getMetodoBadgeObj(dets[0].metodo);
-                    badgesHtml = `<span class="badge" style="background: ${mObj.bg}; color: ${mObj.color}; border: 1px solid ${mObj.border}; font-weight: 700; font-size: 0.76rem; padding: 3px 8px; border-radius: 6px;">
-                        ${escapeHtml(mObj.label)}
-                    </span>`;
+                    const fAc = dets[0].fecha_acreditacion || (mObj.key === 'Cheque' ? (c.cheque_fecha_acreditacion || c.fecha_acreditacion || '') : '');
+                    badgesHtml = `<div style="display: flex; flex-direction: column; align-items: center;">
+                        <span class="badge" style="background: ${mObj.bg}; color: ${mObj.color}; border: 1px solid ${mObj.border}; font-weight: 700; font-size: 0.76rem; padding: 3px 8px; border-radius: 6px;">
+                            ${escapeHtml(mObj.label)}
+                        </span>
+                        ${mObj.key === 'Cheque' ? buildChequeSub(fAc) : ''}
+                    </div>`;
                 }
 
                 accionColContent = `
@@ -863,7 +912,7 @@ function addPaymentSplitLine() {
     const remaining = round2(Math.max(0, modalPagoState.invoiceTotal - assigned));
 
     const used = new Set((modalPagoState.lines || []).map(l => l.metodo));
-    const candidates = ['Tarjeta crédito', 'Galicia', 'Efectivo', 'Mercado Pago'];
+    const candidates = ['Tarjeta crédito', 'Galicia', 'Efectivo', 'Mercado Pago', 'Cheque'];
     if (modalPagoState.ncStockTotal > 0.009 && !used.has('Nota de Crédito')) {
         candidates.unshift('Nota de Crédito');
     }
@@ -872,7 +921,9 @@ function addPaymentSplitLine() {
         ? round2(Math.min(remaining > 0 ? remaining : modalPagoState.ncStockTotal, modalPagoState.ncStockTotal))
         : (remaining > 0 ? remaining : 0);
 
-    modalPagoState.lines.push({ metodo: nextMethod, monto: initAmount });
+    const newLine = { metodo: nextMethod, monto: initAmount };
+    if (nextMethod === 'Cheque') newLine.fecha_acreditacion = '';
+    modalPagoState.lines.push(newLine);
     renderPaymentSplitLines();
 }
 
@@ -884,6 +935,7 @@ function removePaymentSplitLine(idx) {
 
 function onPaymentSplitMethodChange(idx, val) {
     if (!modalPagoState.lines[idx]) return;
+    const prev = modalPagoState.lines[idx].metodo;
     modalPagoState.lines[idx].metodo = val;
     const round2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
     // Si seleccionó Nota de Crédito y su monto actual supera el stock, ajustarlo automáticamente al stock
@@ -900,7 +952,30 @@ function onPaymentSplitMethodChange(idx, val) {
             return;
         }
     }
+    if (val === 'Cheque' || prev === 'Cheque') {
+        if (val !== 'Cheque') delete modalPagoState.lines[idx].fecha_acreditacion;
+        else if (!modalPagoState.lines[idx].fecha_acreditacion) modalPagoState.lines[idx].fecha_acreditacion = '';
+        renderPaymentSplitLines();
+        return;
+    }
     updatePaymentSplitBalance();
+}
+
+function onPaymentSplitFechaAcredChange(idx, val) {
+    if (!modalPagoState.lines[idx]) return;
+    modalPagoState.lines[idx].fecha_acreditacion = val || '';
+}
+
+function onSinglePagoMethodChange() {
+    const sel = document.getElementById('modal-pago-metodo');
+    const step = document.getElementById('modal-pago-single-cheque-step');
+    const inp = document.getElementById('modal-pago-single-fecha-acred');
+    const isCheque = sel && sel.value === 'Cheque';
+    if (step) step.style.display = isCheque ? 'block' : 'none';
+    if (inp) {
+        inp.required = isCheque;
+        if (!isCheque) inp.value = '';
+    }
 }
 
 function onPaymentSplitAmountInput(idx, rawVal) {
@@ -922,24 +997,36 @@ function renderPaymentSplitLines() {
         const ncOptLabel = hasStock
             ? `🏷️ Nota de Crédito (Stock: ${stockFmt})`
             : `🏷️ Nota de Crédito (Sin stock para este proveedor)`;
+        const isCheque = line.metodo === 'Cheque';
 
         return `
-            <div style="display: grid; grid-template-columns: 1fr 145px ${canRemove ? '32px' : ''}; gap: 8px; align-items: center;">
-                <select class="form-control" onchange="onPaymentSplitMethodChange(${idx}, this.value)" style="width: 100%; padding: 0.5rem 0.6rem; border-radius: 8px; border: 1px solid #cbd5e1; font-weight: 700; font-size: 0.86rem; color: #0f172a; background: #ffffff;">
-                    <option value="Galicia" ${line.metodo === 'Galicia' ? 'selected' : ''}>🟧 Banco Galicia</option>
-                    <option value="Mercado Pago" ${line.metodo === 'Mercado Pago' ? 'selected' : ''}>🟦 Mercado Pago</option>
-                    <option value="Efectivo" ${line.metodo === 'Efectivo' ? 'selected' : ''}>🟩 Efectivo / Caja Chica</option>
-                    <option value="Tarjeta crédito" ${line.metodo === 'Tarjeta crédito' ? 'selected' : ''}>🟪 Tarjeta de Crédito</option>
-                    <option value="Nota de Crédito" ${line.metodo === 'Nota de Crédito' ? 'selected' : ''} ${!hasStock ? 'disabled' : ''}>${ncOptLabel}</option>
-                </select>
-                <div style="position: relative;">
-                    <span style="position: absolute; left: 9px; top: 50%; transform: translateY(-50%); color: #64748b; font-weight: 700; font-size: 0.85rem;">$</span>
-                    <input type="number" step="0.01" min="0.01" value="${line.monto > 0 ? line.monto : ''}" oninput="onPaymentSplitAmountInput(${idx}, this.value)" placeholder="0.00" style="width: 100%; padding: 0.5rem 0.5rem 0.5rem 1.45rem; border-radius: 8px; border: 1px solid #cbd5e1; font-weight: 800; font-size: 0.88rem; color: #0f172a; text-align: right; box-sizing: border-box;" required>
+            <div style="display: flex; flex-direction: column; gap: 6px;">
+                <div style="display: grid; grid-template-columns: 1fr 145px ${canRemove ? '32px' : ''}; gap: 8px; align-items: center;">
+                    <select class="form-control" onchange="onPaymentSplitMethodChange(${idx}, this.value)" style="width: 100%; padding: 0.5rem 0.6rem; border-radius: 8px; border: 1px solid #cbd5e1; font-weight: 700; font-size: 0.86rem; color: #0f172a; background: #ffffff;">
+                        <option value="Galicia" ${line.metodo === 'Galicia' ? 'selected' : ''}>🟧 Banco Galicia</option>
+                        <option value="Mercado Pago" ${line.metodo === 'Mercado Pago' ? 'selected' : ''}>🟦 Mercado Pago</option>
+                        <option value="Efectivo" ${line.metodo === 'Efectivo' ? 'selected' : ''}>🟩 Efectivo / Caja Chica</option>
+                        <option value="Tarjeta crédito" ${line.metodo === 'Tarjeta crédito' ? 'selected' : ''}>🟪 Tarjeta de Crédito</option>
+                        <option value="Cheque" ${line.metodo === 'Cheque' ? 'selected' : ''}>🧾 Cheque</option>
+                        <option value="Nota de Crédito" ${line.metodo === 'Nota de Crédito' ? 'selected' : ''} ${!hasStock ? 'disabled' : ''}>${ncOptLabel}</option>
+                    </select>
+                    <div style="position: relative;">
+                        <span style="position: absolute; left: 9px; top: 50%; transform: translateY(-50%); color: #64748b; font-weight: 700; font-size: 0.85rem;">$</span>
+                        <input type="number" step="0.01" min="0.01" value="${line.monto > 0 ? line.monto : ''}" oninput="onPaymentSplitAmountInput(${idx}, this.value)" placeholder="0.00" style="width: 100%; padding: 0.5rem 0.5rem 0.5rem 1.45rem; border-radius: 8px; border: 1px solid #cbd5e1; font-weight: 800; font-size: 0.88rem; color: #0f172a; text-align: right; box-sizing: border-box;" required>
+                    </div>
+                    ${canRemove ? `
+                        <button type="button" onclick="removePaymentSplitLine(${idx})" title="Quitar método" style="background: #fef2f2; color: #dc2626; border: 1px solid #fecaca; border-radius: 8px; height: 34px; width: 32px; cursor: pointer; font-weight: 800;">
+                            &times;
+                        </button>
+                    ` : ''}
                 </div>
-                ${canRemove ? `
-                    <button type="button" onclick="removePaymentSplitLine(${idx})" title="Quitar método" style="background: #fef2f2; color: #dc2626; border: 1px solid #fecaca; border-radius: 8px; height: 34px; width: 32px; cursor: pointer; font-weight: 800;">
-                        &times;
-                    </button>
+                ${isCheque ? `
+                    <div style="background: #ecfeff; border: 1.5px solid #67e8f9; border-radius: 9px; padding: 0.6rem 0.8rem; display: flex; flex-direction: column; gap: 4px;">
+                        <label style="font-size: 0.76rem; font-weight: 800; color: #0e7490; margin: 0;">
+                            <i class="fa-solid fa-money-check-dollar"></i> Paso extra — Fecha de Acreditación al proveedor <span style="color: #dc2626;">*</span>:
+                        </label>
+                        <input type="date" value="${escapeHtml(line.fecha_acreditacion || '')}" onchange="onPaymentSplitFechaAcredChange(${idx}, this.value)" oninput="onPaymentSplitFechaAcredChange(${idx}, this.value)" style="width: 100%; padding: 0.45rem 0.55rem; border-radius: 7px; border: 1px solid #67e8f9; font-weight: 700; font-size: 0.84rem; color: #0f172a; background: #ffffff; box-sizing: border-box;" required>
+                    </div>
                 ` : ''}
             </div>
         `;
@@ -1028,6 +1115,7 @@ function openModalPagarMes() {
     document.getElementById('modal-pago-categoria').value = sucScope;
     document.getElementById('modal-pago-metodo').value = 'Galicia';
     document.getElementById('modal-pago-fecha').value = new Date().toISOString().split('T')[0];
+    onSinglePagoMethodChange();
 
     const singleBox = document.getElementById('modal-pago-single-container');
     const multiBox = document.getElementById('modal-pago-multi-container');
@@ -1048,6 +1136,7 @@ function openModalPagarCuenta(id, prov, monto) {
     document.getElementById('modal-pago-categoria').value = '';
     document.getElementById('modal-pago-metodo').value = 'Galicia';
     document.getElementById('modal-pago-fecha').value = new Date().toISOString().split('T')[0];
+    onSinglePagoMethodChange();
 
     const singleBox = document.getElementById('modal-pago-single-container');
     const multiBox = document.getElementById('modal-pago-multi-container');
@@ -1070,6 +1159,7 @@ async function handleConfirmarPagoGeneral(e) {
     const categoria = document.getElementById('modal-pago-categoria').value;
     const metodo = document.getElementById('modal-pago-metodo').value;
     const fecha = document.getElementById('modal-pago-fecha').value;
+    const singleFechaAcred = (document.getElementById('modal-pago-single-fecha-acred')?.value || '').trim();
     const btn = document.getElementById('btn-confirmar-pago-gen');
 
     if (!categoria) {
@@ -1081,11 +1171,20 @@ async function handleConfirmarPagoGeneral(e) {
     if (tipo === 'arca') {
         const round2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
         const validLines = (modalPagoState.lines || [])
-            .map(l => ({ metodo: l.metodo, monto: round2(l.monto) }))
+            .map(l => {
+                const item = { metodo: l.metodo, monto: round2(l.monto) };
+                if (l.metodo === 'Cheque') item.fecha_acreditacion = String(l.fecha_acreditacion || '').trim();
+                return item;
+            })
             .filter(l => l.monto > 0);
 
         if (validLines.length === 0) {
             showToast('Ingrese al menos un método de pago con monto mayor a $ 0', 'error');
+            return;
+        }
+        const missingChequeDate = validLines.find(l => l.metodo === 'Cheque' && !l.fecha_acreditacion);
+        if (missingChequeDate) {
+            showToast('Para pagos con Cheque debe indicar obligatoriamente la Fecha de Acreditación al proveedor', 'error');
             return;
         }
         const sumAsignado = round2(validLines.reduce((acc, l) => acc + l.monto, 0));
@@ -1116,7 +1215,8 @@ async function handleConfirmarPagoGeneral(e) {
             if (data.success) {
                 const ncCount = (data.nc_aplicaciones || []).length;
                 const extraMsg = ncCount > 0 ? ` · ${ncCount} NC actualizada(s) a Aplicada/Parcial` : '';
-                showToast(`Pago registrado (${categoria} · ${data.metodo_pago})${extraMsg}`, 'success');
+                const acredMsg = data.fecha_acreditacion ? ` · Acred. ${formatDateShortAR(data.fecha_acreditacion)}` : '';
+                showToast(`Pago registrado (${categoria} · ${data.metodo_pago}${acredMsg})${extraMsg}`, 'success');
                 closeModalPagoGeneral();
                 fetchAllData();
             } else {
@@ -1131,6 +1231,13 @@ async function handleConfirmarPagoGeneral(e) {
         return;
     }
 
+    if (metodo === 'Cheque' && !singleFechaAcred) {
+        showToast('Para pagos con Cheque debe indicar obligatoriamente la Fecha de Acreditación al proveedor', 'error');
+        const inp = document.getElementById('modal-pago-single-fecha-acred');
+        if (inp) inp.focus();
+        return;
+    }
+
     btn.disabled = true;
     btn.innerHTML = `<i class="fa-solid fa-spinner fa-spin"></i> Registrando...`;
 
@@ -1140,7 +1247,14 @@ async function handleConfirmarPagoGeneral(e) {
             const res = await fetch('/api/test/marcar_mes_pagado', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ mes: id, metodo_pago: metodo, categoria_pago: categoria, sucursal: sucScope })
+                body: JSON.stringify({
+                    mes: id,
+                    metodo_pago: metodo,
+                    categoria_pago: categoria,
+                    fecha_pago: fecha,
+                    fecha_acreditacion: metodo === 'Cheque' ? singleFechaAcred : '',
+                    sucursal: sucScope
+                })
             });
             const data = await res.json();
             if (data.success) {
@@ -1154,7 +1268,13 @@ async function handleConfirmarPagoGeneral(e) {
             const res = await fetch('/api/cuentas_por_pagar/registrar_pago', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ id: id, medio_pago: metodo, categoria_pago: categoria, fecha_pago: fecha })
+                body: JSON.stringify({
+                    id: id,
+                    medio_pago: metodo,
+                    categoria_pago: categoria,
+                    fecha_pago: fecha,
+                    fecha_acreditacion: metodo === 'Cheque' ? singleFechaAcred : ''
+                })
             });
             const data = await res.json();
             if (data.success) {
@@ -1431,9 +1551,20 @@ function renderCuentasPagarTable() {
             ? `<span style="color: #059669; font-weight: 700;"><i class="fa-solid fa-check"></i> Pagado</span>`
             : `<span style="color: #d97706; font-weight: 600;"><i class="fa-solid fa-clock"></i> Pendiente</span>`;
 
-        const actionBtn = isPagado
-            ? `<span style="color: #64748b; font-size: 0.8rem;">${escapeHtml(r.medio_pago || 'Abonado')}</span>`
-            : `<button class="btn btn-sm" style="background: var(--primary-accent); color: #ffffff; border: none; font-weight: 700; border-radius: 6px; padding: 3px 10px; cursor: pointer;" onclick="openModalPagarCuenta(${r.id}, '${escapeHtml(r.proveedor_nombre || '')}', ${r.monto_total})"><i class="fa-solid fa-dollar-sign"></i> Pagar...</button>`;
+        let actionBtn = '';
+        if (isPagado) {
+            const mObj = getMetodoBadgeObj(r.medio_pago || 'Abonado');
+            const fAcred = r.fecha_acreditacion || '';
+            const acredHtml = (mObj.key === 'Cheque' && fAcred)
+                ? `<div style="margin-top: 2px;"><span style="background: ${isFutureIsoDate(fAcred) ? '#fffbeb' : '#ecfeff'}; color: ${isFutureIsoDate(fAcred) ? '#b45309' : '#0e7490'}; border: 1px solid ${isFutureIsoDate(fAcred) ? '#fde68a' : '#a5f3fc'}; font-size: 0.66rem; font-weight: 700; padding: 1px 5px; border-radius: 5px;">Acred. ${formatDateShortAR(fAcred)}</span></div>`
+                : '';
+            actionBtn = `<div style="display: flex; flex-direction: column; align-items: center;">
+                <span class="badge" style="background: ${mObj.bg}; color: ${mObj.color}; border: 1px solid ${mObj.border}; font-weight: 700; font-size: 0.74rem; padding: 2px 7px; border-radius: 6px;">${escapeHtml(mObj.label)}</span>
+                ${acredHtml}
+            </div>`;
+        } else {
+            actionBtn = `<button class="btn btn-sm" style="background: var(--primary-accent); color: #ffffff; border: none; font-weight: 700; border-radius: 6px; padding: 3px 10px; cursor: pointer;" onclick="openModalPagarCuenta(${r.id}, '${escapeHtml(r.proveedor_nombre || '')}', ${r.monto_total})"><i class="fa-solid fa-dollar-sign"></i> Pagar...</button>`;
+        }
 
         const supplierHtml = formatSupplierCell(r.proveedor_nombre);
         const catBadge = getCategoryBadge(r.categoria_pago);
@@ -1717,13 +1848,25 @@ function renderDashboardCharts(data) {
         const metLabels = Object.keys(metObj);
         const metValues = Object.values(metObj);
 
+        const metodoColorMap = {
+            'Galicia': '#ea580c',
+            'Mercado Pago': '#2563eb',
+            'Efectivo': '#059669',
+            'Tarjeta crédito': '#7c3aed',
+            'Cheque': '#0891b2',
+            'Nota de Crédito': '#0d9488'
+        };
+        const metColors = metLabels.length
+            ? metLabels.map(lbl => metodoColorMap[lbl] || '#64748b')
+            : ['#e2e8f0'];
+
         chartMetodo = new Chart(ctxMetodo, {
             type: 'doughnut',
             data: {
                 labels: metLabels.length ? metLabels : ['Sin Pagos'],
                 datasets: [{
                     data: metValues.length ? metValues : [0],
-                    backgroundColor: ['#ea580c', '#2563eb', '#059669', '#7c3aed', '#64748b'],
+                    backgroundColor: metColors,
                     borderWidth: 2,
                     borderColor: '#ffffff'
                 }]
@@ -2925,6 +3068,11 @@ function switchTab(tabId) {
         document.getElementById('btn-tab-dashboard').classList.add('active');
         fetchDashboardStats();
     }
+    if (tabId === 'tab-impositivo') {
+        const btnImp = document.getElementById('btn-tab-impositivo');
+        if (btnImp) btnImp.classList.add('active');
+        fetchImpositivoData();
+    }
     if (tabId === 'tab-alias') {
         document.getElementById('btn-tab-alias').classList.add('active');
         loadProveedoresAlias();
@@ -3048,9 +3196,10 @@ function renderDesgloseMetodosYCategorias(mObj = {}, cObj = {}, totalPagado = 0)
     const valTarjeta = Number(mObj['Tarjeta crédito'] || mObj['Tarjeta credito'] || mObj['Tarjeta']) || 0;
     const valMP = Number(mObj['Mercado Pago']) || 0;
     const valEfectivo = Number(mObj['Efectivo']) || 0;
+    const valCheque = Number(mObj['Cheque']) || 0;
     const valNC = Number(mObj['Nota de Crédito'] || mObj['Nota de Credito'] || mObj['NC']) || 0;
 
-    const totDesembolso = valGalicia + valTarjeta + valMP + valEfectivo;
+    const totDesembolso = valGalicia + valTarjeta + valMP + valEfectivo + valCheque;
     const totMetodos = totDesembolso + valNC;
 
     // 2. Valores absolutos de Categorías
@@ -3070,6 +3219,7 @@ function renderDesgloseMetodosYCategorias(mObj = {}, cObj = {}, totalPagado = 0)
     const pctTarjeta = calcPct(valTarjeta, totMetodos);
     const pctMP = calcPct(valMP, totMetodos);
     const pctEfectivo = calcPct(valEfectivo, totMetodos);
+    const pctCheque = calcPct(valCheque, totMetodos);
     const pctNC = calcPct(valNC, totMetodos);
 
     const pctLeloir = calcPct(valLeloir, totCategorias);
@@ -3104,6 +3254,7 @@ function renderDesgloseMetodosYCategorias(mObj = {}, cObj = {}, totalPagado = 0)
         { name: 'Tarjeta Crédito', val: valTarjeta, pct: pctTarjeta },
         { name: 'Mercado Pago', val: valMP, pct: pctMP },
         { name: 'Efectivo', val: valEfectivo, pct: pctEfectivo },
+        { name: 'Cheque', val: valCheque, pct: pctCheque },
         { name: 'Nota de Crédito', val: valNC, pct: pctNC }
     ].sort((a, b) => b.val - a.val);
 
@@ -3145,6 +3296,33 @@ function renderDesgloseMetodosYCategorias(mObj = {}, cObj = {}, totalPagado = 0)
     setElemText('metodo-pct-efectivo', `${pctEfectivo}%`);
     setElemWidth('metodo-bar-efectivo', pctEfectivo);
 
+    setElemText('metodo-val-cheque', formatCurrency(valCheque));
+    setElemText('metodo-pct-cheque', `${pctCheque}%`);
+    setElemWidth('metodo-bar-cheque', pctCheque);
+    const elChequeSub = document.getElementById('metodo-cheque-pend-sub');
+    if (elChequeSub) {
+        let pendCheqCnt = 0;
+        let pendCheqTot = 0;
+        (arcaData || []).forEach(row => {
+            if (row.estado !== 'Pagado' || checkIsNC(row)) return;
+            const dets = Array.isArray(row.pagos_detalle) && row.pagos_detalle.length > 0
+                ? row.pagos_detalle
+                : [{ metodo: row.metodo_pago, monto: row.imp_total, fecha_acreditacion: row.fecha_acreditacion }];
+            dets.forEach(d => {
+                if (getMetodoBadgeObj(d.metodo).key === 'Cheque') {
+                    const fa = d.fecha_acreditacion || row.cheque_fecha_acreditacion || row.fecha_acreditacion || '';
+                    if (fa && isFutureIsoDate(fa)) {
+                        pendCheqCnt += 1;
+                        pendCheqTot += Number(d.monto || 0);
+                    }
+                }
+            });
+        });
+        elChequeSub.innerHTML = pendCheqCnt > 0
+            ? `<i class="fa-solid fa-clock" style="color: #d97706; font-size: 0.8rem;"></i> ${pendCheqCnt} por acreditar (${formatCurrency(pendCheqTot)})`
+            : `<i class="fa-solid fa-money-check-dollar" style="color: #0891b2; font-size: 0.8rem;"></i> Cheques con fecha de acreditación`;
+    }
+
     setElemText('metodo-val-nc', formatCurrency(valNC));
     setElemText('metodo-pct-nc', `${pctNC}%`);
     setElemWidth('metodo-bar-nc', pctNC);
@@ -3175,6 +3353,7 @@ function renderDesgloseMetodosYCategorias(mObj = {}, cObj = {}, totalPagado = 0)
             { dim: 'Medio de Pago', icon: 'fa-credit-card', color: '#7c3aed', bgBadge: '#faf5ff', borderBadge: '#e9d5ff', name: 'Tarjeta de Crédito Corporativa', val: valTarjeta, pct: pctTarjeta, statusTxt: 'Liquidado' },
             { dim: 'Medio de Pago', icon: 'fa-mobile-screen', color: '#2563eb', bgBadge: '#eff6ff', borderBadge: '#bfdbfe', name: 'Mercado Pago (Digital)', val: valMP, pct: pctMP, statusTxt: 'Liquidado' },
             { dim: 'Medio de Pago', icon: 'fa-money-bill-wave', color: '#059669', bgBadge: '#ecfdf5', borderBadge: '#a7f3d0', name: 'Efectivo / Caja Chica', val: valEfectivo, pct: pctEfectivo, statusTxt: 'Liquidado' },
+            { dim: 'Medio de Pago', icon: 'fa-money-check-dollar', color: '#0891b2', bgBadge: '#ecfeff', borderBadge: '#a5f3fc', name: 'Cheque (con Fecha de Acreditación)', val: valCheque, pct: pctCheque, statusTxt: 'Liquidado' },
             { dim: 'Medio de Pago', icon: 'fa-file-invoice-dollar', color: '#0d9488', bgBadge: '#f0fdfa', borderBadge: '#99f6e4', name: 'Nota de Crédito (Stock Aplicado)', val: valNC, pct: pctNC, statusTxt: 'Aplicada' },
             // Centros
             { dim: 'Centro de Costo', icon: 'fa-tree', color: '#16a34a', bgBadge: '#f0fdf4', borderBadge: '#bbf7d0', name: 'Sede Parque Leloir', val: valLeloir, pct: pctLeloir, statusTxt: 'Liquidado' },
@@ -3224,8 +3403,8 @@ function renderDesgloseMetodosYCategorias(mObj = {}, cObj = {}, totalPagado = 0)
     // 7. Instanciar / Actualizar Gráficos Chart.js
     renderDesgloseCharts({
         metodos: {
-            labels: ['Banco Galicia', 'Tarjeta de Crédito', 'Mercado Pago', 'Efectivo', 'Nota de Crédito'],
-            values: [valGalicia, valTarjeta, valMP, valEfectivo, valNC],
+            labels: ['Banco Galicia', 'Tarjeta de Crédito', 'Mercado Pago', 'Efectivo', 'Cheque', 'Nota de Crédito'],
+            values: [valGalicia, valTarjeta, valMP, valEfectivo, valCheque, valNC],
             total: totMetodos
         },
         categorias: {
@@ -3251,7 +3430,7 @@ function renderDesgloseCharts(payload) {
                 datasets: [{
                     data: hasData ? payload.metodos.values : [1],
                     backgroundColor: hasData 
-                        ? ['#ea580c', '#7c3aed', '#2563eb', '#10b981', '#0d9488'] 
+                        ? ['#ea580c', '#7c3aed', '#2563eb', '#10b981', '#0891b2', '#0d9488'] 
                         : ['#e2e8f0'],
                     borderColor: '#ffffff',
                     borderWidth: 2,
@@ -3729,6 +3908,857 @@ async function handleDeletePagoNoRegistrado(id) {
     }
 }
 
+// ==========================================
+// TAB 5: APARTADO IMPOSITIVO (IVA, PERCEPCIONES & AUDITORÍA FISCAL)
+// ==========================================
+
+let impositivoData = null;
+let impositivoSortKey = 'fecha_emision';
+let impositivoSortDesc = true;
+let impositivoSearchTimer = null;
+let currentDrawerItem = null;
+let fiscalRuleLinesState = [];
+
+function debounceImpositivoSearch() {
+    if (impositivoSearchTimer) clearTimeout(impositivoSearchTimer);
+    impositivoSearchTimer = setTimeout(() => fetchImpositivoData(), 220);
+}
+
+function resetImpositivoFilters() {
+    const elTipo = document.getElementById('imp-filter-tipo');
+    const elEst = document.getElementById('imp-filter-estado');
+    const elQ = document.getElementById('imp-search-input');
+    if (elTipo) elTipo.value = 'all';
+    if (elEst) elEst.value = 'all';
+    if (elQ) elQ.value = '';
+    fetchImpositivoData();
+}
+
+function filterImpositivoByEstado(estadoVal) {
+    const elEst = document.getElementById('imp-filter-estado');
+    if (elEst) elEst.value = estadoVal;
+    fetchImpositivoData();
+}
+
+async function fetchImpositivoData() {
+    const tbody = document.getElementById('tbl-impositivo-body');
+    const tipo = document.getElementById('imp-filter-tipo')?.value || 'all';
+    const estado = document.getElementById('imp-filter-estado')?.value || 'all';
+    const q = (document.getElementById('imp-search-input')?.value || '').trim();
+
+    try {
+        const qs = buildPeriodSucursalQuery({ tipo, estado, q });
+        const res = await fetch('/api/impositivo/resumen' + qs);
+        const data = await res.json();
+        if (!data || !data.success) {
+            showToast(data?.message || 'Error al cargar auditoría impositiva', 'error');
+            return;
+        }
+        impositivoData = data;
+        populateImpositivoTipos(data.tipos_disponibles || []);
+        renderImpositivoKPIs(data);
+        renderImpositivoCharts(data);
+        renderImpositivoTable();
+    } catch (e) {
+        console.error('Error cargando apartado impositivo:', e);
+        if (tbody) {
+            tbody.innerHTML = `<tr><td colspan="9" style="text-align: center; padding: 2rem; color: #dc2626; font-weight: 700;">Error de conexión al cargar datos fiscales.</td></tr>`;
+        }
+    }
+}
+
+function populateImpositivoTipos(tipos) {
+    const sel = document.getElementById('imp-filter-tipo');
+    if (!sel) return;
+    const prev = sel.value || 'all';
+    let html = '<option value="all">-- Todos los Tipos --</option>';
+    (tipos || []).forEach(t => {
+        const isSel = t === prev ? 'selected' : '';
+        html += `<option value="${escapeHtml(t)}" ${isSel}>${escapeHtml(t)}</option>`;
+    });
+    sel.innerHTML = html;
+}
+
+function renderImpositivoKPIs(data) {
+    const k = data.kpis || {};
+    const setTxt = (id, txt) => { const el = document.getElementById(id); if (el) el.textContent = txt; };
+
+    // Periodo y cobertura
+    const sucTxt = (currentSucursal && currentSucursal !== 'all') ? ` · ${currentSucursal}` : '';
+    const mesTxt = (currentMonth && currentMonth !== 'all') ? currentMonth : 'Todos los meses';
+    setTxt('imp-badge-periodo', `${mesTxt}${sucTxt}`);
+    setTxt('imp-badge-cobertura', `${k.pct_conciliacion_ocr || 0}% OCR · ${k.pct_detalle_arca || 0}% ARCA detallado`);
+    setTxt('imp-reglas-count', String((data.reglas_cuit || []).length));
+
+    // Card 1: Crédito Fiscal IVA
+    setTxt('imp-kpi-iva-total', formatCurrencyExact(k.credito_fiscal_iva_total || 0));
+    const elIvaBd = document.getElementById('imp-kpi-iva-breakdown');
+    if (elIvaBd) {
+        let pills = [
+            `<span style="background: #eff6ff; border: 1px solid #bfdbfe; color: #1e40af; padding: 2px 6px; border-radius: 5px;">21%: ${formatCurrency(k.iva_21 || 0)}</span>`,
+            `<span style="background: #f0f9ff; border: 1px solid #bae6fd; color: #0369a1; padding: 2px 6px; border-radius: 5px;">10,5%: ${formatCurrency(k.iva_10_5 || 0)}</span>`,
+            `<span style="background: #f5f3ff; border: 1px solid #ddd6fe; color: #6d28d9; padding: 2px 6px; border-radius: 5px;">27%: ${formatCurrency(k.iva_27 || 0)}</span>`
+        ];
+        if (Math.abs(k.iva_5 || 0) > 0.01) {
+            pills.push(`<span style="background: #f8fafc; border: 1px solid #cbd5e1; color: #334155; padding: 2px 6px; border-radius: 5px;">5%: ${formatCurrency(k.iva_5)}</span>`);
+        }
+        if (Math.abs(k.iva_2_5 || 0) > 0.01) {
+            pills.push(`<span style="background: #f8fafc; border: 1px solid #cbd5e1; color: #334155; padding: 2px 6px; border-radius: 5px;">2,5%: ${formatCurrency(k.iva_2_5)}</span>`);
+        }
+        elIvaBd.innerHTML = pills.join('');
+    }
+
+    // Card 2: Percepciones Recuperables
+    setTxt('imp-kpi-percep-total', formatCurrencyExact(k.percep_recuperables_total || 0));
+    setTxt('imp-kpi-percep-breakdown', `Percep. IVA: ${formatCurrency(k.percep_iva || 0)} · IIBB: ${formatCurrency(k.percep_iibb || 0)} · Gan.: ${formatCurrency(k.percep_ganancias || 0)}`);
+    const elPendPill = document.getElementById('imp-kpi-otros-pend-pill');
+    if (elPendPill) {
+        if (Math.abs(k.otros_pendiente_clasificar || 0) > 0.05) {
+            elPendPill.style.display = 'block';
+            elPendPill.innerHTML = `<button type="button" onclick="filterImpositivoByEstado('pendiente_otros')" style="background: #fffbeb; color: #b45309; border: 1px solid #fde68a; border-radius: 6px; padding: 3px 8px; font-size: 0.72rem; font-weight: 800; cursor: pointer;">
+                <i class="fa-solid fa-triangle-exclamation"></i> ${formatCurrency(k.otros_pendiente_clasificar)} sin clasificar (${k.cantidad_otros_pendientes || 0} comp.)
+            </button>`;
+        } else {
+            elPendPill.style.display = 'none';
+            elPendPill.innerHTML = '';
+        }
+    }
+
+    // Card 3: Costo Neto Deducible
+    setTxt('imp-kpi-costo-neto', formatCurrencyExact(k.costo_neto_deducible || 0));
+    const exNg = (k.neto_no_gravado || 0) + (k.op_exentas || 0);
+    setTxt(
+        'imp-kpi-costo-breakdown',
+        `Gravado: ${formatCurrency(k.neto_gravado_total || 0)} · Exento/NG: ${formatCurrency(exNg)} · B/C: ${formatCurrency(k.comprobantes_b_c || 0)} · Imp.Int: ${formatCurrency(k.imp_internos_no_recup || 0)}`
+    );
+
+    // Card 4: Total Facturado Bruto & Conciliación
+    setTxt('imp-kpi-bruto', formatCurrencyExact(k.total_facturado_bruto || 0));
+    setTxt('imp-kpi-neto-sub', `Neto c/ NC: ${formatCurrencyExact(k.total_facturado_neto || 0)} (${k.cantidad_nc || 0} NC)`);
+    setTxt('imp-kpi-ocr-pct', `${k.pct_conciliacion_ocr || 0}% (${k.cantidad_con_ocr || 0}/${k.cantidad_comprobantes || 0})`);
+    const bar = document.getElementById('imp-kpi-ocr-bar');
+    if (bar) bar.style.width = `${Math.min(100, Math.max(0, k.pct_conciliacion_ocr || 0))}%`;
+
+    const elAlBadge = document.getElementById('imp-kpi-alertas-badge');
+    if (elAlBadge) {
+        const nAl = k.cantidad_alertas || 0;
+        const nCrit = k.cantidad_alertas_criticas || 0;
+        elAlBadge.textContent = nAl > 0 ? `${nAl} alerta${nAl === 1 ? '' : 's'}` : 'Sin alertas';
+        if (nCrit > 0) {
+            elAlBadge.style.background = '#fef2f2';
+            elAlBadge.style.color = '#dc2626';
+            elAlBadge.style.border = '1px solid #fecaca';
+        } else if (nAl > 0) {
+            elAlBadge.style.background = '#fffbeb';
+            elAlBadge.style.color = '#b45309';
+            elAlBadge.style.border = '1px solid #fde68a';
+        } else {
+            elAlBadge.style.background = '#ecfdf5';
+            elAlBadge.style.color = '#059669';
+            elAlBadge.style.border = '1px solid #a7f3d0';
+        }
+    }
+}
+
+function renderImpositivoCharts(data) {
+    if (typeof Chart === 'undefined') return;
+
+    // 1. Distribución de Carga Fiscal por Alícuota y Tributo
+    const ctx1 = document.getElementById('chart-imp-carga-fiscal');
+    if (ctx1) {
+        if (chartImpCargaFiscal) chartImpCargaFiscal.destroy();
+        const cf = data.carga_fiscal_chart || { labels: [], values: [] };
+        const hasVal = (cf.values || []).some(v => v > 0);
+        chartImpCargaFiscal = new Chart(ctx1, {
+            type: 'doughnut',
+            data: {
+                labels: hasVal ? cf.labels : ['Sin datos'],
+                datasets: [{
+                    data: hasVal ? cf.values : [1],
+                    backgroundColor: hasVal
+                        ? ['#4f46e5', '#2563eb', '#0284c7', '#7c3aed', '#059669', '#f59e0b']
+                        : ['#e2e8f0'],
+                    borderColor: '#ffffff',
+                    borderWidth: 2
+                }]
+            },
+            options: {
+                responsive: true,
+                maintainAspectRatio: false,
+                cutout: '62%',
+                plugins: {
+                    legend: {
+                        position: 'right',
+                        labels: { boxWidth: 11, padding: 10, font: { weight: 'bold', family: "'Albert Sans', sans-serif", size: 11 }, color: '#334155' }
+                    },
+                    tooltip: {
+                        callbacks: {
+                            label: (ctx) => hasVal ? ` ${ctx.label}: ${formatCurrencyExact(ctx.raw)}` : 'Sin datos'
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    // 2. Top Proveedores por Crédito Fiscal & Percepciones (Barras Apiladas Horizontales)
+    const ctx2 = document.getElementById('chart-imp-top-proveedores');
+    if (ctx2) {
+        if (chartImpTopProveedores) chartImpTopProveedores.destroy();
+        const top = (data.top_proveedores_fiscal || []).slice(0, 8);
+        const labels = top.length ? top.map(t => truncateText(t.nombre || t.razon_social, 22)) : ['Sin datos'];
+        chartImpTopProveedores = new Chart(ctx2, {
+            type: 'bar',
+            data: {
+                labels,
+                datasets: [
+                    {
+                        label: 'IVA Crédito Fiscal',
+                        data: top.length ? top.map(t => Math.max(0, t.iva || 0)) : [0],
+                        backgroundColor: '#2563eb',
+                        borderRadius: 4
+                    },
+                    {
+                        label: 'Percepciones Recup.',
+                        data: top.length ? top.map(t => Math.max(0, t.percepciones || 0)) : [0],
+                        backgroundColor: '#059669',
+                        borderRadius: 4
+                    },
+                    {
+                        label: 'Otros Pend. Clasificar',
+                        data: top.length ? top.map(t => Math.max(0, t.otros_pendiente || 0)) : [0],
+                        backgroundColor: '#f59e0b',
+                        borderRadius: 4
+                    }
+                ]
+            },
+            options: {
+                indexAxis: 'y',
+                responsive: true,
+                maintainAspectRatio: false,
+                plugins: {
+                    legend: {
+                        position: 'bottom',
+                        labels: { boxWidth: 11, font: { weight: 'bold', family: "'Albert Sans', sans-serif", size: 11 }, color: '#334155' }
+                    },
+                    tooltip: {
+                        callbacks: {
+                            label: (ctx) => ` ${ctx.dataset.label}: ${formatCurrencyExact(ctx.raw)}`
+                        }
+                    }
+                },
+                scales: {
+                    x: {
+                        stacked: true,
+                        ticks: {
+                            callback: (val) => '$ ' + (val >= 1000000 ? (val / 1000000).toFixed(1) + 'M' : (val >= 1000 ? (val / 1000).toFixed(0) + 'k' : val))
+                        },
+                        grid: { color: 'rgba(226, 232, 240, 0.6)' }
+                    },
+                    y: { stacked: true, grid: { display: false } }
+                }
+            }
+        });
+    }
+}
+
+function sortImpositivoTable(key) {
+    if (impositivoSortKey === key) impositivoSortDesc = !impositivoSortDesc;
+    else {
+        impositivoSortKey = key;
+        impositivoSortDesc = true;
+    }
+    renderImpositivoTable();
+}
+
+function renderImpositivoTable() {
+    const tbody = document.getElementById('tbl-impositivo-body');
+    const badge = document.getElementById('imp-grid-count-badge');
+    if (!tbody) return;
+
+    const list = [...(impositivoData?.comprobantes || [])];
+    if (badge) badge.textContent = `${list.length} comprobantes`;
+
+    if (list.length === 0) {
+        tbody.innerHTML = `<tr><td colspan="9" style="text-align: center; padding: 2.2rem; color: #64748b; font-weight: 600;">No hay comprobantes para los filtros fiscales seleccionados.</td></tr>`;
+        return;
+    }
+
+    list.sort((a, b) => {
+        let va = a[impositivoSortKey];
+        let vb = b[impositivoSortKey];
+        if (typeof va === 'string') va = va.toLowerCase();
+        if (typeof vb === 'string') vb = vb.toLowerCase();
+        if (va < vb) return impositivoSortDesc ? 1 : -1;
+        if (va > vb) return impositivoSortDesc ? -1 : 1;
+        return 0;
+    });
+
+    const getEstadoPill = (x) => {
+        if (x.estado_code === 'alerta') {
+            return `<span style="background: #fef2f2; color: #dc2626; border: 1px solid #fecaca; font-size: 0.72rem; font-weight: 800; padding: 2px 8px; border-radius: 999px; white-space: nowrap;"><i class="fa-solid fa-triangle-exclamation"></i> ${escapeHtml(x.estado_badge)}</span>`;
+        }
+        if (x.estado_code === 'ocr') {
+            return `<span style="background: #ecfdf5; color: #047857; border: 1px solid #a7f3d0; font-size: 0.72rem; font-weight: 800; padding: 2px 8px; border-radius: 999px; white-space: nowrap;"><i class="fa-solid fa-circle-check"></i> Conciliado OCR</span>`;
+        }
+        if (x.estado_code === 'manual') {
+            return `<span style="background: #eff6ff; color: #1d4ed8; border: 1px solid #bfdbfe; font-size: 0.72rem; font-weight: 800; padding: 2px 8px; border-radius: 999px; white-space: nowrap;"><i class="fa-solid fa-user-check"></i> Auditado Manual</span>`;
+        }
+        if (x.estado_code === 'regla') {
+            return `<span style="background: #faf5ff; color: #6d28d9; border: 1px solid #e9d5ff; font-size: 0.72rem; font-weight: 800; padding: 2px 8px; border-radius: 999px; white-space: nowrap;"><i class="fa-solid fa-sliders"></i> Regla CUIT</span>`;
+        }
+        return `<span style="background: #f8fafc; color: #475569; border: 1px solid #cbd5e1; font-size: 0.72rem; font-weight: 700; padding: 2px 8px; border-radius: 999px; white-space: nowrap;">Solo ARCA</span>`;
+    };
+
+    tbody.innerHTML = list.map(x => {
+        const ncRowBg = x.has_critical_alert
+            ? 'background: #fef2f2;'
+            : (x.is_nc ? 'background: rgba(239, 68, 68, 0.035);' : '');
+        const numColor = x.is_nc ? '#dc2626' : '#0f172a';
+
+        // Mini resumen de alícuotas IVA en la celda
+        const ivaParts = [];
+        if (Math.abs(x.iva_21) > 0.01) ivaParts.push(`21%: ${formatCurrency(x.iva_21)}`);
+        if (Math.abs(x.iva_10_5) > 0.01) ivaParts.push(`10,5%: ${formatCurrency(x.iva_10_5)}`);
+        if (Math.abs(x.iva_27) > 0.01) ivaParts.push(`27%: ${formatCurrency(x.iva_27)}`);
+        if (Math.abs(x.iva_5) > 0.01) ivaParts.push(`5%: ${formatCurrency(x.iva_5)}`);
+        if (Math.abs(x.iva_2_5) > 0.01) ivaParts.push(`2,5%: ${formatCurrency(x.iva_2_5)}`);
+        const ivaSub = ivaParts.length > 0
+            ? `<div style="font-size: 0.68rem; color: #64748b; font-weight: 600;">${ivaParts.join(' · ')}</div>`
+            : (x.is_bc ? `<div style="font-size: 0.68rem; color: #64748b; font-weight: 600;">Comp. ${escapeHtml(x.letra)} (sin créd.)</div>` : '');
+
+        const netoPrimary = x.is_bc ? x.costo_neto_deducible : x.neto_gravado_total;
+        const noGravEx = (x.neto_no_gravado || 0) + (x.op_exentas || 0);
+        const netoSub = Math.abs(noGravEx) > 0.01
+            ? `<div style="font-size: 0.68rem; color: #64748b; font-weight: 600;">Ex/NG: ${formatCurrency(noGravEx)}</div>`
+            : '';
+
+        const percepSub = [];
+        if (Math.abs(x.percep_iva) > 0.01) percepSub.push(`IVA ${formatCurrency(x.percep_iva)}`);
+        if (Math.abs(x.percep_iibb) > 0.01) percepSub.push(`IIBB ${formatCurrency(x.percep_iibb)}`);
+        if (Math.abs(x.percep_ganancias) > 0.01) percepSub.push(`Gan ${formatCurrency(x.percep_ganancias)}`);
+
+        const otrosPendHtml = Math.abs(x.otros_pendiente_clasificar) > 0.05
+            ? `<div style="font-size: 0.68rem; color: #b45309; font-weight: 800;"><i class="fa-solid fa-clock"></i> Pend: ${formatCurrency(x.otros_pendiente_clasificar)}</div>`
+            : '';
+        const impIntHtml = Math.abs(x.imp_internos_no_recup) > 0.01
+            ? `<div style="font-weight: 700; color: #334155;">${formatCurrencyExact(x.imp_internos_no_recup)}</div><div style="font-size: 0.68rem; color: #64748b;">No recup.</div>`
+            : (otrosPendHtml ? '' : `<span style="color: #94a3b8;">-</span>`);
+
+        const warnDot = x.has_any_alert && !x.has_critical_alert
+            ? `<div style="font-size: 0.67rem; color: #b45309; font-weight: 700; margin-top: 2px;">Clasificar tributos</div>`
+            : '';
+
+        return `
+            <tr class="fiscal-audit-row" style="${ncRowBg}" onclick="openFiscalAuditDrawer(${x.id})" title="Clic para auditar detalle ARCA vs OCR y editar Otros Tributos">
+                <td style="font-family: monospace; font-size: 0.8rem; white-space: nowrap;">${escapeHtml(x.fecha_emision || '-')}</td>
+                <td style="white-space: nowrap;">
+                    <div style="font-weight: 800; font-size: 0.8rem; color: ${x.is_nc ? '#dc2626' : '#0f172a'};">${escapeHtml(x.tipo_label)}</div>
+                    <div style="font-family: monospace; font-size: 0.72rem; color: #64748b;">${escapeHtml(x.comprobante_fmt || '-')}</div>
+                </td>
+                <td>
+                    <div style="font-weight: 700; color: #0f172a; font-size: 0.83rem;">${escapeHtml(truncateText(x.display_name, 28))}</div>
+                    <div style="font-family: monospace; font-size: 0.72rem; color: #64748b;">CUIT ${escapeHtml(x.cuit || '-')}</div>
+                </td>
+                <td style="text-align: right; font-weight: 700; color: ${numColor};">
+                    ${formatCurrencyExact(netoPrimary)}
+                    ${netoSub}
+                </td>
+                <td style="text-align: right; font-weight: 800; color: ${x.is_nc ? '#dc2626' : '#1d4ed8'};">
+                    ${formatCurrencyExact(x.total_iva)}
+                    ${ivaSub}
+                </td>
+                <td style="text-align: right; font-weight: 700; color: ${Math.abs(x.percep_recuperables) > 0.01 ? (x.is_nc ? '#dc2626' : '#047857') : '#94a3b8'};">
+                    ${Math.abs(x.percep_recuperables) > 0.01 ? formatCurrencyExact(x.percep_recuperables) : '-'}
+                    ${percepSub.length ? `<div style="font-size: 0.67rem; color: #475569; font-weight: 600;">${percepSub.join(' · ')}</div>` : ''}
+                </td>
+                <td style="text-align: right;">
+                    ${impIntHtml}
+                    ${otrosPendHtml}
+                </td>
+                <td style="text-align: right; font-weight: 800; font-size: 0.88rem; color: ${numColor}; white-space: nowrap;">
+                    ${formatCurrencyExact(x.imp_total)}
+                </td>
+                <td style="text-align: center;">
+                    ${getEstadoPill(x)}
+                    ${warnDot}
+                </td>
+            </tr>
+        `;
+    }).join('');
+}
+
+// --- Drawer Lateral de Auditoría Fiscal ---
+function openFiscalAuditDrawer(arcaId) {
+    const item = (impositivoData?.comprobantes || []).find(x => x.id === arcaId);
+    if (!item) return;
+    currentDrawerItem = item;
+
+    document.getElementById('drawer-arca-id').value = item.id;
+    document.getElementById('drawer-fiscal-title').textContent = `${item.tipo_label} · ${item.comprobante_fmt || '#' + item.id}`;
+    document.getElementById('drawer-fiscal-subtitle').textContent = `${item.denominacion_emisor} · CUIT ${item.cuit || '-'} · Fecha ${item.fecha_emision} · CAE ${item.cae || '-'}`;
+
+    const badge = document.getElementById('drawer-fiscal-badge');
+    if (badge) {
+        badge.textContent = item.estado_badge;
+        badge.style.background = item.has_critical_alert ? '#fef2f2' : (item.has_ocr_match ? '#ecfdf5' : '#eff6ff');
+        badge.style.color = item.has_critical_alert ? '#dc2626' : (item.has_ocr_match ? '#047857' : '#1d4ed8');
+        badge.style.border = `1px solid ${item.has_critical_alert ? '#fecaca' : (item.has_ocr_match ? '#a7f3d0' : '#bfdbfe')}`;
+    }
+
+    // Alertas y conciliación
+    const elAl = document.getElementById('drawer-fiscal-alerts');
+    if (elAl) {
+        let alHtml = '';
+        if (item.conciliacion_ok) {
+            alHtml += `<div style="background: #ecfdf5; border: 1px solid #a7f3d0; color: #047857; border-radius: 8px; padding: 0.5rem 0.8rem; font-size: 0.78rem; font-weight: 700; margin-bottom: 6px;">
+                <i class="fa-solid fa-check-double"></i> Fórmula de conciliación matemática OK (tolerancia ±$0,05).${item.is_nc ? ' Nota de Crédito con signo negativo (-1) aplicado.' : ''}
+            </div>`;
+        }
+        (item.alertas || []).forEach(a => {
+            const bg = a.nivel === 'error' ? '#fef2f2' : (a.nivel === 'warning' ? '#fffbeb' : '#eff6ff');
+            const brd = a.nivel === 'error' ? '#fecaca' : (a.nivel === 'warning' ? '#fde68a' : '#bfdbfe');
+            const clr = a.nivel === 'error' ? '#b91c1c' : (a.nivel === 'warning' ? '#b45309' : '#1e40af');
+            alHtml += `<div style="background: ${bg}; border: 1px solid ${brd}; color: ${clr}; border-radius: 8px; padding: 0.5rem 0.8rem; font-size: 0.78rem; font-weight: 700; margin-bottom: 6px;">
+                <i class="fa-solid fa-triangle-exclamation"></i> ${escapeHtml(a.mensaje)}
+            </div>`;
+        });
+        elAl.innerHTML = alHtml;
+    }
+
+    // Columna Izquierda: ARCA
+    const rowKv = (lbl, val, bold = false) => `
+        <div style="display: flex; justify-content: space-between; padding: 3px 0; border-bottom: 1px dashed #e2e8f0;">
+            <span style="color: #475569; font-weight: ${bold ? '800' : '600'};">${lbl}</span>
+            <strong style="color: ${val < 0 ? '#dc2626' : '#0f172a'}; font-family: 'JetBrains Mono', monospace;">${formatCurrencyExact(val)}</strong>
+        </div>
+    `;
+    const elArca = document.getElementById('drawer-arca-details');
+    if (elArca) {
+        let html = '';
+        if (Math.abs(item.neto_grav_21) > 0.01 || Math.abs(item.iva_21) > 0.01) {
+            html += rowKv('Neto Grav. 21%', item.neto_grav_21) + rowKv('IVA 21%', item.iva_21);
+        }
+        if (Math.abs(item.neto_grav_10_5) > 0.01 || Math.abs(item.iva_10_5) > 0.01) {
+            html += rowKv('Neto Grav. 10,5%', item.neto_grav_10_5) + rowKv('IVA 10,5%', item.iva_10_5);
+        }
+        if (Math.abs(item.neto_grav_27) > 0.01 || Math.abs(item.iva_27) > 0.01) {
+            html += rowKv('Neto Grav. 27%', item.neto_grav_27) + rowKv('IVA 27%', item.iva_27);
+        }
+        if (Math.abs(item.neto_grav_5) > 0.01 || Math.abs(item.iva_5) > 0.01) {
+            html += rowKv('Neto Grav. 5%', item.neto_grav_5) + rowKv('IVA 5%', item.iva_5);
+        }
+        if (Math.abs(item.neto_grav_2_5) > 0.01 || Math.abs(item.iva_2_5) > 0.01) {
+            html += rowKv('Neto Grav. 2,5%', item.neto_grav_2_5) + rowKv('IVA 2,5%', item.iva_2_5);
+        }
+        if (Math.abs(item.neto_grav_0) > 0.01) html += rowKv('Neto Grav. 0%', item.neto_grav_0);
+        html += rowKv('Neto Gravado Total', item.neto_gravado_total, true);
+        if (Math.abs(item.neto_no_gravado) > 0.01) html += rowKv('Neto No Gravado', item.neto_no_gravado);
+        if (Math.abs(item.op_exentas) > 0.01) html += rowKv('Op. Exentas', item.op_exentas);
+        html += rowKv('Total IVA Crédito', item.total_iva, true);
+        html += rowKv('Otros Tributos (ARCA)', item.otros_tributos, true);
+        html += rowKv('Importe Total', item.imp_total, true);
+        elArca.innerHTML = html;
+    }
+
+    // Columna Derecha: OCR
+    const elOcr = document.getElementById('drawer-ocr-details');
+    if (elOcr) {
+        if (item.ocr_info) {
+            const fo = item.ocr_info.fiscal_ocr || {};
+            let html = `
+                <div style="font-weight: 700; color: #0f766e; margin-bottom: 6px;">
+                    <i class="fa-solid fa-file-check"></i> ${escapeHtml(item.ocr_info.filename || 'Factura procesada')}
+                </div>
+                <div style="font-size: 0.74rem; color: #475569; margin-bottom: 8px;">
+                    Match: <strong>${escapeHtml(item.ocr_info.match_metodo || 'Automático')}</strong> · Total PDF: <strong>${formatCurrencyExact(item.ocr_info.total || 0)}</strong>
+                </div>
+            `;
+            if (fo && Number(fo.otros_tributos_total || 0) > 0) {
+                html += rowKv('OCR Percep. IVA', fo.percep_iva || 0);
+                html += rowKv(`OCR Percep. IIBB (${fo.percep_iibb_jurisdiccion || 'General'})`, fo.percep_iibb || 0);
+                html += rowKv('OCR Percep. Ganancias', fo.percep_ganancias || 0);
+                html += rowKv('OCR Imp. Internos', fo.imp_internos || 0);
+            } else {
+                html += `<div style="background: #ffffff; border: 1px dashed #5eead4; border-radius: 8px; padding: 0.65rem; font-size: 0.76rem; color: #134e4a; font-weight: 600;">
+                    PDF vinculado correctamente. No se detectaron líneas de percepciones en texto nativo (puede tratarse de escaneo imagen o factura sin percepciones). Podés imputar manualmente abajo o crear una regla por CUIT.
+                </div>`;
+            }
+            elOcr.innerHTML = html;
+        } else {
+            elOcr.innerHTML = `<div style="background: #ffffff; border: 1px dashed #cbd5e1; border-radius: 8px; padding: 0.85rem; font-size: 0.78rem; color: #475569; font-weight: 600;">
+                <i class="fa-solid fa-circle-info" style="color: #64748b;"></i> Comprobante presente <strong>solo en ARCA</strong> (sin PDF procesado en OCR todavía).<br><br>
+                Usá el formulario inferior para clasificar <strong>Otros Tributos</strong> manualmente o creá una <strong>Regla por CUIT</strong> reutilizable.
+            </div>`;
+        }
+    }
+
+    // Precargar inputs del editor (valores absolutos positivos)
+    document.getElementById('drawer-otros-target-label').textContent =
+        `Otros Tributos ARCA a clasificar: ${formatCurrencyExact(item.otros_tributos_abs || 0)} · Origen actual: ${(item.otros_origen || 'ninguno').toUpperCase()}`;
+    document.getElementById('drawer-percep-iva').value = Math.abs(item.percep_iva || 0) || '';
+    document.getElementById('drawer-percep-iibb').value = Math.abs(item.percep_iibb || 0) || '';
+    document.getElementById('drawer-iibb-jur').value = item.percep_iibb_jurisdiccion || 'ARBA (Bs. As.)';
+    document.getElementById('drawer-percep-gan').value = Math.abs(item.percep_ganancias || 0) || '';
+    document.getElementById('drawer-imp-internos').value = Math.abs(item.imp_internos_no_recup || 0) || '';
+    document.getElementById('drawer-otros-notas').value = item.otros_notas || '';
+    updateDrawerOtrosBalance();
+
+    document.getElementById('fiscal-audit-drawer').style.display = 'flex';
+}
+
+function closeFiscalAuditDrawer() {
+    const d = document.getElementById('fiscal-audit-drawer');
+    if (d) d.style.display = 'none';
+    currentDrawerItem = null;
+}
+
+function updateDrawerOtrosBalance() {
+    const target = Number(currentDrawerItem?.otros_tributos_abs || 0);
+    const v1 = parseFloat(document.getElementById('drawer-percep-iva')?.value || 0) || 0;
+    const v2 = parseFloat(document.getElementById('drawer-percep-iibb')?.value || 0) || 0;
+    const v3 = parseFloat(document.getElementById('drawer-percep-gan')?.value || 0) || 0;
+    const v4 = parseFloat(document.getElementById('drawer-imp-internos')?.value || 0) || 0;
+    const sum = Math.round((v1 + v2 + v3 + v4) * 100) / 100;
+    const diff = Math.round((target - sum) * 100) / 100;
+    const el = document.getElementById('drawer-otros-balance');
+    if (!el) return;
+    if (Math.abs(diff) <= 0.05) {
+        el.style.background = '#ecfdf5';
+        el.style.borderColor = '#a7f3d0';
+        el.innerHTML = `<span>Imputado: <strong>${formatCurrencyExact(sum)}</strong></span><span style="color: #047857;"><i class="fa-solid fa-check-circle"></i> Cuadra exacto</span>`;
+    } else if (diff > 0.05) {
+        el.style.background = '#fffbeb';
+        el.style.borderColor = '#fde68a';
+        el.innerHTML = `<span>Imputado: <strong>${formatCurrencyExact(sum)}</strong></span><span style="color: #b45309;">Resta clasificar: ${formatCurrencyExact(diff)}</span>`;
+    } else {
+        el.style.background = '#fef2f2';
+        el.style.borderColor = '#fecaca';
+        el.innerHTML = `<span>Imputado: <strong>${formatCurrencyExact(sum)}</strong></span><span style="color: #dc2626;">Excede ARCA por ${formatCurrencyExact(Math.abs(diff))}</span>`;
+    }
+}
+
+async function handleSaveDrawerOtrosTributos(e) {
+    e.preventDefault();
+    const arcaId = document.getElementById('drawer-arca-id').value;
+    if (!arcaId) return;
+    const payload = {
+        percep_iva: parseFloat(document.getElementById('drawer-percep-iva').value || 0) || 0,
+        percep_iibb: parseFloat(document.getElementById('drawer-percep-iibb').value || 0) || 0,
+        percep_iibb_jurisdiccion: document.getElementById('drawer-iibb-jur').value || 'ARBA (Bs. As.)',
+        percep_ganancias: parseFloat(document.getElementById('drawer-percep-gan').value || 0) || 0,
+        imp_internos_no_recup: parseFloat(document.getElementById('drawer-imp-internos').value || 0) || 0,
+        notas: (document.getElementById('drawer-otros-notas').value || '').trim()
+    };
+    try {
+        const res = await fetch(`/api/impositivo/comprobante/${arcaId}/otros_tributos`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload)
+        });
+        const data = await res.json();
+        if (data.success) {
+            showToast(data.message || 'Imputación fiscal guardada', 'success');
+            closeFiscalAuditDrawer();
+            await fetchImpositivoData();
+        } else {
+            showToast(data.message || 'Error guardando imputación', 'error');
+        }
+    } catch (err) {
+        showToast('Error de conexión al guardar imputación', 'error');
+    }
+}
+
+async function handleResetDrawerOtrosTributos() {
+    const arcaId = document.getElementById('drawer-arca-id').value;
+    if (!arcaId) return;
+    try {
+        const res = await fetch(`/api/impositivo/comprobante/${arcaId}/otros_tributos`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ reset: true })
+        });
+        const data = await res.json();
+        if (data.success) {
+            showToast(data.message || 'Imputación manual removida', 'info');
+            closeFiscalAuditDrawer();
+            await fetchImpositivoData();
+        }
+    } catch (err) {
+        showToast('Error limpiando imputación manual', 'error');
+    }
+}
+
+function openRuleModalForCurrentDrawer() {
+    const item = currentDrawerItem;
+    closeFiscalAuditDrawer();
+    openModalFiscalReglas(item?.cuit_clean || item?.cuit || '', item?.denominacion_emisor || '');
+}
+
+// --- Modal Reglas Fiscales por CUIT (Nivel 2) ---
+function openModalFiscalReglas(prefillCuit = '', prefillNombre = '') {
+    document.getElementById('regla-cuit').value = prefillCuit || '';
+    document.getElementById('regla-prov-nombre').value = prefillNombre || '';
+    document.getElementById('regla-notas').value = '';
+    fiscalRuleLinesState = [
+        { tipo: 'percep_iibb', modo: 'porcentaje_otros', porcentaje: 100, jurisdiccion: 'ARBA (Bs. As.)' }
+    ];
+    renderFiscalRuleLines();
+    renderFiscalReglasTable();
+    document.getElementById('modal-fiscal-reglas').style.display = 'flex';
+}
+
+function closeModalFiscalReglas() {
+    const m = document.getElementById('modal-fiscal-reglas');
+    if (m) m.style.display = 'none';
+}
+
+function addFiscalRuleLine() {
+    fiscalRuleLinesState.push({ tipo: 'percep_iva', modo: 'alicuota_neto', porcentaje: 3, jurisdiccion: 'ARBA (Bs. As.)' });
+    renderFiscalRuleLines();
+}
+
+function removeFiscalRuleLine(idx) {
+    if (fiscalRuleLinesState.length <= 1) return;
+    fiscalRuleLinesState.splice(idx, 1);
+    renderFiscalRuleLines();
+}
+
+function onFiscalRuleLineChange(idx, field, val) {
+    if (!fiscalRuleLinesState[idx]) return;
+    fiscalRuleLinesState[idx][field] = field === 'porcentaje' ? (parseFloat(val) || 0) : val;
+    if (field === 'tipo') renderFiscalRuleLines();
+}
+
+function renderFiscalRuleLines() {
+    const cont = document.getElementById('regla-lines-container');
+    if (!cont) return;
+    const canDel = fiscalRuleLinesState.length > 1;
+    cont.innerHTML = fiscalRuleLinesState.map((rl, idx) => `
+        <div style="display: grid; grid-template-columns: 1fr 1fr 85px ${rl.tipo === 'percep_iibb' ? '130px' : ''} ${canDel ? '30px' : ''}; gap: 6px; align-items: center;">
+            <select onchange="onFiscalRuleLineChange(${idx}, 'tipo', this.value)" style="padding: 0.42rem; border-radius: 7px; border: 1px solid #cbd5e1; font-weight: 700; font-size: 0.8rem; color: #0f172a; background: #ffffff;">
+                <option value="percep_iibb" ${rl.tipo === 'percep_iibb' ? 'selected' : ''}>Percepción IIBB</option>
+                <option value="percep_iva" ${rl.tipo === 'percep_iva' ? 'selected' : ''}>Percepción IVA</option>
+                <option value="percep_ganancias" ${rl.tipo === 'percep_ganancias' ? 'selected' : ''}>Percepción Ganancias</option>
+                <option value="imp_internos_no_recup" ${rl.tipo === 'imp_internos_no_recup' ? 'selected' : ''}>Imp. Internos (Costo)</option>
+            </select>
+            <select onchange="onFiscalRuleLineChange(${idx}, 'modo', this.value)" style="padding: 0.42rem; border-radius: 7px; border: 1px solid #cbd5e1; font-weight: 600; font-size: 0.8rem; color: #0f172a; background: #ffffff;">
+                <option value="porcentaje_otros" ${rl.modo === 'porcentaje_otros' ? 'selected' : ''}>% de Otros Tributos</option>
+                <option value="alicuota_neto" ${rl.modo === 'alicuota_neto' ? 'selected' : ''}>% Alícuota s/ Neto</option>
+            </select>
+            <input type="number" step="0.01" min="0.01" max="100" value="${rl.porcentaje}" oninput="onFiscalRuleLineChange(${idx}, 'porcentaje', this.value)" placeholder="%" style="padding: 0.42rem; border-radius: 7px; border: 1px solid #cbd5e1; font-weight: 700; font-size: 0.82rem; color: #0f172a; text-align: right; box-sizing: border-box;">
+            ${rl.tipo === 'percep_iibb' ? `
+                <select onchange="onFiscalRuleLineChange(${idx}, 'jurisdiccion', this.value)" style="padding: 0.42rem; border-radius: 7px; border: 1px solid #cbd5e1; font-weight: 600; font-size: 0.78rem; color: #0f172a; background: #ffffff;">
+                    <option value="ARBA (Bs. As.)" ${rl.jurisdiccion === 'ARBA (Bs. As.)' ? 'selected' : ''}>ARBA</option>
+                    <option value="AGIP (CABA)" ${rl.jurisdiccion === 'AGIP (CABA)' ? 'selected' : ''}>AGIP</option>
+                    <option value="Convenio Multilateral" ${rl.jurisdiccion === 'Convenio Multilateral' ? 'selected' : ''}>Conv. Mult.</option>
+                    <option value="IIBB General" ${rl.jurisdiccion === 'IIBB General' ? 'selected' : ''}>Otra</option>
+                </select>
+            ` : ''}
+            ${canDel ? `<button type="button" onclick="removeFiscalRuleLine(${idx})" style="background: #fef2f2; color: #dc2626; border: 1px solid #fecaca; border-radius: 7px; height: 30px; cursor: pointer; font-weight: 800;">&times;</button>` : ''}
+        </div>
+    `).join('');
+}
+
+function renderFiscalReglasTable() {
+    const tbody = document.getElementById('tbl-fiscal-reglas-body');
+    if (!tbody) return;
+    const reglas = impositivoData?.reglas_cuit || [];
+    if (!reglas.length) {
+        tbody.innerHTML = `<tr><td colspan="4" style="text-align: center; padding: 1.2rem; color: #64748b;">No hay reglas fiscales por CUIT cargadas todavía.</td></tr>`;
+        return;
+    }
+    const labelsTipo = {
+        percep_iva: 'Percep. IVA',
+        percep_iibb: 'Percep. IIBB',
+        percep_ganancias: 'Percep. Ganancias',
+        imp_internos_no_recup: 'Imp. Internos (Costo)'
+    };
+    tbody.innerHTML = reglas.map(r => {
+        const desc = (r.reglas || []).map(x => {
+            const base = x.modo === 'alicuota_neto' ? 's/Neto' : 'de Otros Trib.';
+            const jur = x.jurisdiccion ? ` (${x.jurisdiccion})` : '';
+            return `<span style="display: inline-block; background: #f1f5f9; border: 1px solid #cbd5e1; color: #0f172a; font-size: 0.72rem; font-weight: 700; padding: 2px 6px; border-radius: 5px; margin: 2px;">${labelsTipo[x.tipo] || x.tipo}${jur}: ${x.porcentaje}% ${base}</span>`;
+        }).join('');
+        return `
+            <tr>
+                <td style="font-family: monospace; font-weight: 700;">${escapeHtml(r.cuit)}</td>
+                <td style="font-weight: 700; color: #0f172a;">${escapeHtml(r.proveedor_nombre || '-')}</td>
+                <td>${desc}</td>
+                <td style="text-align: center;">
+                    <button type="button" onclick="deleteFiscalRegla(${r.id})" style="background: #fef2f2; color: #dc2626; border: 1px solid #fecaca; border-radius: 6px; padding: 3px 8px; cursor: pointer;" title="Eliminar regla">
+                        <i class="fa-solid fa-trash"></i>
+                    </button>
+                </td>
+            </tr>
+        `;
+    }).join('');
+}
+
+async function handleSaveFiscalRegla(e) {
+    e.preventDefault();
+    const cuit = (document.getElementById('regla-cuit').value || '').trim();
+    const proveedor_nombre = (document.getElementById('regla-prov-nombre').value || '').trim();
+    const notas = (document.getElementById('regla-notas').value || '').trim();
+    try {
+        const res = await fetch('/api/impositivo/reglas_cuit', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ cuit, proveedor_nombre, reglas: fiscalRuleLinesState, notas })
+        });
+        const data = await res.json();
+        if (data.success) {
+            showToast('Regla fiscal guardada y aplicada automáticamente', 'success');
+            await fetchImpositivoData();
+            renderFiscalReglasTable();
+        } else {
+            showToast(data.message || 'Error guardando regla', 'error');
+        }
+    } catch (err) {
+        showToast('Error de conexión al guardar regla CUIT', 'error');
+    }
+}
+
+async function deleteFiscalRegla(ruleId) {
+    try {
+        const res = await fetch(`/api/impositivo/reglas_cuit/${ruleId}`, { method: 'DELETE' });
+        const data = await res.json();
+        if (data.success) {
+            showToast('Regla eliminada', 'info');
+            await fetchImpositivoData();
+            renderFiscalReglasTable();
+        }
+    } catch (err) {
+        showToast('Error eliminando regla', 'error');
+    }
+}
+
+// --- Modal Asiento Contable Resumen ---
+function openModalFiscalAsiento() {
+    const as = impositivoData?.asiento_contable;
+    if (!as) {
+        showToast('Primero cargá el Apartado Impositivo', 'info');
+        return;
+    }
+    document.getElementById('asiento-subtitle').textContent = `Período: ${as.periodo} · Sucursal: ${as.sucursal}`;
+    const tbody = document.getElementById('tbl-fiscal-asiento-body');
+    if (tbody) {
+        let html = (as.lineas || []).map(l => `
+            <tr>
+                <td style="font-family: monospace; font-size: 0.78rem; color: #475569; font-weight: 700;">${escapeHtml(l.codigo)}</td>
+                <td style="font-weight: 700; color: #0f172a;">${escapeHtml(l.cuenta)}</td>
+                <td style="font-size: 0.78rem; color: #64748b;">${escapeHtml(l.detalle)}</td>
+                <td style="text-align: right; font-family: 'JetBrains Mono', monospace; font-weight: 700; color: ${l.debe > 0 ? '#0f172a' : '#94a3b8'};">${l.debe > 0 ? formatCurrencyExact(l.debe) : '-'}</td>
+                <td style="text-align: right; font-family: 'JetBrains Mono', monospace; font-weight: 700; color: ${l.haber > 0 ? '#1d4ed8' : '#94a3b8'};">${l.haber > 0 ? formatCurrencyExact(l.haber) : '-'}</td>
+            </tr>
+        `).join('');
+        html += `
+            <tr style="background: #eff6ff; font-weight: 800;">
+                <td colspan="3" style="text-align: right; color: #0f172a;">TOTALES ASIENTO</td>
+                <td style="text-align: right; font-family: 'JetBrains Mono', monospace; color: #0f172a;">${formatCurrencyExact(as.total_debe)}</td>
+                <td style="text-align: right; font-family: 'JetBrains Mono', monospace; color: #1d4ed8;">${formatCurrencyExact(as.total_haber)}</td>
+            </tr>
+        `;
+        tbody.innerHTML = html;
+    }
+    const badge = document.getElementById('asiento-status-badge');
+    if (badge) {
+        badge.textContent = as.cuadrado ? '✔ ASIENTO CUADRADO (DEBE = HABER)' : `⚠ DIFERENCIA: ${formatCurrencyExact(as.diferencia)}`;
+        badge.style.background = as.cuadrado ? '#ecfdf5' : '#fef2f2';
+        badge.style.color = as.cuadrado ? '#047857' : '#dc2626';
+        badge.style.border = `1px solid ${as.cuadrado ? '#a7f3d0' : '#fecaca'}`;
+    }
+    document.getElementById('modal-fiscal-asiento').style.display = 'flex';
+}
+
+function closeModalFiscalAsiento() {
+    const m = document.getElementById('modal-fiscal-asiento');
+    if (m) m.style.display = 'none';
+}
+
+function copyAsientoContable() {
+    const as = impositivoData?.asiento_contable;
+    if (!as) return;
+    const lines = [
+        `ASIENTO RESUMEN COMPRAS — ${as.periodo} (${as.sucursal})`,
+        `Código\tCuenta\tDEBE\tHABER`,
+        ...(as.lineas || []).map(l => `${l.codigo}\t${l.cuenta}\t${l.debe.toFixed(2)}\t${l.haber.toFixed(2)}`),
+        `\tTOTALES\t${as.total_debe.toFixed(2)}\t${as.total_haber.toFixed(2)}`
+    ].join('\n');
+    navigator.clipboard.writeText(lines).then(
+        () => showToast('Asiento contable copiado al portapapeles (listo para pegar en Excel)', 'success'),
+        () => showToast('No se pudo copiar al portapapeles', 'error')
+    );
+}
+
+// --- Acciones: Subir ARCA (.xlsx/.csv), Cruzar OCR y Exportar DDJJ ---
+function triggerImportArcaImpositivo() {
+    const inp = document.getElementById('input-impositivo-arca');
+    if (inp) {
+        inp.value = '';
+        inp.click();
+    }
+}
+
+async function handleImportArcaImpositivo(event) {
+    const file = event.target?.files?.[0];
+    if (!file) return;
+    const formData = new FormData();
+    formData.append('file', file);
+    showToast(`Procesando archivo ARCA (${file.name}) y ejecutando cruce OCR...`, 'info');
+    try {
+        const res = await fetch('/api/impositivo/import_arca', { method: 'POST', body: formData });
+        const data = await res.json();
+        if (data.success) {
+            showToast(data.message || 'Archivo ARCA procesado correctamente', 'success');
+            await loadMonths();
+            await fetchAllData();
+            await fetchImpositivoData();
+        } else {
+            showToast(data.message || 'Error importando archivo ARCA', 'error');
+        }
+    } catch (err) {
+        showToast('Error de conexión al subir archivo ARCA', 'error');
+    }
+}
+
+async function runImpositivoCruzarOcr() {
+    const btn = document.getElementById('btn-imp-cruzar-ocr');
+    if (btn) {
+        btn.disabled = true;
+        btn.innerHTML = `<i class="fa-solid fa-spinner fa-spin"></i> Cruzando...`;
+    }
+    try {
+        const res = await fetch('/api/impositivo/cruzar_ocr', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ mes: currentMonth || 'all', backfill_csv_local: true, usar_ocr_imagenes: false })
+        });
+        const data = await res.json();
+        if (data.success) {
+            showToast(data.message || 'Cruce OCR y detalle ARCA actualizado', 'success');
+            await fetchImpositivoData();
+        } else {
+            showToast(data.message || 'Error en cruce OCR', 'error');
+        }
+    } catch (err) {
+        showToast('Error de conexión ejecutando cruce OCR', 'error');
+    } finally {
+        if (btn) {
+            btn.disabled = false;
+            btn.innerHTML = `<i class="fa-solid fa-arrows-rotate"></i> Cruzar OCR / CSV`;
+        }
+    }
+}
+
+function exportarImpositivoExcel() {
+    const tipo = document.getElementById('imp-filter-tipo')?.value || 'all';
+    const estado = document.getElementById('imp-filter-estado')?.value || 'all';
+    const q = (document.getElementById('imp-search-input')?.value || '').trim();
+    const qs = buildPeriodSucursalQuery({ tipo, estado, q });
+    window.location.href = '/api/impositivo/export_excel' + qs;
+}
+
 // Exponer funciones globales para eventos inline en el HTML
 window.onSucursalChange = onSucursalChange;
 window.onSucursalSelectChange = onSucursalSelectChange;
@@ -3748,16 +4778,55 @@ window.applyQuickNcStock = applyQuickNcStock;
 window.addPaymentSplitLine = addPaymentSplitLine;
 window.removePaymentSplitLine = removePaymentSplitLine;
 window.onPaymentSplitMethodChange = onPaymentSplitMethodChange;
+window.onPaymentSplitFechaAcredChange = onPaymentSplitFechaAcredChange;
+window.onSinglePagoMethodChange = onSinglePagoMethodChange;
 window.onPaymentSplitAmountInput = onPaymentSplitAmountInput;
 window.openModalGestionNC = openModalGestionNC;
 window.closeModalGestionNC = closeModalGestionNC;
 window.handleConfirmDescartarNC = handleConfirmDescartarNC;
 window.handleConfirmRestaurarNC = handleConfirmRestaurarNC;
 window.restaurarNcCloud = restaurarNcCloud;
+window.fetchImpositivoData = fetchImpositivoData;
+window.debounceImpositivoSearch = debounceImpositivoSearch;
+window.resetImpositivoFilters = resetImpositivoFilters;
+window.filterImpositivoByEstado = filterImpositivoByEstado;
+window.sortImpositivoTable = sortImpositivoTable;
+window.openFiscalAuditDrawer = openFiscalAuditDrawer;
+window.closeFiscalAuditDrawer = closeFiscalAuditDrawer;
+window.updateDrawerOtrosBalance = updateDrawerOtrosBalance;
+window.handleSaveDrawerOtrosTributos = handleSaveDrawerOtrosTributos;
+window.handleResetDrawerOtrosTributos = handleResetDrawerOtrosTributos;
+window.openRuleModalForCurrentDrawer = openRuleModalForCurrentDrawer;
+window.openModalFiscalReglas = openModalFiscalReglas;
+window.closeModalFiscalReglas = closeModalFiscalReglas;
+window.addFiscalRuleLine = addFiscalRuleLine;
+window.removeFiscalRuleLine = removeFiscalRuleLine;
+window.onFiscalRuleLineChange = onFiscalRuleLineChange;
+window.handleSaveFiscalRegla = handleSaveFiscalRegla;
+window.deleteFiscalRegla = deleteFiscalRegla;
+window.openModalFiscalAsiento = openModalFiscalAsiento;
+window.closeModalFiscalAsiento = closeModalFiscalAsiento;
+window.copyAsientoContable = copyAsientoContable;
+window.triggerImportArcaImpositivo = triggerImportArcaImpositivo;
+window.handleImportArcaImpositivo = handleImportArcaImpositivo;
+window.runImpositivoCruzarOcr = runImpositivoCruzarOcr;
+function openModalFiscalWiki() {
+    const m = document.getElementById('modal-fiscal-wiki');
+    if (m) m.style.display = 'flex';
+}
+
+function closeModalFiscalWiki() {
+    const m = document.getElementById('modal-fiscal-wiki');
+    if (m) m.style.display = 'none';
+}
+
+window.openModalFiscalWiki = openModalFiscalWiki;
+window.closeModalFiscalWiki = closeModalFiscalWiki;
+window.exportarImpositivoExcel = exportarImpositivoExcel;
 window.escapeHtml = escapeHtml;
 window.escapeHTML = escapeHtml;
 
-// Cerrar modal al hacer clic en el backdrop oscuro
+// Cerrar modales con clic en backdrop o tecla Escape
 document.addEventListener('DOMContentLoaded', () => {
     const modalPnr = document.getElementById('modal-pago-no-registrado');
     if (modalPnr) {
@@ -3765,5 +4834,10 @@ document.addEventListener('DOMContentLoaded', () => {
             if (e.target === modalPnr) closeModalPagoNoRegistrado();
         });
     }
+    document.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape') {
+            closeModalFiscalWiki();
+        }
+    });
 });
 

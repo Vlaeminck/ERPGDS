@@ -216,6 +216,36 @@ def init_db(seed_samples=False):
         cursor.execute("ALTER TABLE arca_compras_csv ADD COLUMN motivo_descarte TEXT DEFAULT ''")
     except Exception:
         pass
+    try:
+        cursor.execute("ALTER TABLE arca_compras_csv ADD COLUMN fecha_acreditacion TEXT DEFAULT ''")
+    except Exception:
+        pass
+    # Columnas fiscales detalladas de ARCA (Mis Comprobantes Recibidos) y desglose manual de Otros Tributos
+    for _col_def in (
+        "neto_grav_0 REAL DEFAULT 0",
+        "neto_grav_2_5 REAL DEFAULT 0",
+        "iva_2_5 REAL DEFAULT 0",
+        "neto_grav_5 REAL DEFAULT 0",
+        "iva_5 REAL DEFAULT 0",
+        "neto_grav_10_5 REAL DEFAULT 0",
+        "iva_10_5 REAL DEFAULT 0",
+        "neto_grav_21 REAL DEFAULT 0",
+        "iva_21 REAL DEFAULT 0",
+        "neto_grav_27 REAL DEFAULT 0",
+        "iva_27 REAL DEFAULT 0",
+        "neto_gravado_total REAL DEFAULT 0",
+        "neto_no_gravado REAL DEFAULT 0",
+        "op_exentas REAL DEFAULT 0",
+        "otros_tributos REAL DEFAULT 0",
+        "moneda TEXT DEFAULT '$'",
+        "tipo_cambio REAL DEFAULT 1",
+        "fiscal_detalle_cargado INTEGER DEFAULT 0",
+        "otros_tributos_detalle_json TEXT DEFAULT ''",
+    ):
+        try:
+            cursor.execute(f"ALTER TABLE arca_compras_csv ADD COLUMN {_col_def}")
+        except Exception:
+            pass
 
     # Deduplicación automática de comprobantes ARCA
     try:
@@ -271,6 +301,10 @@ def init_db(seed_samples=False):
     ''')
     try:
         cursor.execute("ALTER TABLE proveedores_cuentas_pagar ADD COLUMN categoria_pago TEXT DEFAULT ''")
+    except Exception:
+        pass
+    try:
+        cursor.execute("ALTER TABLE proveedores_cuentas_pagar ADD COLUMN fecha_acreditacion TEXT DEFAULT ''")
     except Exception:
         pass
 
@@ -340,6 +374,17 @@ def init_db(seed_samples=False):
         fecha_procesado TEXT DEFAULT ''
     )
     ''')
+    for _fp_col in (
+        "arca_match INTEGER DEFAULT 0",
+        "arca_id INTEGER DEFAULT NULL",
+        "match_date TEXT DEFAULT ''",
+        "match_metodo TEXT DEFAULT ''",
+        "fiscal_ocr_json TEXT DEFAULT ''",
+    ):
+        try:
+            cursor.execute(f"ALTER TABLE facturas_procesadas ADD COLUMN {_fp_col}")
+        except Exception:
+            pass
 
     # Tabla 12: Retiros Directos de Recaudación / Estacionamiento
     cursor.execute('''
@@ -431,13 +476,28 @@ def init_db(seed_samples=False):
     if 'origen' not in cols:
         cursor.execute("ALTER TABLE retiros_recaudacion ADD COLUMN origen TEXT DEFAULT 'Recaudación'")
 
+    # Tabla 15: Reglas Fiscales por CUIT Proveedor (Nivel 2 - Otros Tributos: Percepciones vs Costo)
+    cursor.execute('''
+    CREATE TABLE IF NOT EXISTS reglas_fiscales_proveedores (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        cuit TEXT UNIQUE NOT NULL,
+        proveedor_nombre TEXT DEFAULT '',
+        reglas_json TEXT DEFAULT '[]',
+        notas TEXT DEFAULT '',
+        uuid TEXT UNIQUE,
+        updated_at TEXT DEFAULT '',
+        sync_status INTEGER DEFAULT 0,
+        is_deleted INTEGER DEFAULT 0
+    )
+    ''')
+
     # Migración de columnas de Sincronización Nube (Firebase Sync Relay)
     sync_tables = [
         'recaudacion_diaria', 'estacionamiento_diario', 'estacionamiento_gastos',
         'caja_chica_movimientos', 'caja_chica_arqueo', 'gastos_fijos',
         'proveedores_cuentas_pagar', 'arca_compras_csv', 'proveedores',
         'facturas_procesadas', 'retiros_recaudacion', 'categorias_gastos',
-        'pagos_no_registrados'
+        'pagos_no_registrados', 'reglas_fiscales_proveedores'
     ]
     import uuid as uuid_mod
     import datetime as dt_mod
@@ -1619,18 +1679,21 @@ def cleanup_and_repair_categories_and_suppliers():
     finally:
         conn.close()
 
-def save_processed_invoice(year, month, supplier, filename, filepath, total=0, cuit='', cae='', fecha='', fecha_procesado=''):
+def save_processed_invoice(year, month, supplier, filename, filepath, total=0, cuit='', cae='', fecha='', fecha_procesado='', fiscal_ocr_json=''):
+    import uuid as _uuid
     conn = get_connection()
     cursor = conn.cursor()
+    now_iso = __import__('datetime').datetime.now().strftime('%Y-%m-%d %H:%M:%S')
     if not fecha_procesado:
-        fecha_procesado = __import__('datetime').datetime.now().strftime('%Y-%m-%d %H:%M:%S')
-        
-    cursor.execute('''
-        INSERT INTO facturas_procesadas (year, month, supplier, filename, filepath, total, cuit, cae, fecha, fecha_procesado)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    ''', (year, month, supplier, filename, filepath, total, cuit, cae, fecha, fecha_procesado))
-    conn.commit()
-    conn.close()
+        fecha_procesado = now_iso
+    try:
+        cursor.execute('''
+            INSERT INTO facturas_procesadas (year, month, supplier, filename, filepath, total, cuit, cae, fecha, fecha_procesado, fiscal_ocr_json, uuid, updated_at, sync_status)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
+        ''', (year, month, supplier, filename, filepath, total, cuit, cae, fecha, fecha_procesado, fiscal_ocr_json or '', _uuid.uuid4().hex, now_iso))
+        conn.commit()
+    finally:
+        conn.close()
 
 def get_processed_invoices_from_db():
     conn = get_connection()
@@ -1945,6 +2008,8 @@ def normalize_payment_method(raw_metodo):
         return ''
     if ml in ('nota de crédito', 'nota de credito', 'nc', 'nota credito', 'notas de crédito', 'notas de credito'):
         return 'Nota de Crédito'
+    if 'cheq' in ml or 'chq' in ml or 'echeq' in ml:
+        return 'Cheque'
     if 'efect' in ml or 'caja' in ml or ml == 'm1':
         return 'Efectivo'
     if 'gali' in ml or 'banc' in ml or 'transf' in ml:
@@ -1976,8 +2041,12 @@ def parse_pagos_detalle(row):
     if not is_nc and estado == 'Pagado':
         metodo = normalize_payment_method(row.get('metodo_pago') if isinstance(row, dict) else row['metodo_pago'])
         monto = float((row.get('imp_total') if isinstance(row, dict) else row['imp_total']) or 0)
+        fecha_acred = (row.get('fecha_acreditacion') if isinstance(row, dict) else (row['fecha_acreditacion'] if 'fecha_acreditacion' in row.keys() else '')) or ''
         if metodo:
-            return [{"metodo": metodo, "monto": round(monto, 2)}]
+            entry = {"metodo": metodo, "monto": round(monto, 2)}
+            if metodo == 'Cheque' and fecha_acred:
+                entry["fecha_acreditacion"] = str(fecha_acred).strip()
+            return [entry]
     return []
 
 
@@ -2147,6 +2216,15 @@ def enrich_and_summarize_arca_rows(conn, rows, mes=None, sucursal=None):
         else:
             pagos_det = parse_pagos_detalle(r)
             r['pagos_detalle'] = pagos_det
+            # Fecha de acreditación para pagos con Cheque
+            cheque_dates = [
+                str(p.get('fecha_acreditacion') or '').strip()
+                for p in pagos_det
+                if normalize_payment_method(p.get('metodo')) == 'Cheque' and str(p.get('fecha_acreditacion') or '').strip()
+            ]
+            row_acred = str(r.get('fecha_acreditacion') or '').strip()
+            r['cheque_fecha_acreditacion'] = cheque_dates[0] if cheque_dates else row_acred
+            r['cheque_fechas_acreditacion'] = cheque_dates if cheque_dates else ([row_acred] if row_acred else [])
             nc_usado = float(r.get('nc_monto_aplicado') or 0)
             if nc_usado <= 0 and pagos_det:
                 nc_usado = sum(
@@ -2206,14 +2284,19 @@ def enrich_and_summarize_arca_rows(conn, rows, mes=None, sucursal=None):
     nc_stock_global_total = round(sum(v['total_disponible'] for v in stock_map.values()), 2)
     nc_stock_global_count = sum(v['cantidad'] for v in stock_map.values())
 
-    # Desglose por método de pago (soporta pagos múltiples + Nota de Crédito)
+    # Desglose por método de pago (soporta pagos múltiples + Nota de Crédito + Cheque)
     pagos_por_metodo = {
         "Efectivo": 0.0,
         "Galicia": 0.0,
         "Mercado Pago": 0.0,
         "Tarjeta crédito": 0.0,
+        "Cheque": 0.0,
         "Nota de Crédito": 0.0
     }
+
+    today_str = __import__('datetime').date.today().strftime('%Y-%m-%d')
+    cheques_pend_count = 0
+    cheques_pend_total = 0.0
 
     for r in facturas_pagadas:
         detalles = r.get('pagos_detalle') or []
@@ -2223,10 +2306,20 @@ def enrich_and_summarize_arca_rows(conn, rows, mes=None, sucursal=None):
                 m_val = float(p.get('monto') or 0)
                 if m_norm in pagos_por_metodo:
                     pagos_por_metodo[m_norm] += m_val
+                if m_norm == 'Cheque':
+                    f_ac = str(p.get('fecha_acreditacion') or r.get('fecha_acreditacion') or '').strip()
+                    if f_ac and f_ac > today_str:
+                        cheques_pend_count += 1
+                        cheques_pend_total += m_val
         else:
             m_norm = normalize_payment_method(r.get('metodo_pago'))
             if m_norm in pagos_por_metodo:
                 pagos_por_metodo[m_norm] += float(r.get('imp_total') or 0)
+            if m_norm == 'Cheque':
+                f_ac = str(r.get('fecha_acreditacion') or '').strip()
+                if f_ac and f_ac > today_str:
+                    cheques_pend_count += 1
+                    cheques_pend_total += float(r.get('imp_total') or 0)
 
     # Compatibilidad con NC legacy marcadas como 'Pagado' (Ene-Jul 2026)
     for r in ncs_legacy_pagadas:
@@ -2308,6 +2401,8 @@ def enrich_and_summarize_arca_rows(conn, rows, mes=None, sucursal=None):
             "nc_descartadas_total": nc_descartadas_total,
             "nc_stock_global_total": nc_stock_global_total,
             "nc_stock_global_count": nc_stock_global_count,
+            "cheques_pendientes_acreditacion_count": cheques_pend_count,
+            "cheques_pendientes_acreditacion_total": round(cheques_pend_total, 2),
             "pagos_por_metodo": pagos_por_metodo,
             "pagos_por_categoria": pagos_por_categoria
         },
@@ -2315,12 +2410,13 @@ def enrich_and_summarize_arca_rows(conn, rows, mes=None, sucursal=None):
     }
 
 
-def registrar_pago_arca(item_id, pagos_input=None, metodo_pago='', categoria_pago='', fecha_pago='', require_categoria=True):
+def registrar_pago_arca(item_id, pagos_input=None, metodo_pago='', categoria_pago='', fecha_pago='', require_categoria=True, fecha_acreditacion=''):
     """
     Registra el pago de una factura ARCA soportando:
-      - Pago simple (un método) o múltiple (ej: NC $25.000 + Tarjeta crédito $75.000)
+      - Pago simple (un método) o múltiple (ej: NC $25.000 + Tarjeta crédito $75.000 o Cheque con Fecha de Acreditación)
       - Uso de Notas de Crédito acumuladas como STOCK exclusivamente del MISMO proveedor
       - Transición automática de estado de las NC consumidas a 'Parcial' o 'Aplicada'
+      - Paso obligatorio de 'Fecha de Acreditación al proveedor' cuando se abona con Cheque
     Todo dentro de una transacción atómica en SQLite con marcas sync_status=0 para Firebase.
     """
     import json as _json
@@ -2329,6 +2425,7 @@ def registrar_pago_arca(item_id, pagos_input=None, metodo_pago='', categoria_pag
 
     now_iso = _dt.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
     fecha_pago = (fecha_pago or _dt.datetime.now().strftime('%Y-%m-%d')).strip()
+    fecha_acreditacion_top = str(fecha_acreditacion or '').strip()
     categoria_pago = str(categoria_pago or '').strip()
 
     if require_categoria and categoria_pago not in ('Pinamar', 'Leloir', 'Socios'):
@@ -2362,13 +2459,17 @@ def registrar_pago_arca(item_id, pagos_input=None, metodo_pago='', categoria_pag
         if pagos_input and isinstance(pagos_input, list) and len(pagos_input) > 0:
             raw_lines = pagos_input
         elif metodo_pago:
-            raw_lines = [{"metodo": metodo_pago, "monto": imp_total}]
+            single_line = {"metodo": metodo_pago, "monto": imp_total}
+            if fecha_acreditacion_top:
+                single_line["fecha_acreditacion"] = fecha_acreditacion_top
+            raw_lines = [single_line]
         else:
             return {"success": False, "status_code": 400, "message": "Debe especificar al menos un Método de Pago."}
 
-        # Agrupar / validar líneas
+        # Agrupar / validar líneas (Cheques con distinta fecha de acreditación se mantienen separados)
         ordered_methods = []
         method_totals = {}
+        cheque_lines = []
         for line in raw_lines:
             m_norm = normalize_payment_method(line.get('metodo') or line.get('metodo_pago'))
             try:
@@ -2379,6 +2480,17 @@ def registrar_pago_arca(item_id, pagos_input=None, metodo_pago='', categoria_pag
                 return {"success": False, "status_code": 400, "message": "Hay una línea de pago sin método seleccionado."}
             if m_val <= 0:
                 continue
+
+            if m_norm == 'Cheque':
+                line_acred = str(line.get('fecha_acreditacion') or fecha_acreditacion_top or '').strip()
+                if not line_acred or not _re.match(r'^\d{4}-\d{2}-\d{2}$', line_acred):
+                    return {
+                        "success": False,
+                        "status_code": 400,
+                        "message": "Para pagos con Cheque debe indicar obligatoriamente la Fecha de Acreditación al proveedor (YYYY-MM-DD)."
+                    }
+                cheque_lines.append({"metodo": "Cheque", "monto": m_val, "fecha_acreditacion": line_acred})
+
             if m_norm not in method_totals:
                 ordered_methods.append(m_norm)
                 method_totals[m_norm] = 0.0
@@ -2478,10 +2590,16 @@ def registrar_pago_arca(item_id, pagos_input=None, metodo_pago='', categoria_pag
         # Armar pagos_detalle_json de la factura
         final_pagos = []
         for m_norm in ordered_methods:
-            entry = {"metodo": m_norm, "monto": method_totals[m_norm]}
-            if m_norm == 'Nota de Crédito':
-                entry["nc_aplicaciones"] = nc_aplicaciones
-            final_pagos.append(entry)
+            if m_norm == 'Cheque':
+                for cl in cheque_lines:
+                    final_pagos.append(cl)
+            else:
+                entry = {"metodo": m_norm, "monto": method_totals[m_norm]}
+                if m_norm == 'Nota de Crédito':
+                    entry["nc_aplicaciones"] = nc_aplicaciones
+                final_pagos.append(entry)
+
+        primary_fecha_acred = cheque_lines[0]['fecha_acreditacion'] if cheque_lines else ''
 
         # Resumen legible en metodo_pago (Nota de Crédito primero si es mixto)
         sorted_summary_methods = sorted(ordered_methods, key=lambda x: (0 if x == 'Nota de Crédito' else 1, ordered_methods.index(x)))
@@ -2490,10 +2608,10 @@ def registrar_pago_arca(item_id, pagos_input=None, metodo_pago='', categoria_pag
         cursor.execute('''
             UPDATE arca_compras_csv
             SET estado = 'Pagado', metodo_pago = ?, categoria_pago = ?, fecha_pago = ?,
-                pagos_detalle_json = ?, nc_monto_aplicado = ?, updated_at = ?, sync_status = 0
+                fecha_acreditacion = ?, pagos_detalle_json = ?, nc_monto_aplicado = ?, updated_at = ?, sync_status = 0
             WHERE id = ?
         ''', (
-            metodo_summary, categoria_pago, fecha_pago,
+            metodo_summary, categoria_pago, fecha_pago, primary_fecha_acred,
             _json.dumps(final_pagos, ensure_ascii=False), nc_needed, now_iso, item_id
         ))
 
@@ -2510,6 +2628,7 @@ def registrar_pago_arca(item_id, pagos_input=None, metodo_pago='', categoria_pag
                 elif m0 == 'Galicia': cp_metodo = 'Banco'
                 elif m0 == 'Mercado Pago': cp_metodo = 'MercadoPago'
                 elif m0 == 'Tarjeta crédito': cp_metodo = 'Tarjeta'
+                elif m0 == 'Cheque': cp_metodo = 'Cheque'
                 elif m0 == 'Nota de Crédito': cp_metodo = 'Nota de Crédito'
 
             cursor.execute("SELECT id, factura_numero FROM proveedores_cuentas_pagar")
@@ -2519,15 +2638,16 @@ def registrar_pago_arca(item_id, pagos_input=None, metodo_pago='', categoria_pag
                 if match and int(match.group(1)) == pv and int(match.group(2)) == nro:
                     cursor.execute('''
                         UPDATE proveedores_cuentas_pagar
-                        SET estado='Pagado', monto_pagado=monto_total, fecha_pago=?, medio_pago=?, categoria_pago=?, updated_at=?, sync_status=0
+                        SET estado='Pagado', monto_pagado=monto_total, fecha_pago=?, medio_pago=?, categoria_pago=?, fecha_acreditacion=?, updated_at=?, sync_status=0
                         WHERE id=?
-                    ''', (fecha_pago, cp_metodo, categoria_pago, now_iso, cp_row['id']))
+                    ''', (fecha_pago, cp_metodo, categoria_pago, primary_fecha_acred, now_iso, cp_row['id']))
 
         conn.commit()
         return {
             "success": True,
             "status_code": 200,
             "metodo_pago": metodo_summary,
+            "fecha_acreditacion": primary_fecha_acred,
             "pagos_detalle": final_pagos,
             "nc_aplicaciones": nc_aplicaciones,
             "nc_monto_aplicado": nc_needed
@@ -2649,10 +2769,10 @@ def desmarcar_pago_arca(item_id):
                     ))
                 nc_restauradas += 1
 
-        # Resetear la factura a Pendiente (limpiando también categoria_pago)
+        # Resetear la factura a Pendiente (limpiando también categoria_pago y fecha_acreditacion)
         cursor.execute('''
             UPDATE arca_compras_csv
-            SET estado = 'Pendiente', metodo_pago = '', categoria_pago = '', fecha_pago = '',
+            SET estado = 'Pendiente', metodo_pago = '', categoria_pago = '', fecha_pago = '', fecha_acreditacion = '',
                 pagos_detalle_json = '', nc_monto_aplicado = 0, updated_at = ?, sync_status = 0
             WHERE id = ?
         ''', (now_iso, item_id))
@@ -2670,7 +2790,7 @@ def desmarcar_pago_arca(item_id):
                 if match and int(match.group(1)) == pv and int(match.group(2)) == nro:
                     cursor.execute('''
                         UPDATE proveedores_cuentas_pagar
-                        SET estado='Pendiente', monto_pagado=0, fecha_pago='', medio_pago='', categoria_pago='', updated_at=?, sync_status=0
+                        SET estado='Pendiente', monto_pagado=0, fecha_pago='', medio_pago='', categoria_pago='', fecha_acreditacion='', updated_at=?, sync_status=0
                         WHERE id=?
                     ''', (now_iso, cp_row['id']))
 
@@ -2800,5 +2920,175 @@ def restaurar_nc_arca(item_id):
         return {"success": False, "status_code": 500, "message": f"Error al restaurar la Nota de Crédito: {str(e)}"}
     finally:
         conn.close()
+
+
+# ==========================================
+# APARTADO IMPOSITIVO: REGLAS POR CUIT Y AUDITORÍA DE OTROS TRIBUTOS
+# ==========================================
+
+def get_deterministic_fiscal_rule_uuid(cuit):
+    import uuid as _uuid
+    cuit_d = normalize_cuit(cuit)
+    return _uuid.uuid5(_uuid.NAMESPACE_DNS, f"erpgds.fiscal_rule.{cuit_d}").hex
+
+
+def get_reglas_fiscales_proveedores():
+    import json as _json
+    conn = get_connection()
+    cursor = conn.cursor()
+    try:
+        cursor.execute("""
+            SELECT id, cuit, proveedor_nombre, reglas_json, notas, uuid, updated_at
+            FROM reglas_fiscales_proveedores
+            WHERE COALESCE(is_deleted, 0) = 0
+            ORDER BY proveedor_nombre ASC, cuit ASC
+        """)
+        rows = []
+        for r in cursor.fetchall():
+            rd = dict(r)
+            try:
+                rd['reglas'] = _json.loads(rd.get('reglas_json') or '[]')
+                if not isinstance(rd['reglas'], list):
+                    rd['reglas'] = []
+            except Exception:
+                rd['reglas'] = []
+            rows.append(rd)
+        return rows
+    finally:
+        conn.close()
+
+
+def save_regla_fiscal_proveedor(cuit, proveedor_nombre='', reglas_list=None, notas=''):
+    import json as _json
+    import datetime as _dt
+    cuit_d = normalize_cuit(cuit)
+    if len(cuit_d) < 8:
+        return {"success": False, "message": "CUIT inválido para crear la regla fiscal."}
+    reglas_clean = []
+    for r in (reglas_list or []):
+        tipo = str(r.get('tipo') or '').strip()
+        if tipo not in ('percep_iva', 'percep_iibb', 'percep_ganancias', 'imp_internos_no_recup'):
+            continue
+        modo = str(r.get('modo') or 'porcentaje_otros').strip()
+        if modo not in ('porcentaje_otros', 'alicuota_neto'):
+            modo = 'porcentaje_otros'
+        try:
+            pct = round(float(r.get('porcentaje') or r.get('alicuota') or 0), 4)
+        except (ValueError, TypeError):
+            pct = 0.0
+        if pct <= 0:
+            continue
+        item = {"tipo": tipo, "modo": modo, "porcentaje": pct}
+        if tipo == 'percep_iibb':
+            item["jurisdiccion"] = str(r.get('jurisdiccion') or 'ARBA (Bs. As.)').strip() or 'ARBA (Bs. As.)'
+        reglas_clean.append(item)
+
+    if not reglas_clean:
+        return {"success": False, "message": "Debe definir al menos una regla con porcentaje/alícuota mayor a 0."}
+
+    now_iso = _dt.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+    det_uuid = get_deterministic_fiscal_rule_uuid(cuit_d)
+    reglas_str = _json.dumps(reglas_clean, ensure_ascii=False)
+    prov_nom = str(proveedor_nombre or '').strip()
+    notas_clean = str(notas or '').strip()
+
+    conn = get_connection()
+    cursor = conn.cursor()
+    try:
+        cursor.execute("SELECT id, proveedor_nombre FROM reglas_fiscales_proveedores WHERE cuit = ?", (cuit_d,))
+        existing = cursor.fetchone()
+        if existing:
+            final_nom = prov_nom or existing['proveedor_nombre'] or ''
+            cursor.execute("""
+                UPDATE reglas_fiscales_proveedores
+                SET proveedor_nombre = ?, reglas_json = ?, notas = ?, is_deleted = 0,
+                    uuid = COALESCE(NULLIF(uuid, ''), ?), updated_at = ?, sync_status = 0
+                WHERE id = ?
+            """, (final_nom, reglas_str, notas_clean, det_uuid, now_iso, existing['id']))
+            row_id = existing['id']
+        else:
+            cursor.execute("""
+                INSERT INTO reglas_fiscales_proveedores
+                (cuit, proveedor_nombre, reglas_json, notas, uuid, updated_at, sync_status, is_deleted)
+                VALUES (?, ?, ?, ?, ?, ?, 0, 0)
+            """, (cuit_d, prov_nom, reglas_str, notas_clean, det_uuid, now_iso))
+            row_id = cursor.lastrowid
+        conn.commit()
+        return {
+            "success": True,
+            "regla": {
+                "id": row_id,
+                "cuit": cuit_d,
+                "proveedor_nombre": prov_nom,
+                "reglas": reglas_clean,
+                "notas": notas_clean,
+                "uuid": det_uuid,
+                "updated_at": now_iso
+            }
+        }
+    finally:
+        conn.close()
+
+
+def delete_regla_fiscal_proveedor(rule_id):
+    import datetime as _dt
+    now_iso = _dt.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+    conn = get_connection()
+    cursor = conn.cursor()
+    try:
+        cursor.execute("SELECT id, uuid FROM reglas_fiscales_proveedores WHERE id = ?", (rule_id,))
+        row = cursor.fetchone()
+        if not row:
+            return None
+        doc_uuid = row['uuid']
+        cursor.execute(
+            "UPDATE reglas_fiscales_proveedores SET is_deleted = 1, updated_at = ?, sync_status = 0 WHERE id = ?",
+            (now_iso, rule_id)
+        )
+        conn.commit()
+        return doc_uuid
+    finally:
+        conn.close()
+
+
+def update_arca_otros_tributos_manual(arca_id, detalle_dict=None, reset=False):
+    """Guarda o limpia la imputación manual auditada de Otros Tributos de un comprobante ARCA."""
+    import json as _json
+    import datetime as _dt
+    now_iso = _dt.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+    conn = get_connection()
+    cursor = conn.cursor()
+    try:
+        cursor.execute("SELECT id FROM arca_compras_csv WHERE id = ?", (arca_id,))
+        if not cursor.fetchone():
+            return {"success": False, "status_code": 404, "message": "Comprobante no encontrado."}
+
+        if reset:
+            cursor.execute(
+                "UPDATE arca_compras_csv SET otros_tributos_detalle_json = '', updated_at = ?, sync_status = 0 WHERE id = ?",
+                (now_iso, arca_id)
+            )
+            conn.commit()
+            return {"success": True, "status_code": 200, "message": "Imputación manual limpiada. Se aplicará OCR o regla CUIT automáticamente."}
+
+        det = detalle_dict or {}
+        clean = {
+            "origen": "manual",
+            "percep_iva": round(abs(float(det.get('percep_iva') or 0)), 2),
+            "percep_iibb": round(abs(float(det.get('percep_iibb') or 0)), 2),
+            "percep_iibb_jurisdiccion": str(det.get('percep_iibb_jurisdiccion') or '').strip(),
+            "percep_ganancias": round(abs(float(det.get('percep_ganancias') or 0)), 2),
+            "imp_internos_no_recup": round(abs(float(det.get('imp_internos_no_recup') or 0)), 2),
+            "notas": str(det.get('notas') or '').strip(),
+        }
+        cursor.execute(
+            "UPDATE arca_compras_csv SET otros_tributos_detalle_json = ?, updated_at = ?, sync_status = 0 WHERE id = ?",
+            (_json.dumps(clean, ensure_ascii=False), now_iso, arca_id)
+        )
+        conn.commit()
+        return {"success": True, "status_code": 200, "detalle": clean, "message": "Imputación impositiva guardada y sincronizada."}
+    finally:
+        conn.close()
+
 
 

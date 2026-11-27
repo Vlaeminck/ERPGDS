@@ -15,19 +15,25 @@ La **Rama Web** incorpora una solución integral para socios, directivos y audit
 1. **Acceso Seguro por PIN:** Autenticación protegida para stakeholders con interfaz optimizada para dispositivos móviles, tablets y navegadores de escritorio.
 2. **Tablero de Control de Compras & Comprobantes ARCA:**
    - Visualización de comprobantes recibidos, detalle de montos totales e IVA, más gestión de **Pagos No Registrados** (gastos fuera de ARCA).
-   - **Pagos Múltiples y Stock de Notas de Crédito por Proveedor:** Las Notas de Crédito se acumulan como stock exclusivo del proveedor que las emitió (por CUIT, en orden FIFO) y pueden usarse como método de pago combinado junto a *Efectivo, Galicia, Mercado Pago o Tarjeta de Crédito*, pasando automáticamente a estado **`Parcial`** o **`Aplicada`** (con restitución automática si se deshace el pago de la factura).
+   - **Pagos Múltiples, Cheque Diferido y Stock de Notas de Crédito por Proveedor:** Las Notas de Crédito se acumulan como stock exclusivo del proveedor que las emitió (por CUIT, en orden FIFO) y pueden combinarse con *Efectivo, Galicia, Mercado Pago, Tarjeta de Crédito o Cheque*. Al pagar con **Cheque**, el sistema exige un paso extra obligatorio: **Fecha de Acreditación al proveedor** (`Acred. DD/MM/YYYY`), reflejada en badges, Desglose, Dashboard y Excel.
    - **Descarte de NC Fuera de Registro Contable:** Desde el botón `Disp: $ ...` de cualquier NC no aplicada, es posible descartarla por error técnico, error de tipeo u omisión en todos los períodos (`Descartada`), excluyéndola de todos los totales, stock y gráficos sin perder trazabilidad y permitiendo restaurarla.
+   - **Sucursal por Proveedor y Filtro Global:** Permite asignar la sucursal de entrega (*Pinamar / Leloir*) a cada proveedor, filtrar la tabla de proveedores por Sucursal, Categoría y Subcategoría, y filtrar globalmente todo el Portal Directivo por sucursal desde la barra superior.
    - Detección y badge para compras retroactivas y filtros dedicados para NC disponibles, aplicadas y descartadas.
-3. **Gestor Jerárquico de Categorías & Subcategorías (Rubros):**
+3. **Apartado Impositivo & Auditoría Fiscal (`fiscal_engine.py`):**
+   - **Ingesta ARCA (`.xlsx`/`.csv`):** Lee reportes de *"Mis Comprobantes Recibidos"* detectando dinámicamente los encabezados (saltando la fila 0 de título) y discrimina todas las alícuotas de IVA (`0%`, `2,5%`, `5%`, `10,5%`, `21%`, `27%`), `Neto No Gravado`, `Op. Exentas`, comprobantes Tipo B/C (costo directo) y `Otros Tributos`.
+   - **Signo Automático en Notas de Crédito:** Multiplica todos los importes de Notas de Crédito por `-1` automáticamente.
+   - **Desglose de Otros Tributos (3 Niveles):** Prioriza imputación manual desde el Drawer lateral ARCA vs. OCR → **Nivel 1 (OCR)** extraído del PDF procesado (`Percepción IVA`, `Percepción IIBB + jurisdicción`, `Percepción Ganancias` vs. `Impuestos Internos`) → **Nivel 2 (Reglas por CUIT)** configurables por proveedor → saldo remanente marcado como *Pendiente de clasificar* para no contaminar el crédito fiscal.
+   - **Auditoría, Asiento y Exportación DDJJ:** Control matemático por comprobante (tolerancia `±$0,05`), alertas por comprobantes `$0,00`, **Asiento Contable Resumen** cuadrado (`DEBE == HABER`) listo para copiar y botón **Exportar DDJJ** en Excel multi-pestaña (`Resumen DDJJ`, `Libro IVA Compras`, `Detalle Percepciones`, `Inconsistencias`).
+4. **Gestor Jerárquico de Categorías & Subcategorías (Rubros):**
    - Árbol de categorías principales (ej: *Carnes, Limpieza, Bebidas, Lácteos*) y subcategorías (ej: *Vacuno, Químicos*).
    - Creación, edición y eliminación sincronizadas en tiempo real con Firebase Firestore.
-4. **Asignación de Nombres de Fantasía (Alias de Proveedores):**
+5. **Asignación de Nombres de Fantasía (Alias), Rubros y Sucursales de Proveedores:**
    - Mapeo de razones sociales formales de ARCA a nombres comerciales amigables (ej: `"PEPE CONGELADOS"`).
-   - Asignación rápida de rubro y subcategoría para clasificar automáticamente las compras de cada proveedor.
-5. **Dashboard Analítico de Gastos & Compras:**
+   - Asignación rápida de sucursal, rubro y subcategoría con filtros combinados para clasificar automáticamente las compras de cada proveedor.
+6. **Dashboard Analítico de Gastos & Compras:**
    - Evolución mensual de facturación.
-   - Métricas por método de pago.
-   - Top proveedores y distribución de compras por rubro.
+   - Métricas por método de pago (incluyendo *Cheque* y *Nota de Crédito*).
+   - Top proveedores, mapa de calor y distribución de compras por rubro.
 
 ---
 
@@ -49,15 +55,16 @@ Toda la plataforma utiliza la base de datos **SQLite (`control_interno.db`)** co
 4. `caja_chica_movimientos`: Registro de egresos e ingresos de caja chica con categorías y responsables.
 5. `caja_chica_arqueo`: Arqueo físico de billetes y desglose de efectivo en caja.
 6. `gastos_fijos`: Dashboard mensual de gastos estructurales y cálculo de ganancia neta.
-7. `arca_compras_csv`: Reportes y estado de comprobantes de "Mis Comprobantes Recibidos" de ARCA (incluye pagos múltiples en `pagos_detalle_json`, stock/saldo aplicado de Notas de Crédito en `monto_aplicado`/`nc_monto_aplicado` y descarte fuera de registro en `motivo_descarte`).
+7. `arca_compras_csv`: Reportes y estado de comprobantes de "Mis Comprobantes Recibidos" de ARCA (incluye pagos múltiples en `pagos_detalle_json`, `fecha_acreditacion` para cheques, stock/saldo aplicado de Notas de Crédito en `monto_aplicado`/`nc_monto_aplicado`, descarte en `motivo_descarte` y columnas fiscales granulares de IVA 0%–27%, No Gravado, Exentas y Otros Tributos).
 8. `arca_compras_snapshots`: Historial de estados previos de comprobantes para trazabilidad.
-9. `proveedores_cuentas_pagar`: Seguimiento de deudas y pagos a proveedores.
-10. `proveedores`: Catálogo central de proveedores, CUITs, categorías, subcategorías, alias (nombres de fantasía) y huellas digitales de coincidencia OCR.
-11. `facturas_procesadas`: Registro de facturas digitalizadas y comprobantes reconocidos.
+9. `proveedores_cuentas_pagar`: Seguimiento de deudas y pagos a proveedores (incluye `fecha_acreditacion` para pagos con Cheque).
+10. `proveedores`: Catálogo central de proveedores, CUITs, sucursal de entrega (`Pinamar`/`Leloir`), categorías, subcategorías, alias (nombres de fantasía) y huellas digitales de coincidencia OCR.
+11. `facturas_procesadas`: Registro de facturas digitalizadas, vínculo con ARCA (`arca_match`/`arca_id`) y desglose impositivo OCR (`fiscal_ocr_json`).
 12. `retiros_recaudacion`: Salidas de dinero directas de fondos recaudados con especificación de origen y responsable.
 13. `categorias_gastos`: Árbol de rubros y subcategorías de compras y gastos.
-14. `pagos_no_registrados`: Gastos directos o pagos a proveedores fuera del circuito ARCA consolidados en los reportes del período.
+14. `pagos_no_registrados`: Gastos directos o pagos a proveedores fuera del circuito ARCA consolidados en los reportes del período (con sucursal).
 15. `configuraciones`: Configuración del sistema (API Keys, CUIT empresa, credenciales ARCA, tours de usuario y preferencias).
+16. `reglas_fiscales_proveedores`: Reglas Nivel 2 por CUIT proveedor para clasificar automáticamente `Otros Tributos` (Percepciones IVA/IIBB/Ganancias vs. Impuestos Internos), sincronizadas con Firebase.
 
 ---
 

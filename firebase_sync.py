@@ -45,7 +45,8 @@ SYNC_TABLES = [
     'proveedores',
     'facturas_procesadas',
     'retiros_recaudacion',
-    'pagos_no_registrados'
+    'pagos_no_registrados',
+    'reglas_fiscales_proveedores'
 ]
 
 def find_credentials_file():
@@ -1214,6 +1215,12 @@ def pull_remote_changes(force_full=False, known_remote_change=None, _already_loc
                                 cursor.execute(
                                     "SELECT id, updated_at FROM arca_compras_csv WHERE nro_doc_emisor = ? AND punto_venta = ? AND nro_comprobante = ?",
                                     (str(data['nro_doc_emisor']), str(data['punto_venta']), str(data['nro_comprobante']))
+                                )
+                                existing_match = cursor.fetchone()
+                            elif table == 'reglas_fiscales_proveedores' and data.get('cuit'):
+                                cursor.execute(
+                                    "SELECT id, updated_at FROM reglas_fiscales_proveedores WHERE cuit = ?",
+                                    (str(data['cuit']),)
                                 )
                                 existing_match = cursor.fetchone()
 

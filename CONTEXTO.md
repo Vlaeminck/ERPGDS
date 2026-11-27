@@ -32,7 +32,7 @@ Este documento sirve como **Guía Completa de Contexto Técnico** para desarroll
    - Acceso seguro mediante PIN configurable (`STAKEHOLDER_PIN = '2203'`).
    - **Sincronización Automática con Firebase al Ingresar**: Al entrar al portal, se ejecuta una sincronización de deltas liviana en segundo plano contra el documento testigo, sin descargar colecciones completas ni requerir pulsar el botón manual.
    - **Modo Privacidad**: Opción de ocultar montos y totales con asteriscos (`$ ***.***`) para visualización discreta en público.
-   - Consulta y control de compras ARCA, estado de pagos, asignación obligatoria de categoría de pago (*Pinamar, Leloir, Socios*) y soporte de **pagos múltiples** (*Galicia, Mercado Pago, Efectivo, Tarjeta crédito, Nota de Crédito*).
+   - Consulta y control de compras ARCA, estado de pagos, asignación obligatoria de categoría de pago (*Pinamar, Leloir, Socios*), **filtro global por Sucursal** (*Todas / Pinamar / Leloir*) y soporte de **pagos múltiples** (*Galicia, Mercado Pago, Efectivo, Tarjeta crédito, Cheque con Fecha de Acreditación al proveedor obligatoria, Nota de Crédito*).
    - Dashboard analítico con consolidación general de gastos (Bruto − NC + Pagos No Registrados), evolución mensual, métodos de pago (incluyendo NC aplicadas), top proveedores, mapa de calor y distribución por rubros.
 8. **Gestor de Categorías & Subcategorías de Gastos (Rubros)**:
    - Árbol jerárquico de categorías y subcategorías (ej: *Carnes > Vacuno, Limpieza > Químicos*).
@@ -58,6 +58,17 @@ Este documento sirve como **Guía Completa de Contexto Técnico** para desarroll
     - **Ciclo de Vida de una NC**: `Pendiente` (*Stock NC* disponible) → `Parcial` (consumida parcialmente con saldo remanente para futuras facturas del mismo proveedor) → **`Aplicada`** (saldo agotado). Al deshacer el pago de una factura, el saldo consumido se restituye automáticamente a cada NC original; además se impide deshacer o descartar directamente una NC que esté aplicada a una factura pagada.
     - **Descarte Fuera del Registro Contable (`Descartada`)**: Al hacer clic en el botón `Disp: $ ...` de cualquier NC no aplicada, puede descartarse con motivo (`Error técnico`, `Error de tipeo`, `Se omite su uso en todos los períodos`, `Otro motivo` + detalle). Las NC en estado `Descartada` se excluyen completamente de todos los cálculos contables, KPIs, stock de NC, Cuentas por Pagar, Dashboard, Evolución Mensual y Ranking en todos los períodos, se conservan en SQLite para impedir su re-importación en futuras descargas de ARCA CSV y pueden restaurarse al stock en cualquier momento.
     - **Métricas Contables Exactas y Compatibilidad Histórica**: `Pendiente de Pago` suma únicamente facturas impagas (excluyendo NC), `Total Pagado` refleja el desembolso real neto (excluyendo el monto cubierto por NC y manteniendo compatibilidad con NC históricas en estado `Pagado`).
+14. **Sucursales por Proveedor & Filtrado Global** (`db_manager.py`, `app_cloud.py`, `stakeholders.js`):
+    - Cada proveedor (única razón social) puede tener asignada su sucursal de entrega (`Pinamar`, `Leloir` o `Sin asignar`), con columna dedicada y filtros combinados por Sucursal, Categoría, Subcategoría y buscador en *Proveedores & Alias*.
+    - Selector global `Sucursal` en la barra superior del Portal Directivo que filtra en simultáneo Compras ARCA, Cuentas por Pagar, Pagos No Registrados, Desglose, Dashboard y Apartado Impositivo.
+15. **Método de Pago Cheque con Fecha de Acreditación Obligatoria**:
+    - Disponible en pagos individuales, pagos múltiples (incluyendo múltiples cheques diferidos), lotes mensuales y Cuentas por Pagar.
+    - Al seleccionar `Cheque` se habilita el paso extra obligatorio **Fecha de Acreditación al proveedor** (`fecha_acreditacion`), validado en frontend y backend (`400` si se omite), visible en badges (`Acred. DD/MM/YYYY`), Desglose, Dashboard y Excel de Compras ARCA.
+16. **Apartado Impositivo & Auditoría Fiscal** (`fiscal_engine.py`, `app.py`, `app_cloud.py`, `stakeholders.html`, `stakeholders.js`):
+    - **Ingesta ARCA (`.xlsx`/`.csv`)**: detecta dinámicamente la fila de encabezados (saltando la fila 0 de título) y persiste las 6 alícuotas de IVA (`0%`, `2,5%`, `5%`, `10,5%`, `21%`, `27%`), `Neto No Gravado`, `Op. Exentas`, `Otros Tributos` y tipo de comprobante sin sobrescribir pagos existentes.
+    - **Reglas Fiscales Argentinas**: multiplica automáticamente Notas de Crédito por `-1`, envía comprobantes Tipo B/C directo a costo sin crédito fiscal IVA y valida la conciliación matemática `Neto Gravado + No Gravado + Exentas + IVA + Otros Tributos == Imp. Total` (tolerancia `±$0,05`) + alertas por `$0,00`.
+    - **Resolución de `Otros Tributos` en 3 niveles**: (1) Edición manual desde el Drawer lateral ARCA vs. OCR → (2) Nivel 1 OCR extraído de PDFs vinculados (`facturas_procesadas.fiscal_ocr_json`) → (3) Nivel 2 Reglas por CUIT (`reglas_fiscales_proveedores`) → resto en *Pendiente de clasificar* para no contaminar el crédito fiscal.
+    - **Salidas Contables**: Asiento Contable Resumen cuadrado (`DEBE == HABER`) copiable a Excel y exportación **Exportar DDJJ** en 4 hojas (`Resumen DDJJ`, `Libro IVA Compras`, `Detalle Percepciones`, `Inconsistencias`).
 
 ---
 
@@ -90,7 +101,8 @@ Este documento sirve como **Guía Completa de Contexto Técnico** para desarroll
 ERPGDS/
 ├── app.py                     # Servidor Flask principal (Desktop / Local)
 ├── app_cloud.py               # Servidor Flask optimizado para Cloud / Portal Stakeholders
-├── db_manager.py              # Administrador de SQLite (Esquema de 14 tablas, conexión WAL y migraciones)
+├── db_manager.py              # Administrador de SQLite (Esquema de 16 tablas, conexión WAL y migraciones)
+├── fiscal_engine.py           # Motor impositivo argentino (Parser ARCA, IVA 0%-27%, NC -1, OCR, Reglas CUIT, DDJJ Excel)
 ├── firebase_sync.py           # Motor de sincronización bidireccional en tiempo real con Firestore
 ├── processor.py               # Motor OCR, parsing de facturas, OCR Gemini y organización
 ├── arca_bot.py                # Bot Selenium para automatización del portal ARCA (AFIP)
@@ -121,7 +133,7 @@ ERPGDS/
 
 ## 🗄️ 4. Esquema Completo de Base de Datos (`control_interno.db`)
 
-La base de datos contiene **15 tablas relacionales**:
+La base de datos contiene **16 tablas relacionales**:
 
 1. **`recaudacion_diaria`**:
    - `id`, `fecha` (TEXT UNIQUE), `dia_nombre`, `efectivo_cub`, `cubiertos` (INTEGER), `nave_real`, `nave_maxi`, `diff_nave`, `efectivo_real`, `efectivo_maxi`, `diff_efectivo`, `py_real`, `py_maxi`, `diff_py`, `mp_real`, `mp_maxi`, `diff_mp`, `banco_real`, `banco_maxi`, `diff_banco`, `total_diario`, `diferencia_total`, `proyeccion_recaudacion`, `comentario`, `diff_proyeccion`, `lotes_json`, `es_feriado`, `uuid`, `updated_at`, `sync_status`.
@@ -136,15 +148,15 @@ La base de datos contiene **15 tablas relacionales**:
 6. **`gastos_fijos`**:
    - `id`, `concepto`, `monto_mensual`, `mes`, `uuid`, `updated_at`, `sync_status`.
 7. **`arca_compras_csv`**:
-   - `id`, `fecha_emision`, `punto_venta`, `nro_doc_emisor`, `denominacion_emisor`, `total_iva`, `imp_total`, `mes`, `estado` (`'Pendiente'`, `'Pagado'`, `'Parcial'`, `'Aplicada'`, `'Descartada'`), `factura_recibida`, `metodo_pago`, `fecha_pago`, `cae`, `nro_comprobante`, `tipo_comprobante`, `es_retroactiva`, `fecha_importacion`, `categoria_pago`, `pagos_detalle_json` (JSON de pagos múltiples en facturas o historial de facturas cubiertas en NC), `monto_aplicado` (saldo ya consumido de una NC), `nc_monto_aplicado` (monto de una factura cubierto con stock de NC), `motivo_descarte` (motivo registrado al descartar una NC fuera del registro contable), `uuid`, `updated_at`, `sync_status`.
+   - `id`, `fecha_emision`, `punto_venta`, `nro_doc_emisor`, `denominacion_emisor`, `total_iva`, `imp_total`, `mes`, `estado` (`'Pendiente'`, `'Pagado'`, `'Parcial'`, `'Aplicada'`, `'Descartada'`), `factura_recibida`, `metodo_pago`, `fecha_pago`, `fecha_acreditacion` (obligatoria cuando el método incluye `Cheque`), `cae`, `nro_comprobante`, `tipo_comprobante`, `es_retroactiva`, `fecha_importacion`, `categoria_pago`, `pagos_detalle_json` (JSON de pagos múltiples en facturas — incluyendo `fecha_acreditacion` por cheque — o historial de facturas cubiertas en NC), `monto_aplicado` (saldo ya consumido de una NC), `nc_monto_aplicado` (monto de una factura cubierto con stock de NC), `motivo_descarte`, columnas fiscales ARCA (`neto_grav_0`, `neto_grav_2_5`, `iva_2_5`, `neto_grav_5`, `iva_5`, `neto_grav_10_5`, `iva_10_5`, `neto_grav_21`, `iva_21`, `neto_grav_27`, `iva_27`, `neto_gravado_total`, `neto_no_gravado`, `op_exentas`, `otros_tributos`, `moneda`, `tipo_cambio`, `fiscal_detalle_cargado`, `otros_tributos_detalle_json`), `uuid`, `updated_at`, `sync_status`.
 8. **`arca_compras_snapshots`**:
    - `id`, `timestamp`, `origen`, `total_compras_pre`, `max_fechas_mes_json`, `max_fechas_proveedor_json`.
 9. **`proveedores_cuentas_pagar`**:
-   - `id`, `proveedor_nombre`, `factura_numero`, `fecha`, `monto_total`, `estado`, `monto_pagado`, `fecha_pago`, `medio_pago`, `categoria_pago`, `uuid`, `updated_at`, `sync_status`.
+   - `id`, `proveedor_nombre`, `factura_numero`, `fecha`, `monto_total`, `estado`, `monto_pagado`, `fecha_pago`, `fecha_acreditacion`, `medio_pago`, `categoria_pago`, `uuid`, `updated_at`, `sync_status`.
 10. **`proveedores`**:
     - `id`, `nombre` (TEXT UNIQUE), `cuit`, `categoria`, `keywords`, `detalles`, `alias`, `subcategoria`, `sucursal` (`'Pinamar'`, `'Leloir'` o `''`), `is_deleted`, `uuid`, `updated_at`, `categoria_updated_at`, `sucursal_updated_at`, `sync_status`.
 11. **`facturas_procesadas`**:
-    - `id`, `year`, `month`, `supplier`, `filename`, `filepath`, `total`, `cuit`, `cae`, `fecha`, `fecha_procesado`, `arca_match`, `arca_id`, `match_date`, `match_metodo`, `uuid`, `updated_at`, `sync_status`.
+    - `id`, `year`, `month`, `supplier`, `filename`, `filepath`, `total`, `cuit`, `cae`, `fecha`, `fecha_procesado`, `arca_match`, `arca_id`, `match_date`, `match_metodo`, `fiscal_ocr_json` (desglose impositivo extraído por OCR: percepciones IVA/IIBB/Ganancias e impuestos internos), `uuid`, `updated_at`, `sync_status`.
 12. **`retiros_recaudacion`**:
     - `id`, `fecha`, `monto`, `medio_pago` ('Efectivo', 'MercadoPago', 'Banco'), `motivo`, `responsable`, `comentario`, `origen`, `uuid`, `updated_at`, `sync_status`.
 13. **`categorias_gastos`**:
@@ -153,6 +165,8 @@ La base de datos contiene **15 tablas relacionales**:
     - `id`, `fecha`, `proveedor`, `monto`, `motivo`, `categoria`, `subcategoria`, `sucursal` (`'Pinamar'`, `'Leloir'` o `''`), `metodo_pago`, `uuid` (UNIQUE), `updated_at`, `sync_status`. Gastos directos o pagos a proveedores en negro / fuera de ARCA que suman al costo total del período.
 15. **`configuraciones`**:
     - `clave` (TEXT PRIMARY KEY), `valor`.
+16. **`reglas_fiscales_proveedores`**:
+    - `id`, `cuit` (TEXT UNIQUE), `proveedor_nombre`, `reglas_json` (reglas Nivel 2 por porcentaje de Otros Tributos o alícuota sobre Neto Gravado para separar Percepciones IVA/IIBB/Ganancias vs Impuestos Internos), `notas`, `uuid` (UNIQUE), `updated_at`, `sync_status`, `is_deleted`.
 
 ---
 
@@ -197,6 +211,14 @@ La base de datos contiene **15 tablas relacionales**:
 - `GET /api/cuentas_por_pagar?mes=YYYY-MM`: Reporte de saldos adeudados por proveedor (excluyendo NC `Descartada`).
 - `POST /api/cuentas_por_pagar/registrar_pago`: Pago de saldo en cuenta corriente.
 
+### ⚖️ Apartado Impositivo (`fiscal_engine.py`, `app.py` & `app_cloud.py`)
+- `GET /api/impositivo/resumen?mes=&sucursal=&tipo=&estado=&q=`: Auditoría fiscal completa (signo `-1` en NC, discriminación IVA 0%/2,5%/5%/10,5%/21%/27%, No Gravado/Exentas/Tipo B-C, resolución de Otros Tributos Manual → OCR → Reglas CUIT → Pendiente, conciliación matemática ±$0,05, KPIs, gráficos y Asiento Contable Resumen).
+- `POST /api/impositivo/import_arca`: Sube Excel (`.xlsx`/`.xls`) o CSV de ARCA "Mis Comprobantes Recibidos", enriquece columnas fiscales sin pisar pagos y ejecuta cruce automático OCR.
+- `POST /api/impositivo/cruzar_ocr`: Cruza `facturas_procesadas` contra `arca_compras_csv` (por `arca_id`, `CAE` o `CUIT+PV+Nro`) y actualiza desde `CSV ARCA/` local.
+- `POST /api/impositivo/comprobante/<id>/otros_tributos`: Guarda o resetea la imputación manual de Otros Tributos (Percep. IVA, IIBB + jurisdicción, Ganancias, Imp. Internos).
+- `GET/POST /api/impositivo/reglas_cuit` y `DELETE /api/impositivo/reglas_cuit/<id>`: Gestión de reglas Nivel 2 por CUIT proveedor.
+- `GET /api/impositivo/export_excel`: Exporta Excel multi-pestaña (`Resumen DDJJ`, `Libro IVA Compras`, `Detalle Percepciones`, `Inconsistencias`).
+
 ### 💵 Pagos No Registrados (Gastos fuera de ARCA)
 - `GET /api/pagos_no_registrados?mes=YYYY-MM`: Lista de gastos no facturados del mes con totales consolidados.
 - `POST /api/pagos_no_registrados`: Registra un nuevo pago fuera de ARCA (fecha, proveedor, monto, motivo), guarda al proveedor en el catálogo y sincroniza con Firestore.
@@ -216,8 +238,8 @@ La base de datos contiene **15 tablas relacionales**:
 4. **Sincronización Transparente y Automática**:
    - Toda mutación de datos (`INSERT`, `UPDATE`, `DELETE`) en tablas sincronizadas genera o mantiene su `uuid`, actualiza `updated_at`, marca `sync_status = 0` y ejecuta un ciclo de `sync_cycle()`.
    - El portal web actualiza Firestore automáticamente al ingresar sin requerir interacción manual del usuario.
-5. **Filtro Global por Período**:
-   - Las llamadas a la API respetan la variable `currentSelectedMonth` (o `currentMonth` en el portal) mediante el parámetro `?mes=YYYY-MM`.
+5. **Filtro Global por Período y Sucursal**:
+   - Las llamadas a la API respetan la variable `currentSelectedMonth` (o `currentMonth` / `currentSucursal` en el portal) mediante los parámetros `?mes=YYYY-MM` y `?sucursal=Pinamar|Leloir`.
 
 ---
 

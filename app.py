@@ -1362,54 +1362,64 @@ def api_cuentas_por_pagar():
 def api_registrar_pago_proveedor():
     conn = db_manager.get_connection()
     cursor = conn.cursor()
-    data = request.json or {}
-    cuenta_id = data.get('id')
-    monto_pago = float(data.get('monto', 0))
-    medio_pago = data.get('medio_pago', 'Caja Chica')
-    fecha_pago = data.get('fecha_pago', datetime.now().strftime('%Y-%m-%d'))
-    
-    if not cuenta_id:
-        return jsonify({"error": "Datos inválidos"}), 400
-        
-    cursor.execute("SELECT * FROM proveedores_cuentas_pagar WHERE id = ?", (cuenta_id,))
-    row = cursor.fetchone()
-    if not row:
-        return jsonify({"error": "Cuenta no encontrada"}), 404
-        
-    monto_pago = row['monto_total']
-    nuevo_pagado = monto_pago
-    nuevo_estado = 'Pagado'
-    
-    cursor.execute('''
-        UPDATE proveedores_cuentas_pagar
-        SET monto_pagado = ?, estado = ?, fecha_pago = ?, medio_pago = ?
-        WHERE id = ?
-    ''', (nuevo_pagado, nuevo_estado, fecha_pago, medio_pago, cuenta_id))
-    
-    # Sincronizar pago con ARCA
-    import re
-    match = re.search(r'(\d+)\s*-\s*(\d+)', row['factura_numero'])
-    if match:
-        pv = int(match.group(1))
-        nro = int(match.group(2))
-        arca_metodo = 'Efectivo/Caja Chica'
-        if medio_pago == 'Banco': arca_metodo = 'Banco/Transferencia'
-        if medio_pago == 'MercadoPago': arca_metodo = 'MercadoPago/Billetera'
+    try:
+        data = request.json or {}
+        cuenta_id = data.get('id')
+        medio_pago = db_manager.normalize_payment_method(data.get('medio_pago', 'Caja Chica')) or 'Caja Chica'
+        categoria_pago = str(data.get('categoria_pago', '')).strip()
+        fecha_pago = data.get('fecha_pago', datetime.now().strftime('%Y-%m-%d'))
+        fecha_acreditacion = str(data.get('fecha_acreditacion', '')).strip()
+        now_iso = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+
+        if not cuenta_id:
+            return jsonify({"error": "Datos inválidos"}), 400
+
+        if medio_pago == 'Cheque' and not re.match(r'^\d{4}-\d{2}-\d{2}$', fecha_acreditacion):
+            return jsonify({"error": "Para pagos con Cheque debe indicar obligatoriamente la Fecha de Acreditación al proveedor."}), 400
+        if medio_pago != 'Cheque':
+            fecha_acreditacion = ''
+
+        cursor.execute("SELECT * FROM proveedores_cuentas_pagar WHERE id = ?", (cuenta_id,))
+        row = cursor.fetchone()
+        if not row:
+            return jsonify({"error": "Cuenta no encontrada"}), 404
+
+        monto_pago = row['monto_total']
+        nuevo_pagado = monto_pago
+        nuevo_estado = 'Pagado'
+
         cursor.execute('''
-            UPDATE arca_compras_csv 
-            SET estado='Pagado', metodo_pago=?, fecha_pago=? 
-            WHERE CAST(punto_venta AS INTEGER) = ? AND CAST(nro_comprobante AS INTEGER) = ?
-        ''', (arca_metodo, fecha_pago, pv, nro))
-    
-    # Si el pago es con Caja Chica / Alivios, generar movimiento de egreso automático
-    if medio_pago == 'Caja Chica':
-        cursor.execute('''
-            INSERT INTO caja_chica_movimientos (fecha, monto_retirado, monto_ingresado, motivo, responsable, categoria)
-            VALUES (?, ?, 0, ?, 'Sistema', 'Proveedor')
-        ''', (fecha_pago, monto_pago, f"Pago a Proveedor: {row['proveedor_nombre']} ({row['factura_numero']})"))
-        
-    conn.commit()
-    conn.close()
+            UPDATE proveedores_cuentas_pagar
+            SET monto_pagado = ?, estado = ?, fecha_pago = ?, medio_pago = ?, categoria_pago = COALESCE(NULLIF(?, ''), categoria_pago), fecha_acreditacion = ?, updated_at = ?, sync_status = 0
+            WHERE id = ?
+        ''', (nuevo_pagado, nuevo_estado, fecha_pago, medio_pago, categoria_pago, fecha_acreditacion, now_iso, cuenta_id))
+
+        # Sincronizar pago con ARCA
+        match = re.search(r'(\d+)\s*-\s*(\d+)', str(row['factura_numero'] or ''))
+        if match:
+            pv = int(match.group(1))
+            nro = int(match.group(2))
+            arca_metodo = db_manager.normalize_payment_method(medio_pago) or 'Efectivo'
+            cursor.execute('''
+                UPDATE arca_compras_csv 
+                SET estado='Pagado', metodo_pago=?, fecha_pago=?, fecha_acreditacion=?, categoria_pago=COALESCE(NULLIF(?, ''), categoria_pago), updated_at=?, sync_status=0
+                WHERE CAST(punto_venta AS INTEGER) = ? AND CAST(nro_comprobante AS INTEGER) = ?
+            ''', (arca_metodo, fecha_pago, fecha_acreditacion, categoria_pago, now_iso, pv, nro))
+
+        # Si el pago es con Caja Chica / Alivios, generar movimiento de egreso automático
+        if str(data.get('medio_pago', '')).strip() == 'Caja Chica':
+            cursor.execute('''
+                INSERT INTO caja_chica_movimientos (fecha, monto_retirado, monto_ingresado, motivo, responsable, categoria)
+                VALUES (?, ?, 0, ?, 'Sistema', 'Proveedor')
+            ''', (fecha_pago, monto_pago, f"Pago a Proveedor: {row['proveedor_nombre']} ({row['factura_numero']})"))
+
+        conn.commit()
+    finally:
+        conn.close()
+    try:
+        firebase_sync.sync_cycle()
+    except Exception:
+        pass
     return jsonify({"success": True})
 
 @app.route('/api/dashboard/empresa', methods=['GET'])
@@ -1807,6 +1817,13 @@ def _import_arca_csv_to_db(csv_folder, origen='Refrescar CSV'):
     conn.commit()
     conn.close()
 
+    # Enriquecer / completar columnas fiscales detalladas (alícuotas IVA, Otros Tributos, No Gravado, Exentas)
+    try:
+        import fiscal_engine
+        fiscal_engine.backfill_from_csv_folder(csv_folder, insert_missing=False, mark_sync=True)
+    except Exception as ex_bf:
+        print(f"[ARCA CSV] Aviso enriqueciendo detalle fiscal: {ex_bf}", flush=True)
+
     return {
         "nuevas_importadas": total_nuevos,
         "retroactivas_nuevas": retroactivas_nuevas,
@@ -1971,6 +1988,7 @@ def api_arca_marcar_pago(item_id):
     metodo = str(data.get('metodo_pago', '')).strip()
     categoria_pago = str(data.get('categoria_pago', '')).strip()
     fecha_pago = data.get('fecha_pago', datetime.now().strftime('%Y-%m-%d'))
+    fecha_acreditacion = str(data.get('fecha_acreditacion', '')).strip()
 
     result = db_manager.registrar_pago_arca(
         item_id,
@@ -1978,7 +1996,8 @@ def api_arca_marcar_pago(item_id):
         metodo_pago=metodo,
         categoria_pago=categoria_pago,
         fecha_pago=fecha_pago,
-        require_categoria=False
+        require_categoria=False,
+        fecha_acreditacion=fecha_acreditacion
     )
     status_code = result.pop('status_code', 200)
     if result.get('success'):
@@ -2139,7 +2158,8 @@ def api_arca_export_excel():
         ("Factura Recibida", 16),
         ("Estado", 14),
         ("Método de Pago", 20),
-        ("Fecha Pago", 14)
+        ("Fecha Pago", 14),
+        ("Fecha Acreditación", 18)
     ]
 
     # Escribir cabecera
@@ -2174,7 +2194,8 @@ def api_arca_export_excel():
             recibida_str,
             estado_str,
             r.get('metodo_pago') or '',
-            r.get('fecha_pago') or ''
+            r.get('fecha_pago') or '',
+            r.get('fecha_acreditacion') or ''
         ]
 
         for col_idx, val in enumerate(row_values, start=1):
@@ -2391,6 +2412,8 @@ def api_arca_import_excel():
                     metodo_norm = 'Mercado Pago'
                 elif any(x in met_lower for x in ('tarj', 'tc', 'cred', 'deb', 'visa', 'master')):
                     metodo_norm = 'Tarjeta crédito'
+                elif any(x in met_lower for x in ('cheq', 'chq', 'echeq')):
+                    metodo_norm = 'Cheque'
                 elif raw_metodo:
                     metodo_norm = raw_metodo
                 else:
@@ -2532,10 +2555,16 @@ def api_test_marcar_mes_pagado():
     data = request.json or {}
     mes = data.get('mes')
     categoria_pago = str(data.get('categoria_pago', '')).strip()
-    metodo_pago = str(data.get('metodo_pago', 'Efectivo')).strip() or 'Efectivo'
+    metodo_pago = db_manager.normalize_payment_method(data.get('metodo_pago', 'Efectivo')) or 'Efectivo'
+    fecha_pago = str(data.get('fecha_pago', '')).strip() or datetime.now().strftime('%Y-%m-%d')
+    fecha_acreditacion = str(data.get('fecha_acreditacion', '')).strip()
     sucursal = db_manager.normalize_sucursal(data.get('sucursal'))
     if not mes:
-        return jsonify({"success": False, "message": "Mes no proporcionado"})
+        return jsonify({"success": False, "message": "Mes no proporcionado"}), 400
+    if metodo_pago == 'Cheque' and not re.match(r'^\d{4}-\d{2}-\d{2}$', fecha_acreditacion):
+        return jsonify({"success": False, "message": "Para pagos con Cheque debe indicar obligatoriamente la Fecha de Acreditación al proveedor."}), 400
+    if metodo_pago != 'Cheque':
+        fecha_acreditacion = ''
         
     conn = db_manager.get_connection()
     cursor = conn.cursor()
@@ -2546,15 +2575,15 @@ def api_test_marcar_mes_pagado():
         if categoria_pago:
             cursor.execute(f'''
                 UPDATE arca_compras_csv 
-                SET estado = 'Pagado', metodo_pago = ?, categoria_pago = ?, fecha_pago = date('now'), updated_at=?, sync_status=0
+                SET estado = 'Pagado', metodo_pago = ?, categoria_pago = ?, fecha_pago = ?, fecha_acreditacion = ?, updated_at=?, sync_status=0
                 WHERE mes = ? AND estado != 'Pagado' AND NOT {db_manager.SQL_IS_NC}{extra_where}
-            ''', [metodo_pago, categoria_pago, now_iso, mes] + suc_params)
+            ''', [metodo_pago, categoria_pago, fecha_pago, fecha_acreditacion, now_iso, mes] + suc_params)
         else:
             cursor.execute(f'''
                 UPDATE arca_compras_csv 
-                SET estado = 'Pagado', metodo_pago = ?, fecha_pago = date('now'), updated_at=?, sync_status=0
+                SET estado = 'Pagado', metodo_pago = ?, fecha_pago = ?, fecha_acreditacion = ?, updated_at=?, sync_status=0
                 WHERE mes = ? AND estado != 'Pagado' AND NOT {db_manager.SQL_IS_NC}{extra_where}
-            ''', [metodo_pago, now_iso, mes] + suc_params)
+            ''', [metodo_pago, fecha_pago, fecha_acreditacion, now_iso, mes] + suc_params)
         actualizados = cursor.rowcount
         conn.commit()
     finally:
@@ -3119,6 +3148,189 @@ def api_dashboard_stats():
             "estado": estado_filtro or 'all'
         }
     })
+
+
+# ==========================================
+# RUTAS APARTADO IMPOSITIVO (IVA, PERCEPCIONES & AUDITORÍA FISCAL)
+# ==========================================
+
+@app.route('/api/impositivo/resumen', methods=['GET'])
+def api_impositivo_resumen():
+    import fiscal_engine
+    mes = request.args.get('mes', '').strip()
+    sucursal = db_manager.normalize_sucursal(request.args.get('sucursal', ''))
+    tipo_filtro = request.args.get('tipo', '').strip()
+    estado_conc = request.args.get('estado', '').strip()
+    q = request.args.get('q', '').strip()
+
+    conn = db_manager.get_connection()
+    try:
+        payload = fiscal_engine.build_fiscal_dashboard_data(
+            conn,
+            mes=mes,
+            sucursal=sucursal,
+            tipo_filtro=tipo_filtro,
+            estado_conciliacion=estado_conc,
+            search_query=q
+        )
+    finally:
+        conn.close()
+    return jsonify(payload)
+
+
+@app.route('/api/impositivo/import_arca', methods=['POST'])
+def api_impositivo_import_arca():
+    import fiscal_engine
+    if 'file' not in request.files:
+        return jsonify({"success": False, "message": "No se seleccionó ningún archivo ARCA (.xlsx / .csv)."}), 400
+    f = request.files['file']
+    if not f or not f.filename:
+        return jsonify({"success": False, "message": "Archivo inválido."}), 400
+    fname_low = f.filename.lower()
+    if not fname_low.endswith(('.xlsx', '.xls', '.csv')):
+        return jsonify({"success": False, "message": "Formato no soportado. Suba un archivo .xlsx, .xls o .csv de ARCA."}), 400
+
+    try:
+        raw_bytes = f.read()
+        parsed_rows, meta = fiscal_engine.parse_arca_file_bytes(raw_bytes, filename=f.filename)
+        if not parsed_rows:
+            return jsonify({"success": False, "message": "No se encontraron comprobantes válidos en el archivo."}), 400
+        ing_res = fiscal_engine.ingest_arca_fiscal_rows(parsed_rows, insert_missing=True, mark_sync=True)
+        ocr_res = fiscal_engine.cross_check_ocr_invoices(mes=None, scan_pdfs=True, allow_tesseract=False)
+        try:
+            firebase_sync.sync_cycle()
+        except Exception as e_sync:
+            print(f"[Sync] Error sync tras import ARCA impositivo: {e_sync}")
+        return jsonify({
+            "success": True,
+            "meta": meta,
+            "ingesta": ing_res,
+            "cruce_ocr": ocr_res,
+            "message": (
+                f"ARCA procesado: {ing_res['actualizados']} comprobantes enriquecidos con alícuotas IVA/Otros Tributos, "
+                f"{ing_res['insertados']} nuevos importados, {ocr_res['vinculados_nuevos']} nuevos cruces OCR."
+            )
+        })
+    except Exception as e:
+        return jsonify({"success": False, "message": f"Error procesando archivo ARCA: {str(e)}"}), 400
+
+
+@app.route('/api/impositivo/cruzar_ocr', methods=['POST'])
+def api_impositivo_cruzar_ocr():
+    import fiscal_engine
+    data = request.get_json(silent=True) or {}
+    mes = str(data.get('mes') or '').strip()
+    usar_ocr = bool(data.get('usar_ocr_imagenes', False))
+    backfill_csv = bool(data.get('backfill_csv_local', True))
+
+    bf_res = {"archivos": 0, "actualizados": 0, "insertados": 0}
+    if backfill_csv:
+        csv_dir = os.path.join(getattr(config, 'BASE_DIR', os.path.dirname(os.path.abspath(__file__))), "CSV ARCA")
+        if os.path.isdir(csv_dir):
+            bf_res = fiscal_engine.backfill_from_csv_folder(csv_dir, insert_missing=False, mark_sync=True)
+
+    ocr_res = fiscal_engine.cross_check_ocr_invoices(
+        mes=mes if (mes and mes != 'all') else None,
+        scan_pdfs=True,
+        allow_tesseract=usar_ocr
+    )
+    try:
+        firebase_sync.sync_cycle()
+    except Exception as e_sync:
+        print(f"[Sync] Error sync tras cruce OCR impositivo: {e_sync}")
+
+    return jsonify({
+        "success": True,
+        "backfill_csv": bf_res,
+        "cruce_ocr": ocr_res,
+        "message": (
+            f"Cruce completado: {ocr_res['vinculados_nuevos']} comprobantes vinculados a OCR, "
+            f"{ocr_res['pdfs_escaneados']} PDFs analizados ({ocr_res['pdfs_con_percepciones']} con percepciones)"
+            + (f" · {bf_res['actualizados']} registros actualizados desde CSV ARCA." if bf_res.get('actualizados') else ".")
+        )
+    })
+
+
+@app.route('/api/impositivo/comprobante/<int:arca_id>/otros_tributos', methods=['POST'])
+def api_impositivo_update_otros_tributos(arca_id):
+    data = request.get_json() or {}
+    reset = bool(data.get('reset', False))
+    res = db_manager.update_arca_otros_tributos_manual(arca_id, detalle_dict=data, reset=reset)
+    code = res.pop('status_code', 200)
+    if res.get('success'):
+        try:
+            firebase_sync.sync_cycle()
+        except Exception as e_sync:
+            print(f"[Sync] Error sync tras editar otros_tributos: {e_sync}")
+    return jsonify(res), code
+
+
+@app.route('/api/impositivo/reglas_cuit', methods=['GET', 'POST'])
+def api_impositivo_reglas_cuit():
+    if request.method == 'GET':
+        return jsonify({"success": True, "reglas": db_manager.get_reglas_fiscales_proveedores()})
+
+    data = request.get_json() or {}
+    res = db_manager.save_regla_fiscal_proveedor(
+        cuit=data.get('cuit', ''),
+        proveedor_nombre=data.get('proveedor_nombre', ''),
+        reglas_list=data.get('reglas', []),
+        notas=data.get('notas', '')
+    )
+    if not res.get('success'):
+        return jsonify(res), 400
+    try:
+        firebase_sync.sync_cycle()
+    except Exception as e_sync:
+        print(f"[Sync] Error sync tras guardar regla CUIT: {e_sync}")
+    return jsonify(res)
+
+
+@app.route('/api/impositivo/reglas_cuit/<int:rule_id>', methods=['DELETE'])
+def api_impositivo_delete_regla_cuit(rule_id):
+    doc_uuid = db_manager.delete_regla_fiscal_proveedor(rule_id)
+    if doc_uuid is None:
+        return jsonify({"success": False, "message": "Regla no encontrada."}), 404
+    try:
+        firebase_sync.sync_cycle()
+    except Exception as e_sync:
+        print(f"[Sync] Error sync tras eliminar regla CUIT: {e_sync}")
+    return jsonify({"success": True, "message": "Regla fiscal eliminada."})
+
+
+@app.route('/api/impositivo/export_excel', methods=['GET'])
+def api_impositivo_export_excel():
+    import fiscal_engine
+    mes = request.args.get('mes', '').strip()
+    sucursal = db_manager.normalize_sucursal(request.args.get('sucursal', ''))
+    tipo_filtro = request.args.get('tipo', '').strip()
+    estado_conc = request.args.get('estado', '').strip()
+    q = request.args.get('q', '').strip()
+
+    conn = db_manager.get_connection()
+    try:
+        payload = fiscal_engine.build_fiscal_dashboard_data(
+            conn,
+            mes=mes,
+            sucursal=sucursal,
+            tipo_filtro=tipo_filtro,
+            estado_conciliacion=estado_conc,
+            search_query=q
+        )
+    finally:
+        conn.close()
+
+    output = fiscal_engine.generate_fiscal_excel_bytes(payload)
+    part_mes = mes if (mes and mes != 'all') else 'todos'
+    part_suc = f"_{sucursal}" if sucursal else ''
+    ts = datetime.now().strftime('%Y%m%d_%H%M%S')
+    filename = f"Auditoria_Impositiva_IVA_{part_mes}{part_suc}_{ts}.xlsx"
+    return send_file(
+        output,
+        mimetype='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+        as_attachment=True,
+        download_name=filename
+    )
 
 
 if __name__ == '__main__':

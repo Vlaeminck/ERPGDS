@@ -881,13 +881,22 @@ def move_to_processed(file_path, supplier, new_filename, invoice_date=None, invo
         try:
             import db_manager
             rel_p = os.path.relpath(dest_path, OUTPUT_FOLDER).replace('\\', '/')
+            fiscal_ocr_str = ''
+            try:
+                import fiscal_engine
+                ocr_tax = fiscal_engine.scan_ocr_pdf_fiscal(dest_path, allow_tesseract=False)
+                if ocr_tax:
+                    fiscal_ocr_str = json.dumps(ocr_tax, ensure_ascii=False)
+            except Exception as ex_f:
+                print(f"  [Fiscal OCR] Aviso extrayendo tributos de {unique_filename}: {ex_f}")
             db_manager.save_processed_invoice(
                 year=year,
                 month=month_name,
                 supplier=supplier,
                 filename=unique_filename,
                 filepath=rel_p,
-                fecha=str(invoice_date)
+                fecha=str(invoice_date),
+                fiscal_ocr_json=fiscal_ocr_str
             )
         except Exception as ex_db:
             print(f"Error al registrar factura en BD: {ex_db}")
@@ -1211,7 +1220,14 @@ def extract_data_via_ai(file_path):
             "nombre_emisor": "el nombre o razón social del emisor",
             "numero_factura": "el número COMPLETO de la factura, incluyendo SIEMPRE el Punto de Venta (4 o 5 dígitos) y el Número de Comprobante (8 dígitos), unidos por un guion. Ejemplo: 00002-00001536",
             "fecha_emision": "la fecha de emisión en formato YYYY-MM-DD",
-            "keywords_optimizadas": ["palabra1", "palabra2", "palabra3", "palabra4", "palabra5"]
+            "keywords_optimizadas": ["palabra1", "palabra2", "palabra3", "palabra4", "palabra5"],
+            "fiscal_ocr": {{
+                "percep_iva": 0.0,
+                "percep_iibb": 0.0,
+                "percep_iibb_jurisdiccion": "ARBA / AGIP / Convenio Multilateral / ''",
+                "percep_ganancias": 0.0,
+                "imp_internos": 0.0
+            }}
         }}
         Si no encuentras alguno de los datos, coloca null en su valor sin comillas.
 
