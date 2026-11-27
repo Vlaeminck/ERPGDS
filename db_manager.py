@@ -295,6 +295,10 @@ def init_db(seed_samples=False):
         cursor.execute("ALTER TABLE proveedores ADD COLUMN is_deleted INTEGER DEFAULT 0")
     except Exception:
         pass
+    try:
+        cursor.execute("ALTER TABLE proveedores ADD COLUMN categoria_updated_at TEXT DEFAULT ''")
+    except Exception:
+        pass
 
     # Tabla 11: Facturas Procesadas
     cursor.execute('''
@@ -349,6 +353,7 @@ def init_db(seed_samples=False):
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         nombre TEXT NOT NULL,
         padre_id INTEGER DEFAULT NULL,
+        padre_nombre TEXT DEFAULT '',
         icono TEXT DEFAULT 'fa-tag',
         color TEXT DEFAULT '#3b82f6',
         uuid TEXT UNIQUE,
@@ -357,9 +362,12 @@ def init_db(seed_samples=False):
     )
     ''')
     try:
+        cursor.execute("ALTER TABLE categorias_gastos ADD COLUMN padre_nombre TEXT DEFAULT ''")
+    except Exception:
+        pass
+    try:
         cursor.execute("SELECT COUNT(*) FROM categorias_gastos")
         if cursor.fetchone()[0] == 0:
-            import hashlib
             import datetime as dt_mod
             now_iso = dt_mod.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
             default_cats = [
@@ -375,10 +383,10 @@ def init_db(seed_samples=False):
                 ("General", None, "fa-tags", "#94a3b8")
             ]
             for cat_nom, p_id, icon, clr in default_cats:
-                det_uuid = hashlib.md5(f"{cat_nom.strip().lower()}:{p_id or ''}".encode()).hexdigest()
+                det_uuid = get_deterministic_category_uuid(cat_nom, None)
                 cursor.execute('''
-                    INSERT OR IGNORE INTO categorias_gastos (nombre, padre_id, icono, color, uuid, updated_at, sync_status)
-                    VALUES (?, ?, ?, ?, ?, ?, 0)
+                    INSERT OR IGNORE INTO categorias_gastos (nombre, padre_id, padre_nombre, icono, color, uuid, updated_at, sync_status)
+                    VALUES (?, ?, '', ?, ?, ?, ?, 0)
                 ''', (cat_nom, p_id, icon, clr, det_uuid, now_iso))
     except Exception as e:
         print(f"[db_manager] Error inicializando categorias_gastos: {e}")
@@ -460,6 +468,11 @@ def init_db(seed_samples=False):
 
     conn.commit()
     conn.close()
+    try:
+        cleanup_and_repair_categories_and_suppliers()
+    except Exception as e:
+        print(f"[db_manager] Error en cleanup_and_repair: {e}")
+
     if seed_samples:
         seed_initial_data()
 
@@ -519,10 +532,10 @@ def reset_db(keep_base_categories=True):
             ("General", None, "fa-tags", "#94a3b8")
         ]
         for cat_nom, p_id, icon, clr in default_cats:
-            det_uuid = hashlib.md5(f"{cat_nom.strip().lower()}:{p_id or ''}".encode()).hexdigest()
+            det_uuid = get_deterministic_category_uuid(cat_nom, None)
             cursor.execute('''
-                INSERT OR IGNORE INTO categorias_gastos (nombre, padre_id, icono, color, uuid, updated_at, sync_status)
-                VALUES (?, ?, ?, ?, ?, ?, 0)
+                INSERT OR IGNORE INTO categorias_gastos (nombre, padre_id, padre_nombre, icono, color, uuid, updated_at, sync_status)
+                VALUES (?, ?, '', ?, ?, ?, ?, 0)
             ''', (cat_nom, p_id, icon, clr, det_uuid, now_iso))
     else:
         try:
@@ -780,6 +793,20 @@ def get_all_suppliers_dict():
         result[r['nombre']] = det
     return result
 
+def get_deterministic_supplier_uuid(nombre):
+    """Genera un UUID determinista para un proveedor basado en su nombre normalizado."""
+    import hashlib
+    return hashlib.md5(f"prov:{str(nombre).strip().lower()}".encode()).hexdigest()
+
+def get_deterministic_category_uuid(nombre, padre_nombre=None):
+    """Genera un UUID determinista para una categoría o subcategoría."""
+    import hashlib
+    nom = str(nombre).strip().lower()
+    if padre_nombre:
+        p_nom = str(padre_nombre).strip().lower()
+        return hashlib.md5(f"subcat:{p_nom}:{nom}".encode()).hexdigest()
+    return hashlib.md5(f"cat:{nom}".encode()).hexdigest()
+
 def get_suppliers_alias_map():
     """Retorna un diccionario {clave_coincidencia: alias} con los alias configurados."""
     import json
@@ -810,173 +837,730 @@ def get_suppliers_alias_map():
     conn.close()
     return alias_map
 
-def update_supplier_alias(nombre, alias):
-    """Actualiza o asigna el alias (nombre de fantasía) para un proveedor (coincidencia insensible a mayúsculas/minúsculas)."""
+GENERIC_CATEGORIES = {'', 'general', 'sin rubro', 'sin asignar', 'sin categorizar', 'ninguna', 'none'}
+
+SUBCAT_PARENT_MAP = {
+    'vacuno': 'Carnes',
+    'pescados': 'Carnes',
+    'fiambres': 'Carnes',
+    'alcohol': 'Bebidas',
+    'gaseosa': 'Bebidas',
+    'azucar': 'Almacén',
+    'mantenimiento': 'Servicios & Mantenimiento',
+    'operativo': 'Servicios & Mantenimiento',
+    'lavadero': 'Servicios & Mantenimiento',
+    'seguros': 'Servicios & Mantenimiento',
+    'fumigacion': 'Servicios & Mantenimiento',
+    'leche': 'Lácteos & Quesos',
+    'quesos': 'Lácteos & Quesos',
+    'helado': 'Lácteos & Quesos',
+}
+
+LEGACY_PADRE_ID_MAP = {
+    1: 'Carnes',
+    2: 'Verdulería',
+    3: 'Limpieza',
+    4: 'Papelería & Descartables',
+    5: 'Bebidas',
+    6: 'Lácteos & Quesos',
+    7: 'Panadería & Harinas',
+    8: 'Servicios & Mantenimiento',
+    9: 'Impuestos & Tasas',
+    10: 'General',
+    30: 'Lácteos & Quesos',
+    32: 'Carnes',
+    36: 'Servicios & Mantenimiento',
+    37: 'Bebidas',
+    43: 'Almacén',
+}
+
+def _strip_accents_lower(text):
+    import unicodedata
+    s = str(text or '').strip().lower()
+    return ''.join(ch for ch in unicodedata.normalize('NFKD', s) if not unicodedata.combining(ch))
+
+def is_generic_category(cat):
+    """Retorna True si la categoría está vacía o es un valor genérico ('General', 'Sin Rubro', etc.)."""
+    return str(cat or '').strip().lower() in GENERIC_CATEGORIES
+
+def normalize_category_name(cursor, raw_cat):
+    """Normaliza una categoría al nombre canónico en categorias_gastos (o 'General' si es genérica)."""
+    cleaned = str(raw_cat or '').strip()
+    if is_generic_category(cleaned):
+        return 'General'
+    try:
+        cursor.execute(
+            "SELECT nombre FROM categorias_gastos WHERE padre_id IS NULL AND LOWER(TRIM(nombre)) = ? LIMIT 1",
+            (cleaned.lower(),)
+        )
+        row = cursor.fetchone()
+        if row and row['nombre']:
+            return row['nombre'].strip()
+    except Exception:
+        pass
+    return cleaned
+
+def infer_parent_category(cursor, subcategoria):
+    """Infiere la categoría principal a partir de una subcategoría usando categorias_gastos y mapa canónico."""
+    sub_clean = str(subcategoria or '').strip()
+    if not sub_clean or sub_clean.lower() in ('sin subcategoría', 'sin subcategoria', 'ninguna', '-'):
+        return ''
+    sub_l = sub_clean.lower()
+    sub_norm = _strip_accents_lower(sub_clean)
+
+    # 1. Buscar en categorias_gastos por padre_nombre (portable) o JOIN por padre_id
+    try:
+        cursor.execute("""
+            SELECT COALESCE(NULLIF(TRIM(s.padre_nombre), ''), p.nombre) as padre_resuelto
+            FROM categorias_gastos s
+            LEFT JOIN categorias_gastos p ON s.padre_id = p.id
+            WHERE LOWER(TRIM(s.nombre)) = ?
+              AND (s.padre_id IS NOT NULL OR (s.padre_nombre IS NOT NULL AND TRIM(s.padre_nombre) != ''))
+            ORDER BY CASE WHEN NULLIF(TRIM(s.padre_nombre), '') IS NOT NULL THEN 0 ELSE 1 END
+            LIMIT 1
+        """, (sub_l,))
+        row = cursor.fetchone()
+        if row and row['padre_resuelto'] and not is_generic_category(row['padre_resuelto']):
+            return normalize_category_name(cursor, row['padre_resuelto'])
+    except Exception:
+        pass
+
+    # 2. Fallback al mapa canónico insensible a acentos
+    if sub_norm in SUBCAT_PARENT_MAP:
+        return normalize_category_name(cursor, SUBCAT_PARENT_MAP[sub_norm])
+
+    return ''
+
+def update_supplier_meta(nombre_or_id, alias=None, categoria=None, subcategoria=None, allow_reset_categoria=False):
+    """
+    Actualiza atómicamente el alias (nombre de fantasía), categoría y subcategoría de un proveedor.
+    Reglas de persistencia estrictas:
+    - NUNCA degrada una categoría real asignada a 'General' o vacío salvo que allow_reset_categoria=True explícitamente.
+    - Si se especifica subcategoría pero la categoría es 'General' o vacía, infiere la categoría padre.
+    - Registra categoria_updated_at para arbitraje determinista contra sobrescrituras en Firebase Sync.
+    Retorna el diccionario actualizado del proveedor (truthy) o None si no se encontró.
+    """
     import datetime as dt_mod
     conn = get_connection()
     cursor = conn.cursor()
-    now_iso = dt_mod.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
-    cursor.execute('''
-        UPDATE proveedores
-        SET alias = ?, updated_at = ?, sync_status = 0
-        WHERE nombre = ? COLLATE NOCASE
-    ''', (alias.strip(), now_iso, nombre.strip()))
-    conn.commit()
-    conn.close()
-    return True
+    try:
+        now_iso = dt_mod.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+
+        if isinstance(nombre_or_id, int) or str(nombre_or_id).strip().isdigit():
+            cursor.execute("SELECT * FROM proveedores WHERE id = ?", (int(str(nombre_or_id).strip()),))
+        else:
+            cursor.execute("SELECT * FROM proveedores WHERE LOWER(TRIM(nombre)) = ?", (str(nombre_or_id).strip().lower(),))
+        prov = cursor.fetchone()
+        if not prov:
+            return None
+
+        current_alias = (prov['alias'] or '').strip()
+        current_cat = (prov['categoria'] or '').strip() or 'General'
+        current_subcat = (prov['subcategoria'] or '').strip()
+        current_cat_ts = (prov['categoria_updated_at'] or '') if 'categoria_updated_at' in prov.keys() else ''
+        prov_name = prov['nombre']
+
+        final_alias = str(alias).strip() if alias is not None else current_alias
+        final_subcat = str(subcategoria).strip() if subcategoria is not None else current_subcat
+
+        if categoria is None:
+            final_cat = current_cat
+        else:
+            req_cat = str(categoria).strip()
+            if is_generic_category(req_cat):
+                if not is_generic_category(current_cat) and not allow_reset_categoria:
+                    final_cat = current_cat
+                else:
+                    final_cat = 'General'
+            else:
+                final_cat = normalize_category_name(cursor, req_cat)
+
+        if final_subcat and is_generic_category(final_cat):
+            inferred = infer_parent_category(cursor, final_subcat)
+            if inferred:
+                final_cat = inferred
+
+        cat_changed = (final_cat.lower() != current_cat.lower())
+        if cat_changed or (categoria is not None and (not is_generic_category(final_cat) or allow_reset_categoria)):
+            final_cat_ts = now_iso
+        else:
+            final_cat_ts = current_cat_ts
+
+        det_uuid = get_deterministic_supplier_uuid(prov_name)
+
+        cursor.execute('''
+            UPDATE proveedores 
+            SET alias = ?, categoria = ?, subcategoria = ?, uuid = ?, updated_at = ?, categoria_updated_at = ?, sync_status = 0
+            WHERE id = ?
+        ''', (final_alias, final_cat, final_subcat, det_uuid, now_iso, final_cat_ts, prov['id']))
+        conn.commit()
+        return {
+            "id": prov['id'],
+            "nombre": prov_name,
+            "cuit": prov['cuit'] or '',
+            "alias": final_alias,
+            "categoria": final_cat,
+            "subcategoria": final_subcat,
+            "uuid": det_uuid,
+            "updated_at": now_iso,
+            "categoria_updated_at": final_cat_ts
+        }
+    finally:
+        conn.close()
+
+def update_supplier_alias(nombre, alias):
+    """Actualiza o asigna el alias (nombre de fantasía) para un proveedor."""
+    return update_supplier_meta(nombre, alias=alias)
 
 def get_all_unique_suppliers():
     """
-    Retorna los 405 proveedores oficiales configurados sin duplicados de mayúsculas/minúsculas.
+    Retorna los proveedores configurados sin duplicados de mayúsculas/minúsculas,
+    priorizando siempre registros con categoría personalizada asignada.
     """
     conn = get_connection()
     cursor = conn.cursor()
-    cursor.execute("""
-        SELECT id, nombre, cuit, categoria, subcategoria, alias 
-        FROM proveedores 
-        WHERE is_deleted = 0
-        GROUP BY LOWER(TRIM(nombre))
-        ORDER BY nombre COLLATE NOCASE ASC
-    """)
-    rows = [dict(r) for r in cursor.fetchall()]
-    conn.close()
-    return rows
+    try:
+        cursor.execute("""
+            SELECT id, nombre, cuit, categoria, subcategoria, alias, uuid, updated_at, categoria_updated_at
+            FROM proveedores
+            WHERE is_deleted = 0
+            ORDER BY
+                CASE WHEN LOWER(TRIM(COALESCE(categoria, ''))) NOT IN ('', 'general') THEN 0 ELSE 1 END ASC,
+                COALESCE(categoria_updated_at, '') DESC,
+                COALESCE(updated_at, '') DESC,
+                id ASC
+        """)
+        seen = set()
+        rows = []
+        for r in cursor.fetchall():
+            key = (r['nombre'] or '').strip().lower()
+            if key and key not in seen:
+                seen.add(key)
+                rd = dict(r)
+                if is_generic_category(rd.get('categoria')):
+                    rd['categoria'] = 'General'
+                rows.append(rd)
+        rows.sort(key=lambda x: (x.get('nombre') or '').lower())
+        return rows
+    finally:
+        conn.close()
 
 def get_categories_tree():
     """Retorna las categorías principales con sus subcategorías anidadas sin duplicados."""
     conn = get_connection()
     cursor = conn.cursor()
-    cursor.execute("SELECT * FROM categorias_gastos ORDER BY nombre COLLATE NOCASE ASC")
-    all_rows = [dict(r) for r in cursor.fetchall()]
-    conn.close()
+    try:
+        cursor.execute("SELECT * FROM categorias_gastos ORDER BY nombre COLLATE NOCASE ASC")
+        all_rows = [dict(r) for r in cursor.fetchall()]
+    finally:
+        conn.close()
 
-    # Deduplicar por nombre y padre_id en memoria por seguridad
+    id_to_name = {r['id']: (r.get('nombre') or '').strip() for r in all_rows}
+
     seen_main = set()
-    main_cats = []
+    main_cats_map = {}
     sub_cats = []
-    
+
     for r in all_rows:
         p_id = r.get('padre_id')
+        p_nom = (r.get('padre_nombre') or '').strip()
         nom = (r.get('nombre') or '').strip()
-        if not p_id:
-            if nom.lower() not in seen_main:
-                seen_main.add(nom.lower())
-                main_cats.append(r)
-        else:
-            sub_cats.append(r)
+        nom_lower = nom.lower()
 
-    tree = []
-    for m in main_cats:
-        m_copy = dict(m)
-        m_copy['subcategorias'] = [s for s in sub_cats if s.get('padre_id') == m['id']]
-        tree.append(m_copy)
+        if not p_id and not p_nom:
+            if nom_lower and nom_lower not in seen_main:
+                seen_main.add(nom_lower)
+                cat_dict = dict(r)
+                cat_dict['subcategorias'] = []
+                main_cats_map[nom_lower] = cat_dict
+        else:
+            sub_cats.append(dict(r))
+
+    for sub in sub_cats:
+        p_id = sub.get('padre_id')
+        p_nom = (sub.get('padre_nombre') or '').strip().lower()
+        sub_nom = (sub.get('nombre') or '').strip()
+        sub_nom_lower = sub_nom.lower()
+        sub_nom_norm = _strip_accents_lower(sub_nom)
+
+        target_main = main_cats_map.get(p_nom) if p_nom else None
+
+        if not target_main and p_id:
+            parent_name = id_to_name.get(p_id, '').lower()
+            if parent_name not in main_cats_map and p_id in id_to_name:
+                parent_row = next((r for r in all_rows if r['id'] == p_id), None)
+                if parent_row and parent_row.get('padre_id'):
+                    grand_id = parent_row['padre_id']
+                    parent_name = id_to_name.get(grand_id, '').lower()
+            target_main = main_cats_map.get(parent_name)
+            if not target_main:
+                for m in main_cats_map.values():
+                    if m['id'] == p_id:
+                        target_main = m
+                        break
+
+        if not target_main and sub_nom_norm in SUBCAT_PARENT_MAP:
+            target_main = main_cats_map.get(SUBCAT_PARENT_MAP[sub_nom_norm].lower())
+        if not target_main and p_id in LEGACY_PADRE_ID_MAP:
+            target_main = main_cats_map.get(LEGACY_PADRE_ID_MAP[p_id].lower())
+
+        if target_main:
+            existing_subs = [s['nombre'].strip().lower() for s in target_main['subcategorias']]
+            if sub_nom_lower and sub_nom_lower not in existing_subs:
+                target_main['subcategorias'].append(sub)
+
+    tree = list(main_cats_map.values())
+    tree.sort(key=lambda x: x['nombre'].lower())
+    for cat in tree:
+        cat['subcategorias'].sort(key=lambda x: x['nombre'].lower())
     return tree
 
 def get_categories_flat():
     """Retorna lista plana de todas las categorías y subcategorías sin duplicados."""
     conn = get_connection()
     cursor = conn.cursor()
-    cursor.execute("SELECT * FROM categorias_gastos ORDER BY nombre COLLATE NOCASE ASC")
-    rows = [dict(r) for r in cursor.fetchall()]
-    conn.close()
+    try:
+        cursor.execute("SELECT * FROM categorias_gastos ORDER BY nombre COLLATE NOCASE ASC")
+        rows = [dict(r) for r in cursor.fetchall()]
+    finally:
+        conn.close()
     
     seen = set()
     unique_rows = []
     for r in rows:
-        key = ((r.get('nombre') or '').strip().lower(), r.get('padre_id'))
+        key = ((r.get('nombre') or '').strip().lower(), (r.get('padre_nombre') or '').strip().lower() or r.get('padre_id'))
         if key not in seen:
             seen.add(key)
             unique_rows.append(r)
     return unique_rows
 
-def save_category(nombre, padre_id=None, icono='fa-tag', color='#3b82f6'):
-    """Crea una nueva categoría o subcategoría evitando duplicados."""
-    import hashlib
+def save_category(nombre, padre_id=None, icono='fa-tag', color='#3b82f6', padre_nombre=None):
+    """Crea una nueva categoría o subcategoría evitando duplicados y guardando padre_nombre portable."""
     import datetime as dt_mod
     conn = get_connection()
     cursor = conn.cursor()
-    now_iso = dt_mod.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
-    p_id = int(padre_id) if padre_id and str(padre_id).isdigit() and int(padre_id) > 0 else None
-    
-    # Verificar si ya existe exactamente esa categoría/subcategoría
-    if p_id is None:
-        cursor.execute("SELECT * FROM categorias_gastos WHERE LOWER(TRIM(nombre)) = ? AND padre_id IS NULL", (nombre.strip().lower(),))
-    else:
-        cursor.execute("SELECT * FROM categorias_gastos WHERE LOWER(TRIM(nombre)) = ? AND padre_id = ?", (nombre.strip().lower(), p_id))
-    existing = cursor.fetchone()
-    if existing:
-        res = dict(existing)
+    try:
+        now_iso = dt_mod.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+        p_id = int(padre_id) if padre_id and str(padre_id).isdigit() and int(padre_id) > 0 else None
+        p_nom_clean = str(padre_nombre or '').strip()
+
+        if p_id is not None and not p_nom_clean:
+            cursor.execute("SELECT nombre FROM categorias_gastos WHERE id = ?", (p_id,))
+            p_row = cursor.fetchone()
+            if p_row:
+                p_nom_clean = (p_row['nombre'] or '').strip()
+        elif p_id is None and p_nom_clean:
+            cursor.execute("SELECT id, nombre FROM categorias_gastos WHERE LOWER(TRIM(nombre)) = ? AND padre_id IS NULL LIMIT 1", (p_nom_clean.lower(),))
+            p_row = cursor.fetchone()
+            if p_row:
+                p_id = p_row['id']
+                p_nom_clean = (p_row['nombre'] or '').strip()
+
+        det_uuid = get_deterministic_category_uuid(nombre, p_nom_clean or None)
+
+        if p_id is None:
+            cursor.execute("SELECT * FROM categorias_gastos WHERE LOWER(TRIM(nombre)) = ? AND padre_id IS NULL", (nombre.strip().lower(),))
+        else:
+            cursor.execute(
+                "SELECT * FROM categorias_gastos WHERE (LOWER(TRIM(nombre)) = ? AND (padre_id = ? OR LOWER(TRIM(COALESCE(padre_nombre,''))) = ?)) OR uuid = ?",
+                (nombre.strip().lower(), p_id, p_nom_clean.lower(), det_uuid)
+            )
+        existing = cursor.fetchone()
+        if existing:
+            res = dict(existing)
+            if p_id is not None and p_nom_clean and (res.get('padre_nombre') != p_nom_clean or res.get('padre_id') != p_id):
+                cursor.execute(
+                    "UPDATE categorias_gastos SET padre_id = ?, padre_nombre = ?, uuid = ?, updated_at = ?, sync_status = 0 WHERE id = ?",
+                    (p_id, p_nom_clean, det_uuid, now_iso, res['id'])
+                )
+                conn.commit()
+                res['padre_id'] = p_id
+                res['padre_nombre'] = p_nom_clean
+                res['uuid'] = det_uuid
+            return res
+
+        cursor.execute('''
+            INSERT INTO categorias_gastos (nombre, padre_id, padre_nombre, icono, color, uuid, updated_at, sync_status)
+            VALUES (?, ?, ?, ?, ?, ?, ?, 0)
+        ''', (nombre.strip(), p_id, p_nom_clean, icono.strip() or 'fa-tag', color.strip() or '#3b82f6', det_uuid, now_iso))
+        new_id = cursor.lastrowid
+        conn.commit()
+        return {"id": new_id, "nombre": nombre.strip(), "padre_id": p_id, "padre_nombre": p_nom_clean, "uuid": det_uuid, "icono": icono, "color": color}
+    finally:
         conn.close()
-        return res
-
-    det_uuid = hashlib.md5(f"{nombre.strip().lower()}:{p_id or ''}".encode()).hexdigest()
-
-    cursor.execute('''
-        INSERT INTO categorias_gastos (nombre, padre_id, icono, color, uuid, updated_at, sync_status)
-        VALUES (?, ?, ?, ?, ?, ?, 0)
-    ''', (nombre.strip(), p_id, icono.strip() or 'fa-tag', color.strip() or '#3b82f6', det_uuid, now_iso))
-    new_id = cursor.lastrowid
-    conn.commit()
-    conn.close()
-    return {"id": new_id, "nombre": nombre.strip(), "padre_id": p_id, "uuid": det_uuid, "icono": icono, "color": color}
 
 def delete_category(category_id):
     """Elimina una categoría y sus subcategorías."""
     conn = get_connection()
     cursor = conn.cursor()
+    uuids_to_delete = []
+    try:
+        cursor.execute("SELECT uuid FROM categorias_gastos WHERE id = ? OR padre_id = ?", (category_id, category_id))
+        uuids_to_delete = [r['uuid'] for r in cursor.fetchall() if r['uuid']]
+    except Exception:
+        pass
+
     cursor.execute("DELETE FROM categorias_gastos WHERE padre_id = ?", (category_id,))
     cursor.execute("DELETE FROM categorias_gastos WHERE id = ?", (category_id,))
     conn.commit()
     conn.close()
+
+    if uuids_to_delete:
+        try:
+            import firebase_sync
+            if firebase_sync._firestore_db:
+                for u in uuids_to_delete:
+                    try:
+                        firebase_sync._firestore_db.collection('categorias_gastos').document(u).delete()
+                    except Exception:
+                        pass
+        except Exception as e:
+            print(f"[db_manager] Error borrando categorías de Firestore: {e}")
+
     return True
 
-def update_supplier_category(nombre_or_id, categoria, subcategoria=''):
+def update_supplier_category(nombre_or_id, categoria, subcategoria='', allow_reset_categoria=False):
     """Actualiza la categoría y subcategoría de un proveedor."""
-    import datetime as dt_mod
-    conn = get_connection()
-    cursor = conn.cursor()
-    now_iso = dt_mod.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
-    if str(nombre_or_id).isdigit():
-        cursor.execute('''
-            UPDATE proveedores 
-            SET categoria = ?, subcategoria = ?, updated_at = ?, sync_status = 0
-            WHERE id = ?
-        ''', (categoria.strip(), subcategoria.strip(), now_iso, int(nombre_or_id)))
-    else:
-        cursor.execute('''
-            UPDATE proveedores 
-            SET categoria = ?, subcategoria = ?, updated_at = ?, sync_status = 0
-            WHERE nombre = ? COLLATE NOCASE
-        ''', (categoria.strip(), subcategoria.strip(), now_iso, str(nombre_or_id).strip()))
-    conn.commit()
-    conn.close()
-    return True
+    return update_supplier_meta(
+        nombre_or_id,
+        categoria=categoria,
+        subcategoria=subcategoria,
+        allow_reset_categoria=allow_reset_categoria
+    )
 
-def save_supplier(nombre, keywords=None, cuit='', categoria='General', detalles=None, alias=''):
+def _json_semantically_equal(raw_a, raw_b, default_obj):
     import json
-    import uuid as uuid_mod
+    try:
+        obj_a = json.loads(raw_a) if raw_a else default_obj
+    except Exception:
+        obj_a = raw_a
+    try:
+        obj_b = json.loads(raw_b) if raw_b else default_obj
+    except Exception:
+        obj_b = raw_b
+    return obj_a == obj_b
+
+def save_supplier(nombre, keywords=None, cuit='', categoria=None, detalles=None, alias=''):
+    """
+    Guarda o actualiza un proveedor preservando estrictamente categorías personalizadas, subcategorías y alias.
+    - NUNCA degrada una categoría personalizada a 'General' ni sobrescribe subcategorías.
+    - Empareja por nombre (case-insensitive) y, como respaldo, por CUIT normalizado (11 dígitos) para evitar duplicados 'General'.
+    - Solo marca sync_status = 0 si hubo cambios semánticos reales.
+    """
+    import json
+    import re as _re
     import datetime as dt_mod
     conn = get_connection()
     cursor = conn.cursor()
-    kw_str = json.dumps(keywords if keywords is not None else [])
-    det_str = json.dumps(detalles if detalles is not None else {})
-    now_iso = dt_mod.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
-    u_id = uuid_mod.uuid4().hex
-    
-    cursor.execute('''
-        INSERT INTO proveedores (nombre, cuit, categoria, keywords, detalles, alias, uuid, updated_at, sync_status)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)
-        ON CONFLICT(nombre) DO UPDATE SET
-            cuit = excluded.cuit,
-            categoria = excluded.categoria,
-            keywords = excluded.keywords,
-            detalles = excluded.detalles,
-            alias = CASE WHEN excluded.alias != '' THEN excluded.alias ELSE proveedores.alias END,
-            updated_at = excluded.updated_at,
-            sync_status = 0
-    ''', (nombre, cuit, categoria, kw_str, det_str, alias, u_id, now_iso))
-    conn.commit()
-    conn.close()
+    try:
+        kw_str = json.dumps(keywords if keywords is not None else [], ensure_ascii=False)
+        det_str = json.dumps(detalles if detalles is not None else {}, ensure_ascii=False)
+        now_iso = dt_mod.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+        clean_nombre = str(nombre).strip()
+        if not clean_nombre:
+            return
+        u_id = get_deterministic_supplier_uuid(clean_nombre)
+
+        cursor.execute("SELECT * FROM proveedores WHERE LOWER(TRIM(nombre)) = ?", (clean_nombre.lower(),))
+        existing = cursor.fetchone()
+
+        cuit_digits = _re.sub(r'\D', '', str(cuit or ''))
+        if not existing and len(cuit_digits) == 11:
+            cursor.execute("""
+                SELECT * FROM proveedores
+                WHERE is_deleted = 0 AND REPLACE(REPLACE(COALESCE(cuit, ''), '-', ''), ' ', '') = ?
+                ORDER BY CASE WHEN LOWER(TRIM(COALESCE(categoria, ''))) NOT IN ('', 'general') THEN 0 ELSE 1 END ASC, id ASC
+                LIMIT 1
+            """, (cuit_digits,))
+            existing = cursor.fetchone()
+
+        if not existing:
+            insert_cat = normalize_category_name(cursor, categoria) if (categoria and not is_generic_category(categoria)) else 'General'
+            insert_cat_ts = now_iso if not is_generic_category(insert_cat) else ''
+            cursor.execute('''
+                INSERT INTO proveedores (nombre, cuit, categoria, keywords, detalles, alias, uuid, updated_at, categoria_updated_at, sync_status)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
+            ''', (clean_nombre, cuit or '', insert_cat, kw_str, det_str, (alias or '').strip(), u_id, now_iso, insert_cat_ts))
+        else:
+            existing_u_id = get_deterministic_supplier_uuid(existing['nombre'])
+            current_cuit = existing['cuit'] or ''
+            current_kw = existing['keywords'] or '[]'
+            current_det = existing['detalles'] or '{}'
+            current_cat = (existing['categoria'] or '').strip() or 'General'
+            current_alias = (existing['alias'] or '').strip()
+            current_subcat = (existing['subcategoria'] or '').strip()
+            current_cat_ts = (existing['categoria_updated_at'] or '') if 'categoria_updated_at' in existing.keys() else ''
+
+            new_cuit = cuit if cuit else current_cuit
+            new_kw = kw_str if (keywords is not None and kw_str != '[]') else current_kw
+            new_det = det_str if (detalles is not None and det_str != '{}') else current_det
+
+            new_cat = current_cat
+            new_cat_ts = current_cat_ts
+            if not is_generic_category(current_cat):
+                new_cat = current_cat
+            elif categoria and not is_generic_category(categoria):
+                new_cat = normalize_category_name(cursor, categoria)
+                new_cat_ts = now_iso
+            elif current_subcat:
+                inferred = infer_parent_category(cursor, current_subcat)
+                if inferred:
+                    new_cat = inferred
+                    new_cat_ts = now_iso
+
+            new_alias = alias.strip() if (alias and alias.strip()) else current_alias
+
+            kw_changed = not _json_semantically_equal(new_kw, current_kw, [])
+            det_changed = not _json_semantically_equal(new_det, current_det, {})
+            cat_changed = (new_cat.lower() != current_cat.lower())
+            has_changes = (
+                new_cuit != current_cuit or
+                kw_changed or
+                det_changed or
+                cat_changed or
+                new_alias != current_alias
+            )
+
+            if has_changes:
+                cursor.execute('''
+                    UPDATE proveedores
+                    SET cuit = ?, categoria = ?, keywords = ?, detalles = ?, alias = ?, uuid = ?, updated_at = ?, categoria_updated_at = ?, sync_status = 0
+                    WHERE id = ?
+                ''', (new_cuit, new_cat, new_kw, new_det, new_alias, existing_u_id, now_iso, new_cat_ts, existing['id']))
+            elif existing['uuid'] != existing_u_id:
+                cursor.execute("UPDATE proveedores SET uuid = ?, sync_status = 0 WHERE id = ?", (existing_u_id, existing['id']))
+
+        conn.commit()
+    finally:
+        conn.close()
+
+def cleanup_and_repair_categories_and_suppliers():
+    """
+    Repara y normaliza las tablas categorias_gastos y proveedores de forma idempotente:
+    1. Deduplica categorías principales y asigna UUIDs deterministas (sin tocar updated_at si no hubo cambios).
+    2. Re-vincula subcategorías huérfanas (p. ej. padre_id extranjero) y persiste padre_nombre portable.
+    3. Recupera la categoría principal para proveedores en 'General' que tienen subcategoría, alias conocido o historial en pagos_no_registrados.
+    4. Backfill de categoria_updated_at para blindar categorías ya asignadas durante Firebase Sync.
+    5. Garantiza UUIDs deterministas en todos los proveedores.
+    """
+    import datetime as dt_mod
+    conn = get_connection()
+    cursor = conn.cursor()
+    try:
+        now_iso = dt_mod.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+
+        ALIAS_MAP = {
+            'edenor': ('Servicios & Mantenimiento', 'Mantenimiento'),
+            'papelera bayres': ('Papelería & Descartables', ''),
+            'bolsas de vacio': ('Papelería & Descartables', ''),
+            'don antonio "pan miga"': ('Panadería & Harinas', ''),
+            'sueño verde': ('Verdulería', ''),
+            'ruta verde': ('Verdulería', ''),
+            'ruta verde (mercado central)': ('Verdulería', ''),
+            'mozzaré': ('Lácteos & Quesos', ''),
+            'mozzarí': ('Lácteos & Quesos', ''),
+            'mozzari': ('Lácteos & Quesos', ''),
+            'maricre': ('Lácteos & Quesos', ''),
+            'alcohol "el burro"': ('Bebidas', 'Alcohol'),
+            'hielo san martín': ('Almacén', ''),
+            'helado "latto"': ('Lácteos & Quesos', 'Helado'),
+            'ceamse': ('Impuestos & Tasas', ''),
+            'librería "el estudio"': ('Papelería & Descartables', ''),
+            'iluminación castelar': ('Servicios & Mantenimiento', 'Mantenimiento'),
+            'pedidosya': ('Servicios & Mantenimiento', 'Operativo'),
+            'boragoshop iluminacion': ('Servicios & Mantenimiento', 'Mantenimiento'),
+            'fase electricidad': ('Servicios & Mantenimiento', 'Mantenimiento'),
+            'carnes franco': ('Carnes', 'Vacuno'),
+        }
+
+        cursor.execute("SELECT id, nombre, color, icono, uuid FROM categorias_gastos WHERE padre_id IS NULL AND COALESCE(TRIM(padre_nombre), '') = '' ORDER BY id ASC")
+        main_rows = cursor.fetchall()
+        canonical_main = {}
+        canonical_main_names = {}
+        canonical_id_to_name = {}
+
+        for r in main_rows:
+            nom = (r['nombre'] or '').strip()
+            nom_l = nom.lower()
+            if not nom_l:
+                continue
+            if nom_l not in canonical_main:
+                canonical_main[nom_l] = r['id']
+                canonical_main_names[nom_l] = nom
+                canonical_id_to_name[r['id']] = nom
+            else:
+                dup_id = r['id']
+                canon_id = canonical_main[nom_l]
+                cursor.execute("UPDATE categorias_gastos SET padre_id = ?, padre_nombre = ? WHERE padre_id = ?", (canon_id, canonical_main_names[nom_l], dup_id))
+                cursor.execute("DELETE FROM categorias_gastos WHERE id = ?", (dup_id,))
+
+        for nom_l, canon_id in canonical_main.items():
+            det_uuid = get_deterministic_category_uuid(canonical_main_names[nom_l])
+            cursor.execute("SELECT uuid FROM categorias_gastos WHERE id = ?", (canon_id,))
+            row_u = cursor.fetchone()
+            if row_u and row_u['uuid'] != det_uuid:
+                cursor.execute("UPDATE categorias_gastos SET uuid = ?, updated_at = ?, sync_status = 0 WHERE id = ?", (det_uuid, now_iso, canon_id))
+
+        cursor.execute("SELECT id, nombre, padre_id, padre_nombre, uuid FROM categorias_gastos WHERE padre_id IS NOT NULL OR COALESCE(TRIM(padre_nombre), '') != ''")
+        sub_rows = cursor.fetchall()
+
+        resolved_subs = []
+        for s in sub_rows:
+            s_id = s['id']
+            s_nom = (s['nombre'] or '').strip()
+            s_nom_l = s_nom.lower()
+            s_nom_norm = _strip_accents_lower(s_nom)
+            p_id = s['padre_id']
+            p_nom_existing = (s['padre_nombre'] or '').strip()
+
+            target_parent_id = None
+            target_parent_name = ''
+
+            if p_nom_existing and p_nom_existing.lower() in canonical_main:
+                target_parent_id = canonical_main[p_nom_existing.lower()]
+                target_parent_name = canonical_main_names[p_nom_existing.lower()]
+            elif s_nom_norm in SUBCAT_PARENT_MAP:
+                target_l = SUBCAT_PARENT_MAP[s_nom_norm].lower()
+                if target_l in canonical_main:
+                    target_parent_id = canonical_main[target_l]
+                    target_parent_name = canonical_main_names[target_l]
+            elif p_id in canonical_id_to_name:
+                target_parent_id = p_id
+                target_parent_name = canonical_id_to_name[p_id]
+            elif p_id:
+                cursor.execute("SELECT nombre FROM categorias_gastos WHERE id = ?", (p_id,))
+                p_row = cursor.fetchone()
+                if p_row and (p_row['nombre'] or '').strip().lower() in canonical_main:
+                    pl = p_row['nombre'].strip().lower()
+                    target_parent_id = canonical_main[pl]
+                    target_parent_name = canonical_main_names[pl]
+                elif p_id in LEGACY_PADRE_ID_MAP:
+                    pl = LEGACY_PADRE_ID_MAP[p_id].lower()
+                    if pl in canonical_main:
+                        target_parent_id = canonical_main[pl]
+                        target_parent_name = canonical_main_names[pl]
+
+            if target_parent_id is None:
+                target_parent_id = p_id
+                target_parent_name = p_nom_existing
+
+            resolved_subs.append({
+                'id': s_id,
+                'nombre': s_nom,
+                'nombre_l': s_nom_l,
+                'padre_id': target_parent_id,
+                'padre_nombre': target_parent_name,
+                'orig_padre_id': p_id,
+                'orig_padre_nombre': p_nom_existing,
+                'uuid': s['uuid']
+            })
+
+        grouped_subs = {}
+        for s in resolved_subs:
+            key = (s['nombre_l'], s['padre_id'])
+            grouped_subs.setdefault(key, []).append(s)
+
+        for (s_nom_l, p_id), items in grouped_subs.items():
+            parent_nom = items[0]['padre_nombre'] or canonical_id_to_name.get(p_id, '')
+            s_nom = items[0]['nombre']
+            det_uuid = get_deterministic_category_uuid(s_nom, parent_nom) if parent_nom else (items[0].get('uuid') or get_deterministic_category_uuid(s_nom, f"orphan:{p_id}"))
+
+            canon_item = next((it for it in items if it.get('uuid') == det_uuid), items[0])
+            canon_id = canon_item['id']
+
+            for it in items:
+                if it['id'] != canon_id:
+                    cursor.execute("DELETE FROM categorias_gastos WHERE id = ?", (it['id'],))
+
+            needs_upd = (
+                canon_item['uuid'] != det_uuid or
+                canon_item['orig_padre_id'] != p_id or
+                canon_item['orig_padre_nombre'] != parent_nom
+            )
+            if needs_upd:
+                cursor.execute(
+                    "UPDATE categorias_gastos SET padre_id = ?, padre_nombre = ?, uuid = ?, updated_at = ?, sync_status = 0 WHERE id = ?",
+                    (p_id, parent_nom, det_uuid, now_iso, canon_id)
+                )
+
+        cursor.execute("""
+            SELECT id, nombre, categoria, subcategoria
+            FROM proveedores
+            WHERE subcategoria IS NOT NULL AND TRIM(subcategoria) != ''
+              AND (categoria IS NULL OR TRIM(categoria) = '' OR LOWER(TRIM(categoria)) IN ('general', 'sin rubro', 'sin asignar', 'sin categorizar'))
+        """)
+        for p in cursor.fetchall():
+            inf_cat = infer_parent_category(cursor, p['subcategoria'])
+            if inf_cat and not is_generic_category(inf_cat):
+                cursor.execute(
+                    "UPDATE proveedores SET categoria = ?, updated_at = ?, categoria_updated_at = ?, sync_status = 0 WHERE id = ?",
+                    (inf_cat, now_iso, now_iso, p['id'])
+                )
+
+        for al, (cat, sub) in ALIAS_MAP.items():
+            if sub:
+                cursor.execute("""
+                    UPDATE proveedores 
+                    SET categoria = ?,
+                        subcategoria = CASE WHEN TRIM(COALESCE(subcategoria, '')) = '' THEN ? ELSE subcategoria END,
+                        updated_at = ?,
+                        categoria_updated_at = ?,
+                        sync_status = 0
+                    WHERE LOWER(TRIM(alias)) = ?
+                      AND (categoria IS NULL OR TRIM(categoria) = '' OR LOWER(TRIM(categoria)) = 'general')
+                """, (cat, sub, now_iso, now_iso, al))
+            else:
+                cursor.execute("""
+                    UPDATE proveedores 
+                    SET categoria = ?, updated_at = ?, categoria_updated_at = ?, sync_status = 0
+                    WHERE LOWER(TRIM(alias)) = ?
+                      AND (categoria IS NULL OR TRIM(categoria) = '' OR LOWER(TRIM(categoria)) = 'general')
+                """, (cat, now_iso, now_iso, al))
+
+        try:
+            cursor.execute("""
+                SELECT proveedor, categoria, subcategoria
+                FROM pagos_no_registrados
+                WHERE categoria IS NOT NULL AND TRIM(categoria) != '' AND LOWER(TRIM(categoria)) != 'general'
+                ORDER BY fecha DESC, id DESC
+            """)
+            for pnr in cursor.fetchall():
+                pnr_prov = (pnr['proveedor'] or '').strip().lower()
+                pnr_cat = normalize_category_name(cursor, pnr['categoria'])
+                pnr_sub = (pnr['subcategoria'] or '').strip()
+                if pnr_prov and not is_generic_category(pnr_cat):
+                    cursor.execute("""
+                        UPDATE proveedores
+                        SET categoria = ?,
+                            subcategoria = CASE WHEN TRIM(COALESCE(subcategoria, '')) = '' AND ? != '' THEN ? ELSE subcategoria END,
+                            updated_at = ?,
+                            categoria_updated_at = ?,
+                            sync_status = 0
+                        WHERE (LOWER(TRIM(nombre)) = ? OR (alias IS NOT NULL AND TRIM(alias) != '' AND LOWER(TRIM(alias)) = ?))
+                          AND (categoria IS NULL OR TRIM(categoria) = '' OR LOWER(TRIM(categoria)) = 'general')
+                    """, (pnr_cat, pnr_sub, pnr_sub, now_iso, now_iso, pnr_prov, pnr_prov))
+        except Exception:
+            pass
+
+        cursor.execute("""
+            UPDATE proveedores
+            SET categoria_updated_at = COALESCE(NULLIF(TRIM(updated_at), ''), ?),
+                sync_status = 0
+            WHERE categoria IS NOT NULL AND TRIM(categoria) != ''
+              AND LOWER(TRIM(categoria)) NOT IN ('general', 'sin rubro', 'sin asignar', 'sin categorizar')
+              AND (categoria_updated_at IS NULL OR TRIM(categoria_updated_at) = '')
+        """, (now_iso,))
+
+        cursor.execute("SELECT id, nombre, uuid FROM proveedores")
+        for prov in cursor.fetchall():
+            correct_uuid = get_deterministic_supplier_uuid(prov['nombre'])
+            if prov['uuid'] != correct_uuid:
+                cursor.execute("UPDATE proveedores SET uuid = ?, sync_status = 0 WHERE id = ?", (correct_uuid, prov['id']))
+
+        conn.commit()
+        print("[db_manager] Limpieza y normalización de categorías y proveedores completada exitosamente.")
+    finally:
+        conn.close()
 
 def save_processed_invoice(year, month, supplier, filename, filepath, total=0, cuit='', cae='', fecha='', fecha_procesado='', arca_match=0, arca_id=None, match_metodo='', match_date=''):
     conn = get_connection()
@@ -1640,8 +2224,8 @@ def resolve_cae_conflict(cae, keep_id, delete_id=None):
 # GESTIÓN DE PAGOS NO REGISTRADOS (Gastos Fuera de ARCA)
 # ========================================================
 
-def ensure_supplier_exists(nombre, categoria='General', subcategoria=''):
-    """Si el proveedor no existe en el catálogo, lo inserta automáticamente para recordarlo."""
+def ensure_supplier_exists(nombre, categoria=None, subcategoria=''):
+    """Si el proveedor no existe en el catálogo, lo inserta automáticamente con UUID determinista y sin degradar categorías."""
     if not nombre or not str(nombre).strip():
         return
     nombre_clean = str(nombre).strip()
@@ -1649,46 +2233,61 @@ def ensure_supplier_exists(nombre, categoria='General', subcategoria=''):
     cursor = conn.cursor()
     try:
         cursor.execute('''
-            SELECT id, categoria, subcategoria 
-            FROM proveedores 
+            SELECT id, nombre, categoria, subcategoria, uuid, categoria_updated_at
+            FROM proveedores
             WHERE LOWER(TRIM(nombre)) = LOWER(?) OR (alias != '' AND LOWER(TRIM(alias)) = LOWER(?))
         ''', (nombre_clean, nombre_clean))
         row = cursor.fetchone()
-        
+
         import datetime as _dt
-        import uuid as _uuid
         now_iso = _dt.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
-        cat_to_use = categoria if categoria and categoria != 'General' else 'General'
-        subcat_to_use = subcategoria or ''
+        subcat_to_use = str(subcategoria or '').strip()
+        if categoria and not is_generic_category(categoria):
+            cat_to_use = normalize_category_name(cursor, categoria)
+        elif subcat_to_use:
+            inferred = infer_parent_category(cursor, subcat_to_use)
+            cat_to_use = inferred if inferred else 'General'
+        else:
+            cat_to_use = 'General'
 
         if not row:
-            prov_uuid = _uuid.uuid4().hex
+            prov_uuid = get_deterministic_supplier_uuid(nombre_clean)
+            cat_ts = now_iso if not is_generic_category(cat_to_use) else ''
             cursor.execute('''
-                INSERT INTO proveedores (nombre, categoria, subcategoria, uuid, updated_at, sync_status)
-                VALUES (?, ?, ?, ?, ?, 0)
-            ''', (nombre_clean, cat_to_use, subcat_to_use, prov_uuid, now_iso))
+                INSERT INTO proveedores (nombre, categoria, subcategoria, uuid, updated_at, categoria_updated_at, sync_status)
+                VALUES (?, ?, ?, ?, ?, ?, 0)
+            ''', (nombre_clean, cat_to_use, subcat_to_use, prov_uuid, now_iso, cat_ts))
             conn.commit()
         else:
-            # Si el proveedor ya existe pero su categoría era 'General' o vacía y ahora se envía un rubro específico, enriquecerlo
-            cur_cat = row['categoria'] or ''
-            cur_subcat = row['subcategoria'] or ''
+            cur_cat = (row['categoria'] or '').strip()
+            cur_subcat = (row['subcategoria'] or '').strip()
+            cur_cat_ts = (row['categoria_updated_at'] or '') if 'categoria_updated_at' in row.keys() else ''
             should_update = False
-            new_cat = cur_cat
+            new_cat = cur_cat if not is_generic_category(cur_cat) else 'General'
             new_subcat = cur_subcat
+            new_cat_ts = cur_cat_ts
 
-            if (not cur_cat or cur_cat == 'General') and cat_to_use != 'General':
+            if is_generic_category(cur_cat) and not is_generic_category(cat_to_use):
                 new_cat = cat_to_use
+                new_cat_ts = now_iso
                 should_update = True
-            if (not cur_subcat or cur_subcat == 'Sin Subcategoría') and subcat_to_use:
+            if (not cur_subcat or cur_subcat.lower() in ('sin subcategoría', 'sin subcategoria')) and subcat_to_use:
                 new_subcat = subcat_to_use
                 should_update = True
+            if is_generic_category(new_cat) and new_subcat:
+                inferred = infer_parent_category(cursor, new_subcat)
+                if inferred:
+                    new_cat = inferred
+                    new_cat_ts = now_iso
+                    should_update = True
 
-            if should_update:
+            det_uuid = get_deterministic_supplier_uuid(row['nombre'])
+            if should_update or row['uuid'] != det_uuid:
                 cursor.execute('''
                     UPDATE proveedores
-                    SET categoria = ?, subcategoria = ?, updated_at = ?, sync_status = 0
+                    SET categoria = ?, subcategoria = ?, uuid = ?, updated_at = ?, categoria_updated_at = ?, sync_status = 0
                     WHERE id = ?
-                ''', (new_cat, new_subcat, now_iso, row['id']))
+                ''', (new_cat, new_subcat, det_uuid, now_iso, new_cat_ts, row['id']))
                 conn.commit()
     except Exception as e:
         print(f"[db_manager] Error en ensure_supplier_exists: {e}", flush=True)

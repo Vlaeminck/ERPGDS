@@ -107,10 +107,11 @@ def api_firebase_sync_now():
 
 @app.route('/api/firebase/full_resync', methods=['POST', 'GET'])
 def api_firebase_full_resync():
+    cleanup_res = firebase_sync.cleanup_firestore_duplicates()
     reconciled = firebase_sync.reconcile_with_firestore()
     firebase_sync.pull_remote_changes(force_full=True)
     firebase_sync.push_local_changes()
-    return jsonify({"success": True, "reconciled": reconciled, "status": firebase_sync.get_sync_status()})
+    return jsonify({"success": True, "reconciled": reconciled, "cleanup": cleanup_res, "status": firebase_sync.get_sync_status()})
 
 
 @app.route('/api/meses_disponibles', methods=['GET'])
@@ -1110,37 +1111,65 @@ def api_delete_categoria(cat_id):
 @app.route('/api/proveedores/<int:prov_id>/categoria', methods=['POST'])
 def api_update_proveedor_categoria(prov_id):
     data = request.json or {}
-    categoria = str(data.get('categoria', 'General')).strip()
-    subcategoria = str(data.get('subcategoria', '')).strip()
+    raw_cat = data.get('categoria')
+    categoria = str(raw_cat).strip() if raw_cat is not None else None
+    raw_sub = data.get('subcategoria')
+    subcategoria = str(raw_sub).strip() if raw_sub is not None else ''
+    allow_reset = bool(data.get('allow_reset_categoria', False))
 
-    db_manager.update_supplier_category(prov_id, categoria, subcategoria)
-    firebase_sync.sync_cycle()
-    return jsonify({"success": True, "message": "Categoría de proveedor actualizada exitosamente"})
+    updated = db_manager.update_supplier_category(
+        prov_id,
+        categoria,
+        subcategoria,
+        allow_reset_categoria=allow_reset
+    )
+    if not updated:
+        return jsonify({"success": False, "message": f"Proveedor #{prov_id} no encontrado"}), 404
+    try:
+        firebase_sync.sync_cycle()
+    except Exception as e_sync:
+        print(f"[Sync] Error sync tras actualizar categoría de proveedor: {e_sync}")
+    return jsonify({"success": True, "proveedor": updated, "message": "Categoría de proveedor actualizada exitosamente"})
 
 
 @app.route('/api/proveedores/alias', methods=['GET', 'POST'])
 def api_proveedores_alias():
     if request.method == 'POST':
         data = request.json or {}
+        prov_id = data.get('id')
         nombre = str(data.get('nombre', '')).strip()
-        alias = str(data.get('alias', '')).strip()
+        alias = data.get('alias')
         categoria = data.get('categoria')
         subcategoria = data.get('subcategoria')
-        
-        if not nombre:
-            return jsonify({"success": False, "message": "El nombre del proveedor es obligatorio"}), 400
-            
-        ok = db_manager.update_supplier_meta(
-            nombre, 
-            alias=alias, 
-            categoria=str(categoria).strip() if categoria is not None else None, 
-            subcategoria=str(subcategoria).strip() if subcategoria is not None else None
-        )
-        if not ok:
-            return jsonify({"success": False, "message": f"Proveedor '{nombre}' no encontrado"}), 404
+        allow_reset = bool(data.get('allow_reset_categoria', False))
 
-        firebase_sync.sync_cycle()
-        return jsonify({"success": True, "message": f"Datos guardados correctamente para {nombre}"})
+        target_ref = prov_id if (prov_id is not None and str(prov_id).strip().isdigit()) else nombre
+        if not target_ref:
+            return jsonify({"success": False, "message": "El identificador o nombre del proveedor es obligatorio"}), 400
+
+        updated = db_manager.update_supplier_meta(
+            target_ref,
+            alias=str(alias).strip() if alias is not None else None,
+            categoria=str(categoria).strip() if categoria is not None else None,
+            subcategoria=str(subcategoria).strip() if subcategoria is not None else None,
+            allow_reset_categoria=allow_reset
+        )
+        if not updated and nombre and target_ref != nombre:
+            updated = db_manager.update_supplier_meta(
+                nombre,
+                alias=str(alias).strip() if alias is not None else None,
+                categoria=str(categoria).strip() if categoria is not None else None,
+                subcategoria=str(subcategoria).strip() if subcategoria is not None else None,
+                allow_reset_categoria=allow_reset
+            )
+        if not updated:
+            return jsonify({"success": False, "message": f"Proveedor '{nombre or prov_id}' no encontrado"}), 404
+
+        try:
+            firebase_sync.sync_cycle()
+        except Exception as e_sync:
+            print(f"[Sync] Error sync tras guardar alias/categoría de proveedor: {e_sync}")
+        return jsonify({"success": True, "proveedor": updated, "message": f"Datos guardados correctamente para {updated['nombre']}"})
     else:
         rows = db_manager.get_all_unique_suppliers()
         return jsonify({"proveedores": rows})
@@ -1221,7 +1250,7 @@ def api_dashboard_stats():
                SUM(CASE WHEN {SQL_IS_NC_C} THEN -c.imp_total ELSE c.imp_total END) as total,
                COUNT(c.id) as comprobantes_count
         FROM arca_compras_csv c
-        LEFT JOIN proveedores p ON (
+        LEFT JOIN proveedores p ON p.is_deleted = 0 AND (
             (c.nro_doc_emisor IS NOT NULL AND c.nro_doc_emisor != '' AND REPLACE(p.cuit, '-', '') = REPLACE(c.nro_doc_emisor, '-', ''))
             OR (TRIM(c.denominacion_emisor) = TRIM(p.nombre) COLLATE NOCASE)
         )
@@ -1242,7 +1271,7 @@ def api_dashboard_stats():
                SUM(CASE WHEN {SQL_IS_NC_C} THEN -c.imp_total ELSE c.imp_total END) as total,
                COUNT(c.id) as comprobantes_count
         FROM arca_compras_csv c
-        LEFT JOIN proveedores p ON (
+        LEFT JOIN proveedores p ON p.is_deleted = 0 AND (
             (c.nro_doc_emisor IS NOT NULL AND c.nro_doc_emisor != '' AND REPLACE(p.cuit, '-', '') = REPLACE(c.nro_doc_emisor, '-', ''))
             OR (TRIM(c.denominacion_emisor) = TRIM(p.nombre) COLLATE NOCASE)
         )
@@ -1261,7 +1290,7 @@ def api_dashboard_stats():
         SELECT COALESCE(NULLIF(c.categoria_pago, ''), 'Sin Categorizar') as cat,
                SUM(CASE WHEN {SQL_IS_NC_C} THEN -c.imp_total ELSE c.imp_total END) as total
         FROM arca_compras_csv c
-        LEFT JOIN proveedores p ON (
+        LEFT JOIN proveedores p ON p.is_deleted = 0 AND (
             (c.nro_doc_emisor IS NOT NULL AND c.nro_doc_emisor != '' AND REPLACE(p.cuit, '-', '') = REPLACE(c.nro_doc_emisor, '-', ''))
             OR (TRIM(c.denominacion_emisor) = TRIM(p.nombre) COLLATE NOCASE)
         )
@@ -1276,7 +1305,7 @@ def api_dashboard_stats():
         SELECT COALESCE(NULLIF(c.metodo_pago, ''), 'Sin Definir') as metodo,
                SUM(CASE WHEN {SQL_IS_NC_C} THEN -c.imp_total ELSE c.imp_total END) as total
         FROM arca_compras_csv c
-        LEFT JOIN proveedores p ON (
+        LEFT JOIN proveedores p ON p.is_deleted = 0 AND (
             (c.nro_doc_emisor IS NOT NULL AND c.nro_doc_emisor != '' AND REPLACE(p.cuit, '-', '') = REPLACE(c.nro_doc_emisor, '-', ''))
             OR (TRIM(c.denominacion_emisor) = TRIM(p.nombre) COLLATE NOCASE)
         )
@@ -1296,7 +1325,7 @@ def api_dashboard_stats():
                COUNT(c.id) as total_comprobantes,
                COUNT(DISTINCT c.denominacion_emisor) as total_proveedores
         FROM arca_compras_csv c
-        LEFT JOIN proveedores p ON (
+        LEFT JOIN proveedores p ON p.is_deleted = 0 AND (
             (c.nro_doc_emisor IS NOT NULL AND c.nro_doc_emisor != '' AND REPLACE(p.cuit, '-', '') = REPLACE(c.nro_doc_emisor, '-', ''))
             OR (TRIM(c.denominacion_emisor) = TRIM(p.nombre) COLLATE NOCASE)
         )
@@ -1317,14 +1346,18 @@ def api_dashboard_stats():
                c.nro_doc_emisor,
                MAX(p.nombre) as prov_nombre,
                MAX(p.alias) as prov_alias,
-               COALESCE(NULLIF(MAX(p.categoria), ''), 'General') as categoria,
-               COALESCE(NULLIF(MAX(p.subcategoria), ''), '') as subcategoria,
+               COALESCE(
+                   NULLIF(MAX(CASE WHEN LOWER(TRIM(COALESCE(p.categoria, ''))) NOT IN ('', 'general') THEN TRIM(p.categoria) END), ''),
+                   NULLIF(TRIM(MAX(p.categoria)), ''),
+                   'General'
+               ) as categoria,
+               COALESCE(NULLIF(MAX(TRIM(p.subcategoria)), ''), '') as subcategoria,
                SUM(CASE WHEN {SQL_IS_NC_C} THEN -c.imp_total ELSE c.imp_total END) as total,
                SUM(CASE WHEN NOT {SQL_IS_NC_C} THEN c.imp_total ELSE 0 END) as total_bruto,
                SUM(CASE WHEN {SQL_IS_NC_C} THEN c.imp_total ELSE 0 END) as total_nc,
                COUNT(c.id) as comprobantes_count
         FROM arca_compras_csv c
-        LEFT JOIN proveedores p ON (
+        LEFT JOIN proveedores p ON p.is_deleted = 0 AND (
             (c.nro_doc_emisor IS NOT NULL AND c.nro_doc_emisor != '' AND REPLACE(p.cuit, '-', '') = REPLACE(c.nro_doc_emisor, '-', ''))
             OR (TRIM(c.denominacion_emisor) = TRIM(p.nombre) COLLATE NOCASE)
         )
@@ -1368,7 +1401,7 @@ def api_dashboard_stats():
                COUNT(c.id) as cantidad,
                SUM(CASE WHEN {SQL_IS_NC_C} THEN -c.imp_total ELSE c.imp_total END) as total_monto
         FROM arca_compras_csv c
-        LEFT JOIN proveedores p ON (
+        LEFT JOIN proveedores p ON p.is_deleted = 0 AND (
             (c.nro_doc_emisor IS NOT NULL AND c.nro_doc_emisor != '' AND REPLACE(p.cuit, '-', '') = REPLACE(c.nro_doc_emisor, '-', ''))
             OR (TRIM(c.denominacion_emisor) = TRIM(p.nombre) COLLATE NOCASE)
         )
@@ -1421,7 +1454,7 @@ def api_dashboard_stats():
                COUNT(c.id) as cantidad,
                SUM(CASE WHEN {SQL_IS_NC_C} THEN -c.imp_total ELSE c.imp_total END) as total_monto
         FROM arca_compras_csv c
-        LEFT JOIN proveedores p ON (
+        LEFT JOIN proveedores p ON p.is_deleted = 0 AND (
             (c.nro_doc_emisor IS NOT NULL AND c.nro_doc_emisor != '' AND REPLACE(p.cuit, '-', '') = REPLACE(c.nro_doc_emisor, '-', ''))
             OR (TRIM(c.denominacion_emisor) = TRIM(p.nombre) COLLATE NOCASE)
         )

@@ -41,10 +41,10 @@ SYNC_TABLES = [
     'gastos_fijos',
     'proveedores_cuentas_pagar',
     'arca_compras_csv',
+    'categorias_gastos',
     'proveedores',
     'facturas_procesadas',
     'retiros_recaudacion',
-    'categorias_gastos',
     'pagos_no_registrados'
 ]
 
@@ -228,73 +228,94 @@ def push_local_changes(_already_locked=False):
         total_pushed = 0
         conn = db_manager.get_connection()
         cursor = conn.cursor()
+        try:
+            now_iso = datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
 
-        now_iso = datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+            for table in SYNC_TABLES:
+                try:
+                    cursor.execute(f"SELECT * FROM {table} WHERE sync_status = 0")
+                    rows = cursor.fetchall()
+                    if not rows:
+                        continue
 
-        for table in SYNC_TABLES:
-            try:
-                cursor.execute(f"SELECT * FROM {table} WHERE sync_status = 0")
-                rows = cursor.fetchall()
-                if not rows:
-                    continue
+                    batch_size = 400
+                    for i in range(0, len(rows), batch_size):
+                        chunk = rows[i:i + batch_size]
+                        batch = _firestore_db.batch()
+                        updated_ids = []
 
-                batch_size = 400
-                for i in range(0, len(rows), batch_size):
-                    chunk = rows[i:i + batch_size]
-                    batch = _firestore_db.batch()
-                    updated_ids = []
+                        for row in chunk:
+                            r_dict = dict(row)
+                            record_uuid = r_dict.get('uuid')
 
-                    for row in chunk:
-                        r_dict = dict(row)
-                        record_uuid = r_dict.get('uuid')
-                        if not record_uuid:
-                            record_uuid = uuid.uuid4().hex
-                            cursor.execute(f"UPDATE {table} SET uuid = ? WHERE id = ?", (record_uuid, r_dict['id']))
-                            r_dict['uuid'] = record_uuid
+                            if table == 'proveedores' and r_dict.get('nombre'):
+                                det_u = db_manager.get_deterministic_supplier_uuid(r_dict['nombre'])
+                                if record_uuid != det_u:
+                                    record_uuid = det_u
+                                    cursor.execute("UPDATE proveedores SET uuid = ? WHERE id = ?", (record_uuid, r_dict['id']))
+                                    r_dict['uuid'] = record_uuid
+                                if not db_manager.is_generic_category(r_dict.get('categoria')) and not r_dict.get('categoria_updated_at'):
+                                    cat_ts = r_dict.get('updated_at') or now_iso
+                                    cursor.execute("UPDATE proveedores SET categoria_updated_at = ? WHERE id = ?", (cat_ts, r_dict['id']))
+                                    r_dict['categoria_updated_at'] = cat_ts
+                            elif table == 'categorias_gastos' and r_dict.get('padre_id') and not r_dict.get('padre_nombre'):
+                                cursor.execute("SELECT nombre FROM categorias_gastos WHERE id = ?", (r_dict['padre_id'],))
+                                prow = cursor.fetchone()
+                                if prow and prow['nombre']:
+                                    pnom = prow['nombre'].strip()
+                                    cursor.execute("UPDATE categorias_gastos SET padre_nombre = ? WHERE id = ?", (pnom, r_dict['id']))
+                                    r_dict['padre_nombre'] = pnom
 
-                        if not r_dict.get('updated_at'):
-                            cursor.execute(f"UPDATE {table} SET updated_at = ? WHERE id = ?", (now_iso, r_dict['id']))
-                            r_dict['updated_at'] = now_iso
+                            if not record_uuid:
+                                record_uuid = uuid.uuid4().hex
+                                cursor.execute(f"UPDATE {table} SET uuid = ? WHERE id = ?", (record_uuid, r_dict['id']))
+                                r_dict['uuid'] = record_uuid
 
-                        doc_data = {k: v for k, v in r_dict.items() if k != 'id'}
-                        doc_data['sync_status'] = 1
+                            # Asegurar que updated_at refleje la fecha/hora exacta del push a Firebase
+                            if not r_dict.get('updated_at') or str(r_dict.get('updated_at')) < now_iso:
+                                cursor.execute(f"UPDATE {table} SET updated_at = ? WHERE id = ?", (now_iso, r_dict['id']))
+                                r_dict['updated_at'] = now_iso
 
-                        doc_ref = _firestore_db.collection(table).document(record_uuid)
-                        batch.set(doc_ref, doc_data, merge=True)
-                        updated_ids.append(r_dict['id'])
+                            doc_data = {k: v for k, v in r_dict.items() if k != 'id'}
+                            doc_data['sync_status'] = 1
 
-                    batch.commit()
+                            doc_ref = _firestore_db.collection(table).document(record_uuid)
+                            batch.set(doc_ref, doc_data, merge=True)
+                            updated_ids.append(r_dict['id'])
 
-                    placeholders = ",".join(["?"] * len(updated_ids))
-                    cursor.execute(f"UPDATE {table} SET sync_status = 1 WHERE id IN ({placeholders})", updated_ids)
+                        batch.commit()
+
+                        placeholders = ",".join(["?"] * len(updated_ids))
+                        cursor.execute(f"UPDATE {table} SET sync_status = 1 WHERE id IN ({placeholders})", updated_ids)
+                        conn.commit()
+                        total_pushed += len(updated_ids)
+                except Exception as ex:
+                    err_str = str(ex)
+                    if 'SERVICE_DISABLED' in err_str or 'Cloud Firestore API' in err_str:
+                        SYNC_STATUS["mode"] = "ERROR"
+                        SYNC_STATUS["message"] = "Habilite Firestore Database en su consola de Firebase"
+                    print(f"[FirebaseSync] Error push tabla {table}: {ex}", flush=True)
+
+            if total_pushed > 0:
+                try:
+                    now_iso = datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+                    # 1. Notificar a Firestore sync_metadata/global_state para despertar al listener de la otra instancia
+                    _firestore_db.collection('sync_metadata').document('global_state').set({
+                        'last_change': now_iso,
+                        'sender_id': CLIENT_INSTANCE_ID
+                    })
+                    # 2. Registrar en la BD local que ya estamos al día con este cambio
+                    cursor.execute('''
+                        INSERT INTO configuraciones (clave, valor) VALUES (?, ?)
+                        ON CONFLICT(clave) DO UPDATE SET valor = excluded.valor
+                    ''', ('last_pulled_global_state', now_iso))
                     conn.commit()
-                    total_pushed += len(updated_ids)
-            except Exception as ex:
-                err_str = str(ex)
-                if 'SERVICE_DISABLED' in err_str or 'Cloud Firestore API' in err_str:
-                    SYNC_STATUS["mode"] = "ERROR"
-                    SYNC_STATUS["message"] = "Habilite Firestore Database en su consola de Firebase"
-                print(f"[FirebaseSync] Error push tabla {table}: {ex}", flush=True)
+                except Exception as e_meta:
+                    print(f"[FirebaseSync] Aviso actualizando global_state tras push: {e_meta}", flush=True)
 
-        if total_pushed > 0:
-            try:
-                now_iso = datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
-                # 1. Notificar a Firestore sync_metadata/global_state para despertar al listener de la otra instancia
-                _firestore_db.collection('sync_metadata').document('global_state').set({
-                    'last_change': now_iso,
-                    'sender_id': CLIENT_INSTANCE_ID
-                })
-                # 2. Registrar en la BD local que ya estamos al día con este cambio
-                cursor.execute('''
-                    INSERT INTO configuraciones (clave, valor) VALUES (?, ?)
-                    ON CONFLICT(clave) DO UPDATE SET valor = excluded.valor
-                ''', ('last_pulled_global_state', now_iso))
-                conn.commit()
-            except Exception as e_meta:
-                print(f"[FirebaseSync] Aviso actualizando global_state tras push: {e_meta}", flush=True)
-
-        conn.close()
-        return total_pushed
+            return total_pushed
+        finally:
+            conn.close()
     finally:
         if not _already_locked:
             _sync_lock.release()
@@ -329,11 +350,564 @@ def delete_document(table, doc_uuid):
 
 _table_pull_timestamps = {}
 
+
+def _merge_proveedor_from_remote(cursor, remote_data, rec_uuid, valid_cols, force_overwrite=False):
+    """
+    Integra un documento remoto de 'proveedores' en SQLite protegiendo estrictamente la categoría principal,
+    subcategoría y alias contra degradaciones a 'General' provenientes de clientes antiguos o documentos duplicados.
+    Retorna True si modificó o insertó un registro local.
+    """
+    import re as _re
+    rem_nombre = str(remote_data.get('nombre') or '').strip()
+    if not rem_nombre:
+        return False
+
+    now_iso = datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+    det_uuid = db_manager.get_deterministic_supplier_uuid(rem_nombre)
+    rem_updated = str(remote_data.get('updated_at') or '').strip()
+    rem_cat_raw = str(remote_data.get('categoria') or '').strip()
+    raw_rem_is_gen = db_manager.is_generic_category(rem_cat_raw)
+    rem_cat = db_manager.normalize_category_name(cursor, rem_cat_raw) if not raw_rem_is_gen else 'General'
+    rem_subcat = str(remote_data.get('subcategoria') or '').strip()
+    rem_alias = str(remote_data.get('alias') or '').strip()
+    rem_cuit = str(remote_data.get('cuit') or '').strip()
+    rem_cat_ts = str(remote_data.get('categoria_updated_at') or '').strip()
+    rem_cuit_digits = _re.sub(r'\D', '', rem_cuit)
+
+    # Si el documento remoto trae subcategoría pero categoría 'General', inferir categoría padre
+    inferred_from_remote_sub = False
+    if rem_subcat and db_manager.is_generic_category(rem_cat):
+        inf = db_manager.infer_parent_category(cursor, rem_subcat)
+        if inf:
+            rem_cat = inf
+            inferred_from_remote_sub = True
+
+    # Buscar fila local por UUID canónico, UUID remoto, nombre normalizado o CUIT
+    local_row = None
+    cursor.execute("SELECT * FROM proveedores WHERE uuid = ?", (det_uuid,))
+    local_row = cursor.fetchone()
+    if not local_row and rec_uuid and rec_uuid != det_uuid:
+        cursor.execute("SELECT * FROM proveedores WHERE uuid = ?", (rec_uuid,))
+        local_row = cursor.fetchone()
+    if not local_row:
+        cursor.execute("SELECT * FROM proveedores WHERE LOWER(TRIM(nombre)) = ?", (rem_nombre.lower(),))
+        local_row = cursor.fetchone()
+    if not local_row and len(rem_cuit_digits) == 11:
+        cursor.execute("""
+            SELECT * FROM proveedores
+            WHERE is_deleted = 0 AND REPLACE(REPLACE(COALESCE(cuit, ''), '-', ''), ' ', '') = ?
+            ORDER BY CASE WHEN LOWER(TRIM(COALESCE(categoria, ''))) NOT IN ('', 'general') THEN 0 ELSE 1 END ASC, id ASC
+            LIMIT 1
+        """, (rem_cuit_digits,))
+        local_row = cursor.fetchone()
+
+    if local_row:
+        loc_d = dict(local_row)
+        loc_id = loc_d['id']
+        loc_nombre = (loc_d.get('nombre') or rem_nombre).strip()
+        loc_det_uuid = db_manager.get_deterministic_supplier_uuid(loc_nombre)
+        loc_updated = str(loc_d.get('updated_at') or '').strip()
+        loc_cat_raw = str(loc_d.get('categoria') or '').strip()
+        loc_cat = loc_cat_raw if not db_manager.is_generic_category(loc_cat_raw) else 'General'
+        loc_subcat = str(loc_d.get('subcategoria') or '').strip()
+        loc_alias = str(loc_d.get('alias') or '').strip()
+        loc_cuit = str(loc_d.get('cuit') or '').strip()
+        loc_kw = loc_d.get('keywords') or '[]'
+        loc_det = loc_d.get('detalles') or '{}'
+        loc_cat_ts = str(loc_d.get('categoria_updated_at') or '').strip()
+        loc_sync_status = loc_d.get('sync_status', 1)
+
+        loc_is_gen = db_manager.is_generic_category(loc_cat)
+        rem_is_gen = db_manager.is_generic_category(rem_cat)
+
+        # 1. Arbitraje protegido de categoría principal
+        needs_heal_push = False
+        final_cat = loc_cat
+        final_cat_ts = loc_cat_ts
+
+        if not loc_is_gen and rem_is_gen:
+            # NUNCA degradar una categoría real local a 'General' salvo que remoto tenga
+            # un categoria_updated_at explícitamente más nuevo (reset manual del usuario).
+            if rem_cat_ts and rem_cat_ts > max(loc_cat_ts, loc_updated):
+                final_cat = 'General'
+                final_cat_ts = rem_cat_ts
+            else:
+                final_cat = loc_cat
+                final_cat_ts = loc_cat_ts or loc_updated or now_iso
+                # Si el documento canónico en Firestore está degradado a 'General', sanearlo de vuelta
+                if rec_uuid == loc_det_uuid:
+                    needs_heal_push = True
+        elif loc_is_gen and not rem_is_gen:
+            # Recuperar categoría real remota salvo que local haya hecho un reset explícito más reciente
+            loc_explicitly_reset = bool(loc_cat_ts and loc_cat_ts > max(rem_cat_ts, rem_updated))
+            if not loc_explicitly_reset:
+                final_cat = rem_cat
+                final_cat_ts = rem_cat_ts or rem_updated or now_iso
+        elif not loc_is_gen and not rem_is_gen:
+            if rem_cat.lower() != loc_cat.lower():
+                rem_eff = rem_cat_ts or rem_updated
+                loc_eff = loc_cat_ts or loc_updated
+                if rem_eff > loc_eff or (force_overwrite and rem_eff >= loc_eff):
+                    final_cat = rem_cat
+                    final_cat_ts = rem_eff
+                else:
+                    final_cat = loc_cat
+                    final_cat_ts = loc_eff
+            else:
+                final_cat_ts = max(loc_cat_ts, rem_cat_ts)
+        else:
+            final_cat = 'General'
+            final_cat_ts = max(loc_cat_ts, rem_cat_ts)
+
+        # Si Firestore tenía el documento canónico degradado a 'General' (aun si inferimos localmente por subcategoría),
+        # marcar para re-empujar y sanear Firestore.
+        if raw_rem_is_gen and not db_manager.is_generic_category(final_cat) and rec_uuid == loc_det_uuid:
+            needs_heal_push = True
+
+        # 2. Arbitraje protegido de subcategoría
+        rem_eff_meta = rem_cat_ts or rem_updated
+        loc_eff_meta = loc_cat_ts or loc_updated
+        if rem_subcat and not loc_subcat:
+            if not (loc_cat_ts and loc_cat_ts > max(rem_cat_ts, rem_updated)):
+                final_subcat = rem_subcat
+            else:
+                final_subcat = loc_subcat
+        elif loc_subcat and not rem_subcat:
+            # Solo vaciar subcategoría local si el remoto trajo un cambio manual de categoría más reciente
+            if rem_cat_ts and rem_cat_ts > max(loc_cat_ts, loc_updated):
+                final_subcat = ''
+            else:
+                final_subcat = loc_subcat
+                if rec_uuid == loc_det_uuid and rem_updated >= loc_updated:
+                    needs_heal_push = True
+        elif rem_subcat and loc_subcat and rem_subcat.lower() != loc_subcat.lower():
+            final_subcat = rem_subcat if (rem_eff_meta > loc_eff_meta or (force_overwrite and rem_eff_meta >= loc_eff_meta)) else loc_subcat
+        else:
+            final_subcat = loc_subcat
+
+        # Inferencia de seguridad: nunca quedar con subcategoría válida y categoría 'General'
+        if final_subcat and db_manager.is_generic_category(final_cat):
+            inf_cat = db_manager.infer_parent_category(cursor, final_subcat)
+            if inf_cat:
+                final_cat = inf_cat
+                final_cat_ts = max(final_cat_ts, now_iso)
+                needs_heal_push = True
+
+        # 3. Arbitraje protegido de alias
+        if rem_alias and not loc_alias:
+            final_alias = rem_alias
+        elif loc_alias and not rem_alias:
+            # No borrar alias por culpa de un documento duplicado antiguo
+            if rec_uuid == loc_det_uuid and rem_cat_ts and rem_cat_ts > max(loc_cat_ts, loc_updated):
+                final_alias = ''
+            else:
+                final_alias = loc_alias
+                if rec_uuid == loc_det_uuid and rem_updated >= loc_updated:
+                    needs_heal_push = True
+        elif rem_alias and loc_alias and rem_alias != loc_alias:
+            final_alias = rem_alias if (rem_updated > loc_updated or (force_overwrite and rem_updated >= loc_updated)) else loc_alias
+        else:
+            final_alias = loc_alias
+
+        # 4. Campos técnicos (solo actualizar si el remoto es más reciente o complementa vacíos)
+        is_rem_newer = bool(rem_updated and rem_updated > loc_updated)
+        final_cuit = rem_cuit if (rem_cuit and (not loc_cuit or is_rem_newer)) else loc_cuit
+        rem_kw = remote_data.get('keywords')
+        rem_det = remote_data.get('detalles')
+        final_kw = rem_kw if (rem_kw and rem_kw != '[]' and (loc_kw == '[]' or is_rem_newer)) else loc_kw
+        final_det = rem_det if (rem_det and rem_det != '{}' and (loc_det == '{}' or is_rem_newer)) else loc_det
+        final_deleted = loc_d.get('is_deleted', 0)
+        if is_rem_newer and 'is_deleted' in remote_data and remote_data['is_deleted'] is not None:
+            final_deleted = remote_data['is_deleted']
+
+        final_updated = max(loc_updated, rem_updated)
+        if needs_heal_push:
+            final_updated = max(final_updated, now_iso)
+            final_sync_status = 0
+        elif loc_sync_status == 0 and not is_rem_newer:
+            final_sync_status = 0
+        else:
+            final_sync_status = 1
+
+        changed = (
+            final_cat != loc_cat or
+            final_subcat != loc_subcat or
+            final_alias != loc_alias or
+            final_cuit != loc_cuit or
+            final_kw != loc_kw or
+            final_det != loc_det or
+            final_cat_ts != loc_cat_ts or
+            final_deleted != loc_d.get('is_deleted', 0) or
+            loc_d.get('uuid') != loc_det_uuid or
+            final_sync_status != loc_sync_status or
+            (needs_heal_push and final_updated != loc_updated)
+        )
+
+        if changed:
+            cursor.execute('''
+                UPDATE proveedores
+                SET cuit = ?, categoria = ?, subcategoria = ?, alias = ?,
+                    keywords = ?, detalles = ?, is_deleted = ?,
+                    uuid = ?, updated_at = ?, categoria_updated_at = ?, sync_status = ?
+                WHERE id = ?
+            ''', (
+                final_cuit, final_cat, final_subcat, final_alias,
+                final_kw, final_det, final_deleted,
+                loc_det_uuid, final_updated, final_cat_ts, final_sync_status, loc_id
+            ))
+            return True
+        return False
+
+    # Insertar nuevo proveedor desde remoto con UUID determinista
+    insert_cat_ts = rem_cat_ts or (rem_updated if not db_manager.is_generic_category(rem_cat) else '')
+    insert_sync = 0 if (rec_uuid != det_uuid or inferred_from_remote_sub) else 1
+    try:
+        cursor.execute('''
+            INSERT INTO proveedores (nombre, cuit, categoria, subcategoria, alias, keywords, detalles, is_deleted, uuid, updated_at, categoria_updated_at, sync_status)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ''', (
+            rem_nombre,
+            rem_cuit,
+            rem_cat,
+            rem_subcat,
+            rem_alias,
+            remote_data.get('keywords') or '[]',
+            remote_data.get('detalles') or '{}',
+            remote_data.get('is_deleted', 0) or 0,
+            det_uuid,
+            rem_updated or now_iso,
+            insert_cat_ts,
+            insert_sync
+        ))
+        return True
+    except Exception:
+        return False
+
+
+def _merge_categoria_from_remote(cursor, remote_data, rec_uuid, valid_cols):
+    """
+    Integra un documento remoto de 'categorias_gastos' resolviendo siempre el padre_id LOCAL
+    a partir de padre_nombre (portable), SUBCAT_PARENT_MAP o LEGACY_PADRE_ID_MAP.
+    """
+    nom = str(remote_data.get('nombre') or '').strip()
+    if not nom:
+        return False
+
+    now_iso = datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+    rem_updated = str(remote_data.get('updated_at') or '').strip()
+    raw_pid = remote_data.get('padre_id')
+    raw_pnom = str(remote_data.get('padre_nombre') or '').strip()
+    icono = str(remote_data.get('icono') or 'fa-tag').strip()
+    color = str(remote_data.get('color') or '#3b82f6').strip()
+    is_sub = (raw_pid is not None) or bool(raw_pnom)
+
+    if not is_sub:
+        det_uuid = db_manager.get_deterministic_category_uuid(nom, None)
+        cursor.execute(
+            "SELECT * FROM categorias_gastos WHERE (LOWER(TRIM(nombre)) = ? AND padre_id IS NULL) OR uuid = ? LIMIT 1",
+            (nom.lower(), det_uuid)
+        )
+        loc = cursor.fetchone()
+        if loc:
+            loc_updated = str(loc['updated_at'] or '')
+            if (rem_updated and rem_updated > loc_updated) or loc['uuid'] != det_uuid:
+                cursor.execute(
+                    "UPDATE categorias_gastos SET icono = ?, color = ?, uuid = ?, updated_at = ?, sync_status = 1 WHERE id = ?",
+                    (icono or loc['icono'], color or loc['color'], det_uuid, max(rem_updated, loc_updated) or now_iso, loc['id'])
+                )
+                return True
+            return False
+        try:
+            cursor.execute('''
+                INSERT INTO categorias_gastos (nombre, padre_id, padre_nombre, icono, color, uuid, updated_at, sync_status)
+                VALUES (?, NULL, '', ?, ?, ?, ?, 1)
+            ''', (nom, icono, color, det_uuid, rem_updated or now_iso))
+            return True
+        except Exception:
+            return False
+
+    # Subcategoría: resolver padre local
+    resolved_pid = None
+    resolved_pnom = ''
+
+    # 1. Por padre_nombre explícito
+    if raw_pnom:
+        cursor.execute("SELECT id, nombre FROM categorias_gastos WHERE padre_id IS NULL AND LOWER(TRIM(nombre)) = ? LIMIT 1", (raw_pnom.lower(),))
+        pr = cursor.fetchone()
+        if pr:
+            resolved_pid = pr['id']
+            resolved_pnom = pr['nombre'].strip()
+
+    # 2. Por mapa canónico de subcategorías
+    if resolved_pid is None:
+        nom_norm = db_manager._strip_accents_lower(nom)
+        mapped_p = db_manager.SUBCAT_PARENT_MAP.get(nom_norm)
+        if mapped_p:
+            cursor.execute("SELECT id, nombre FROM categorias_gastos WHERE padre_id IS NULL AND LOWER(TRIM(nombre)) = ? LIMIT 1", (mapped_p.lower(),))
+            pr = cursor.fetchone()
+            if pr:
+                resolved_pid = pr['id']
+                resolved_pnom = pr['nombre'].strip()
+
+    # 3. Por mapa legacy de padre_id
+    if resolved_pid is None and raw_pid in db_manager.LEGACY_PADRE_ID_MAP:
+        mapped_p = db_manager.LEGACY_PADRE_ID_MAP[raw_pid]
+        cursor.execute("SELECT id, nombre FROM categorias_gastos WHERE padre_id IS NULL AND LOWER(TRIM(nombre)) = ? LIMIT 1", (mapped_p.lower(),))
+        pr = cursor.fetchone()
+        if pr:
+            resolved_pid = pr['id']
+            resolved_pnom = pr['nombre'].strip()
+
+    # 4. Último recurso: si raw_pid existe localmente como categoría principal
+    if resolved_pid is None and raw_pid is not None:
+        cursor.execute("SELECT id, nombre FROM categorias_gastos WHERE id = ? AND padre_id IS NULL LIMIT 1", (raw_pid,))
+        pr = cursor.fetchone()
+        if pr:
+            resolved_pid = pr['id']
+            resolved_pnom = pr['nombre'].strip()
+
+    if resolved_pid is None:
+        resolved_pid = raw_pid
+        resolved_pnom = raw_pnom
+
+    det_uuid = db_manager.get_deterministic_category_uuid(nom, resolved_pnom) if resolved_pnom else rec_uuid
+
+    cursor.execute("""
+        SELECT * FROM categorias_gastos
+        WHERE uuid = ?
+           OR (LOWER(TRIM(nombre)) = ? AND (padre_id = ? OR (padre_nombre != '' AND LOWER(TRIM(padre_nombre)) = ?)))
+           OR (LOWER(TRIM(nombre)) = ? AND padre_id IS NOT NULL)
+        LIMIT 1
+    """, (det_uuid, nom.lower(), resolved_pid, resolved_pnom.lower(), nom.lower()))
+    loc = cursor.fetchone()
+    if loc:
+        loc_d = dict(loc)
+        loc_pid = loc_d.get('padre_id')
+        loc_pnom = (loc_d.get('padre_nombre') or '').strip()
+        # No degradar un padre_id local válido si el remoto no pudo resolverse
+        final_pid = resolved_pid if resolved_pnom else (loc_pid if loc_pid is not None else resolved_pid)
+        final_pnom = resolved_pnom or loc_pnom
+        final_uuid = db_manager.get_deterministic_category_uuid(nom, final_pnom) if final_pnom else loc_d.get('uuid')
+        changed = (
+            final_pid != loc_pid or
+            final_pnom != loc_pnom or
+            final_uuid != loc_d.get('uuid')
+        )
+        if changed:
+            cursor.execute(
+                "UPDATE categorias_gastos SET padre_id = ?, padre_nombre = ?, uuid = ?, updated_at = ?, sync_status = 1 WHERE id = ?",
+                (final_pid, final_pnom, final_uuid, max(rem_updated, str(loc_d.get('updated_at') or '')) or now_iso, loc_d['id'])
+            )
+            return True
+        return False
+
+    try:
+        cursor.execute('''
+            INSERT INTO categorias_gastos (nombre, padre_id, padre_nombre, icono, color, uuid, updated_at, sync_status)
+            VALUES (?, ?, ?, ?, ?, ?, ?, 1)
+        ''', (nom, resolved_pid, resolved_pnom, icono, color, det_uuid, rem_updated or now_iso))
+        return True
+    except Exception:
+        return False
+
+
+def cleanup_firestore_duplicates(_already_locked=False):
+    """
+    Limpia y consolida documentos duplicados en Firestore para 'proveedores' y 'categorias_gastos':
+    - Unifica duplicados de 'proveedores' bajo su UUID determinista preservando siempre categorías reales, subcategorías y alias.
+    - Elimina documentos huérfanos/duplicados con UUIDs aleatorios antiguos para que nunca vuelvan a sobreescribir categorías a 'General'.
+    - Normaliza 'categorias_gastos' en Firestore asegurando padre_nombre portable y sin duplicados.
+    """
+    if not _firestore_db:
+        if not init_firebase():
+            return {"proveedores_cleaned": 0, "categorias_cleaned": 0, "recovered": 0}
+
+    if not _already_locked:
+        if not _sync_lock.acquire(timeout=60):
+            print("[FirebaseSync] Timeout esperando sync_lock en cleanup_firestore_duplicates.", flush=True)
+            return {"proveedores_cleaned": 0, "categorias_cleaned": 0, "recovered": 0}
+
+    provs_deleted = 0
+    cats_deleted = 0
+    recovered_cats = 0
+    try:
+        conn = db_manager.get_connection()
+        cursor = conn.cursor()
+        try:
+            now_iso = datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+
+            # 1. Consolidar categorias_gastos locales primero
+            cursor.execute("PRAGMA table_info(categorias_gastos)")
+            cat_valid_cols = {col['name'] for col in cursor.fetchall()}
+            cat_docs = list(_firestore_db.collection('categorias_gastos').stream())
+
+            # Integrar primero categorías principales y luego subcategorías desde Firestore
+            cat_items = [(d.id, d.to_dict() or {}) for d in cat_docs]
+            cat_items.sort(key=lambda x: (0 if (x[1].get('padre_id') is None and not x[1].get('padre_nombre')) else 1, str(x[1].get('updated_at') or '')))
+            for doc_id, c_data in cat_items:
+                _merge_categoria_from_remote(cursor, c_data, doc_id, cat_valid_cols)
+            conn.commit()
+        finally:
+            conn.close()
+
+        # Ejecutar reparación local de categorías y proveedores
+        db_manager.cleanup_and_repair_categories_and_suppliers()
+
+        conn = db_manager.get_connection()
+        cursor = conn.cursor()
+        try:
+            now_iso = datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+
+            # Subir las categorías canónicas limpias y borrar duplicados en Firestore
+            cursor.execute("SELECT * FROM categorias_gastos")
+            local_cats = [dict(r) for r in cursor.fetchall()]
+            canonical_cat_uuids = set()
+            batch = _firestore_db.batch()
+            ops = 0
+            for lc in local_cats:
+                u = lc.get('uuid')
+                if not u:
+                    continue
+                canonical_cat_uuids.add(u)
+                doc_data = {k: v for k, v in lc.items() if k != 'id'}
+                doc_data['sync_status'] = 1
+                batch.set(_firestore_db.collection('categorias_gastos').document(u), doc_data, merge=True)
+                ops += 1
+                if ops >= 350:
+                    batch.commit()
+                    batch = _firestore_db.batch()
+                    ops = 0
+            for doc_id, _ in cat_items:
+                if doc_id not in canonical_cat_uuids:
+                    batch.delete(_firestore_db.collection('categorias_gastos').document(doc_id))
+                    cats_deleted += 1
+                    ops += 1
+                    if ops >= 350:
+                        batch.commit()
+                        batch = _firestore_db.batch()
+                        ops = 0
+            if ops > 0:
+                batch.commit()
+            cursor.execute("UPDATE categorias_gastos SET sync_status = 1")
+            conn.commit()
+
+            # 2. Consolidar proveedores en Firestore (fusionar los duplicados con UUID viejo en el UUID determinista)
+            cursor.execute("PRAGMA table_info(proveedores)")
+            prov_valid_cols = {col['name'] for col in cursor.fetchall()}
+            prov_docs = list(_firestore_db.collection('proveedores').stream())
+
+            # Agrupar por nombre normalizado
+            groups = {}
+            for d in prov_docs:
+                d_dict = d.to_dict() or {}
+                nom = str(d_dict.get('nombre') or '').strip()
+                if not nom:
+                    continue
+                groups.setdefault(nom.lower(), []).append((d.id, d_dict))
+
+            ids_to_delete_fs = []
+            for nom_l, items in groups.items():
+                # Ordenar para que los documentos con categoría real y más recientes se integren con prioridad
+                items.sort(key=lambda x: (
+                    1 if not db_manager.is_generic_category(x[1].get('categoria')) else 0,
+                    str(x[1].get('categoria_updated_at') or ''),
+                    str(x[1].get('updated_at') or '')
+                ))
+                # Integrar todos los duplicados al registro canónico local en SQLite (merge protegido)
+                for doc_id, p_data in items:
+                    before_cat = None
+                    cursor.execute("SELECT categoria FROM proveedores WHERE LOWER(TRIM(nombre)) = ?", (nom_l,))
+                    br = cursor.fetchone()
+                    if br:
+                        before_cat = br['categoria']
+                    _merge_proveedor_from_remote(cursor, p_data, doc_id, prov_valid_cols, force_overwrite=False)
+                    cursor.execute("SELECT categoria FROM proveedores WHERE LOWER(TRIM(nombre)) = ?", (nom_l,))
+                    ar = cursor.fetchone()
+                    if br and ar and db_manager.is_generic_category(before_cat) and not db_manager.is_generic_category(ar['categoria']):
+                        recovered_cats += 1
+
+                # Determinar UUID canónico y marcar cualquier doc ID no canónico para eliminación en Firestore
+                canon_nombre = items[-1][1].get('nombre') or nom_l
+                det_uuid = db_manager.get_deterministic_supplier_uuid(canon_nombre)
+                for doc_id, _ in items:
+                    if doc_id != det_uuid:
+                        ids_to_delete_fs.append(doc_id)
+
+            conn.commit()
+
+            # Empujar todos los registros canónicos que difieran o necesiten sanearse + borrar duplicados de Firestore
+            cursor.execute("SELECT * FROM proveedores")
+            local_provs = [dict(r) for r in cursor.fetchall()]
+            remote_by_id = {d.id: (d.to_dict() or {}) for d in prov_docs}
+
+            batch = _firestore_db.batch()
+            ops = 0
+            for lp in local_provs:
+                u = db_manager.get_deterministic_supplier_uuid(lp['nombre'])
+                if lp.get('uuid') != u:
+                    cursor.execute("UPDATE proveedores SET uuid = ? WHERE id = ?", (u, lp['id']))
+                    lp['uuid'] = u
+                rem = remote_by_id.get(u)
+                needs_write = (
+                    rem is None or
+                    lp.get('sync_status') == 0 or
+                    str(rem.get('categoria') or '') != str(lp.get('categoria') or '') or
+                    str(rem.get('subcategoria') or '') != str(lp.get('subcategoria') or '') or
+                    str(rem.get('alias') or '') != str(lp.get('alias') or '') or
+                    str(rem.get('categoria_updated_at') or '') != str(lp.get('categoria_updated_at') or '')
+                )
+                if needs_write:
+                    doc_data = {k: v for k, v in lp.items() if k != 'id'}
+                    doc_data['sync_status'] = 1
+                    batch.set(_firestore_db.collection('proveedores').document(u), doc_data, merge=True)
+                    ops += 1
+                    if ops >= 350:
+                        batch.commit()
+                        batch = _firestore_db.batch()
+                        ops = 0
+
+            for bad_id in ids_to_delete_fs:
+                batch.delete(_firestore_db.collection('proveedores').document(bad_id))
+                provs_deleted += 1
+                ops += 1
+                if ops >= 350:
+                    batch.commit()
+                    batch = _firestore_db.batch()
+                    ops = 0
+
+            if ops > 0:
+                batch.commit()
+
+            cursor.execute("UPDATE proveedores SET sync_status = 1")
+            if provs_deleted > 0 or cats_deleted > 0 or recovered_cats > 0:
+                _firestore_db.collection('sync_metadata').document('global_state').set({
+                    'last_change': now_iso,
+                    'sender_id': CLIENT_INSTANCE_ID
+                })
+                cursor.execute('''
+                    INSERT INTO configuraciones (clave, valor) VALUES (?, ?)
+                    ON CONFLICT(clave) DO UPDATE SET valor = excluded.valor
+                ''', ('last_pulled_global_state', now_iso))
+            conn.commit()
+            print(f"[FirebaseSync] Limpieza Firestore completada: {provs_deleted} duplicados de proveedores eliminados, {cats_deleted} duplicados de categorías eliminados, {recovered_cats} categorías recuperadas.", flush=True)
+        finally:
+            conn.close()
+
+        return {
+            "proveedores_cleaned": provs_deleted,
+            "categorias_cleaned": cats_deleted,
+            "recovered": recovered_cats
+        }
+    finally:
+        if not _already_locked:
+            _sync_lock.release()
+
+
 def reconcile_with_firestore(table=None, _already_locked=False):
     """
     Compara los UUIDs existentes en Firestore con los de SQLite:
-    1. Si un registro estaba sincronizado (sync_status = 1) en SQLite pero ya NO existe en Firestore (fue eliminado), se elimina de SQLite.
-    2. Si un documento existe en Firestore pero NO en SQLite, se descarga e inserta en SQLite.
+    - Para 'proveedores' y 'categorias_gastos' usa merge protegido (nunca borra categorías asignadas ni rompe padre_id).
+    - Para el resto de tablas mantiene la reconciliación por UUID.
     """
     if not _firestore_db:
         if not init_firebase():
@@ -349,52 +923,80 @@ def reconcile_with_firestore(table=None, _already_locked=False):
 
         conn = db_manager.get_connection()
         cursor = conn.cursor()
+        try:
+            for tbl in tables_to_check:
+                try:
+                    docs = list(_firestore_db.collection(tbl).stream())
+                    cursor.execute(f"PRAGMA table_info({tbl})")
+                    valid_cols = {col['name'] for col in cursor.fetchall()}
 
-        for tbl in tables_to_check:
-            try:
-                docs = list(_firestore_db.collection(tbl).stream())
-                remote_docs_map = {doc.id: doc.to_dict() for doc in docs}
-                remote_uuids = set(remote_docs_map.keys())
+                    if tbl == 'proveedores':
+                        items = [(doc.id, doc.to_dict() or {}) for doc in docs]
+                        items.sort(key=lambda x: (
+                            1 if not db_manager.is_generic_category(x[1].get('categoria')) else 0,
+                            str(x[1].get('categoria_updated_at') or ''),
+                            str(x[1].get('updated_at') or '')
+                        ))
+                        for doc_id, r_data in items:
+                            if _merge_proveedor_from_remote(cursor, r_data, doc_id, valid_cols, force_overwrite=False):
+                                total_reconciled += 1
+                        conn.commit()
+                        continue
 
-                cursor.execute(f"SELECT id, uuid, updated_at, sync_status FROM {tbl}")
-                local_rows = cursor.fetchall()
-                local_uuids = set()
+                    if tbl == 'categorias_gastos':
+                        items = [(doc.id, doc.to_dict() or {}) for doc in docs]
+                        items.sort(key=lambda x: (
+                            0 if (x[1].get('padre_id') is None and not x[1].get('padre_nombre')) else 1,
+                            str(x[1].get('updated_at') or '')
+                        ))
+                        for doc_id, r_data in items:
+                            if _merge_categoria_from_remote(cursor, r_data, doc_id, valid_cols):
+                                total_reconciled += 1
+                        conn.commit()
+                        continue
 
-                # Obtener columnas válidas de la tabla en SQLite
-                cursor.execute(f"PRAGMA table_info({tbl})")
-                valid_cols = {col['name'] for col in cursor.fetchall()}
+                    remote_docs_map = {doc.id: doc.to_dict() for doc in docs}
+                    remote_uuids = set(remote_docs_map.keys())
 
-                # 1. Eliminar de SQLite los registros que fueron borrados en Firestore, sin UUID o duplicados locales
-                for r in local_rows:
-                    loc_id = r['id']
-                    loc_uuid = r['uuid']
-                    if not loc_uuid or loc_uuid not in remote_uuids or loc_uuid in local_uuids:
-                        cursor.execute(f"DELETE FROM {tbl} WHERE id = ?", (loc_id,))
-                        total_reconciled += 1
-                    else:
-                        local_uuids.add(loc_uuid)
+                    cursor.execute(f"SELECT id, uuid, updated_at, sync_status FROM {tbl}")
+                    local_rows = cursor.fetchall()
+                    local_uuids = set()
 
-                # 2. Insertar o actualizar documentos que están en Firestore
-                for r_uuid, r_data in remote_docs_map.items():
-                    if r_uuid not in local_uuids:
-                        r_data['uuid'] = r_uuid
-                        r_data['sync_status'] = 1
-                        keys = [k for k in r_data.keys() if k != 'id' and k in valid_cols]
-                        cols_str = ", ".join(keys)
-                        placeholders = ", ".join(["?"] * len(keys))
-                        vals = [r_data[k] for k in keys]
-                        try:
-                            cursor.execute(f"INSERT INTO {tbl} ({cols_str}) VALUES ({placeholders})", vals)
+                    # 1. Eliminar de SQLite los registros sincronizados que fueron borrados en Firestore o duplicados locales
+                    for r in local_rows:
+                        loc_id = r['id']
+                        loc_uuid = r['uuid']
+                        if r['sync_status'] == 0 and loc_uuid and loc_uuid not in local_uuids:
+                            local_uuids.add(loc_uuid)
+                            continue
+                        if not loc_uuid or loc_uuid not in remote_uuids or loc_uuid in local_uuids:
+                            cursor.execute(f"DELETE FROM {tbl} WHERE id = ?", (loc_id,))
                             total_reconciled += 1
-                            local_uuids.add(r_uuid)
-                        except Exception as ins_err:
-                            pass
+                        else:
+                            local_uuids.add(loc_uuid)
 
-                conn.commit()
-            except Exception as e:
-                print(f"[FirebaseSync] Error en reconciliación de {tbl}: {e}", flush=True)
+                    # 2. Insertar documentos que están en Firestore
+                    for r_uuid, r_data in remote_docs_map.items():
+                        if r_uuid not in local_uuids:
+                            r_data['uuid'] = r_uuid
+                            r_data['sync_status'] = 1
+                            keys = [k for k in r_data.keys() if k != 'id' and k in valid_cols]
+                            cols_str = ", ".join(keys)
+                            placeholders = ", ".join(["?"] * len(keys))
+                            vals = [r_data[k] for k in keys]
+                            try:
+                                cursor.execute(f"INSERT INTO {tbl} ({cols_str}) VALUES ({placeholders})", vals)
+                                total_reconciled += 1
+                                local_uuids.add(r_uuid)
+                            except Exception:
+                                pass
 
-        conn.close()
+                    conn.commit()
+                except Exception as e:
+                    print(f"[FirebaseSync] Error en reconciliación de {tbl}: {e}", flush=True)
+        finally:
+            conn.close()
+
         if total_reconciled > 0:
             SYNC_STATUS["last_remote_update"] = datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S.%f')
         return total_reconciled
@@ -463,8 +1065,6 @@ def pull_remote_changes(force_full=False, known_remote_change=None, _already_loc
         current_pull_time = datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
 
         force_tables_set = set(force_tables or [])
-        if bypass_global_check and not force_tables:
-            force_tables_set = {'proveedores', 'categorias_gastos', 'pagos_no_registrados'}
 
         for table in SYNC_TABLES:
             try:
@@ -477,31 +1077,25 @@ def pull_remote_changes(force_full=False, known_remote_change=None, _already_loc
 
                 tbl_force_full = force_full or (table in force_tables_set)
 
-                # Leer timestamp guardado directamente en la misma conexión
-                cursor.execute("SELECT valor FROM configuraciones WHERE clave = ?", (f'last_pull_{table}',))
-                row_cfg = cursor.fetchone()
-                saved_ts = row_cfg['valor'] if row_cfg else ''
+                # Obtener la fecha del registro más reciente en la base SQLite local como punto de partida confiable
+                cursor.execute(f"SELECT MAX(updated_at) as max_u FROM {table}")
+                r_max = cursor.fetchone()
+                max_local = str(r_max['max_u']) if (r_max and r_max['max_u']) else ''
 
-                if not saved_ts and not tbl_force_full and cnt_tbl > 0:
+                if tbl_force_full or cnt_tbl == 0 or not max_local:
+                    last_ts = ''
+                else:
+                    # Ventana de seguridad (lookback):
+                    # En sync manual (bypass_global_check), miramos 2 horas hacia atrás desde max_local
+                    # para asegurar recuperar cualquier delta rezagado sin importar variaciones de reloj o demoras de push.
+                    # En sync periódico normal, usamos 15 minutos de holgura.
+                    lookback_mins = 120 if bypass_global_check else 15
                     try:
-                        cursor.execute(f"SELECT MAX(updated_at) as max_u FROM {table}")
-                        r_max = cursor.fetchone()
-                        if r_max and r_max['max_u']:
-                            saved_ts = str(r_max['max_u'])
-                            cursor.execute('''
-                                INSERT INTO configuraciones (clave, valor) VALUES (?, ?)
-                                ON CONFLICT(clave) DO UPDATE SET valor = excluded.valor
-                            ''', (f'last_pull_{table}', saved_ts))
-                            conn.commit()
+                        clean_ts = max_local[:19]
+                        dt = datetime.datetime.strptime(clean_ts, '%Y-%m-%d %H:%M:%S')
+                        last_ts = (dt - datetime.timedelta(minutes=lookback_mins)).strftime('%Y-%m-%d %H:%M:%S')
                     except Exception:
-                        pass
-
-                # Clamping anti-desfase / reloj futuro (ej. contaminación previa UTC):
-                if saved_ts and saved_ts > current_pull_time:
-                    saved_ts = ''
-
-                # Si tbl_force_full es True O la tabla local está vacía, se descarga completa de Firestore
-                last_ts = '' if (tbl_force_full or cnt_tbl == 0) else saved_ts
+                        last_ts = max_local
 
                 query = _firestore_db.collection(table)
                 if last_ts:
@@ -512,73 +1106,97 @@ def pull_remote_changes(force_full=False, known_remote_change=None, _already_loc
                         query = query.where('updated_at', '>', last_ts)
 
                 docs = list(query.stream())
-                for doc in docs:
-                    data = doc.to_dict()
-                    rec_uuid = doc.id or data.get('uuid')
-                    if not rec_uuid:
-                        continue
+                max_remote_seen = max_local
 
-                    remote_updated = str(data.get('updated_at', ''))
+                if table == 'categorias_gastos':
+                    doc_items = [(doc.id or (doc.to_dict() or {}).get('uuid'), doc.to_dict() or {}) for doc in docs]
+                    doc_items.sort(key=lambda x: (
+                        0 if (x[1].get('padre_id') is None and not x[1].get('padre_nombre')) else 1,
+                        str(x[1].get('updated_at') or '')
+                    ))
+                    for rec_uuid, data in doc_items:
+                        if not rec_uuid:
+                            continue
+                        remote_updated = str(data.get('updated_at', ''))
+                        if remote_updated and remote_updated > max_remote_seen:
+                            max_remote_seen = remote_updated
+                        if _merge_categoria_from_remote(cursor, data, rec_uuid, valid_cols):
+                            total_pulled += 1
+                elif table == 'proveedores':
+                    doc_items = [(doc.id or (doc.to_dict() or {}).get('uuid'), doc.to_dict() or {}) for doc in docs]
+                    doc_items.sort(key=lambda x: (
+                        1 if not db_manager.is_generic_category(x[1].get('categoria')) else 0,
+                        str(x[1].get('categoria_updated_at') or ''),
+                        str(x[1].get('updated_at') or '')
+                    ))
+                    for rec_uuid, data in doc_items:
+                        if not rec_uuid:
+                            continue
+                        remote_updated = str(data.get('updated_at', ''))
+                        if remote_updated and remote_updated > max_remote_seen:
+                            max_remote_seen = remote_updated
+                        if _merge_proveedor_from_remote(cursor, data, rec_uuid, valid_cols, force_overwrite=tbl_force_full):
+                            total_pulled += 1
+                else:
+                    for doc in docs:
+                        data = doc.to_dict()
+                        rec_uuid = doc.id or data.get('uuid')
+                        if not rec_uuid:
+                            continue
 
-                    cursor.execute(f"SELECT id, updated_at FROM {table} WHERE uuid = ?", (rec_uuid,))
-                    local_row = cursor.fetchone()
+                        remote_updated = str(data.get('updated_at', ''))
+                        if remote_updated and remote_updated > max_remote_seen:
+                            max_remote_seen = remote_updated
 
-                    if local_row:
-                        local_updated = str(local_row['updated_at'] or '')
-                        if (remote_updated and remote_updated > local_updated) or tbl_force_full:
-                            set_cols = [k for k in data.keys() if k not in ('id', 'uuid') and k in valid_cols]
-                            if set_cols:
-                                set_clause = ", ".join([f"{k} = ?" for k in set_cols])
-                                values = [data[k] for k in set_cols]
-                                values.extend([1, rec_uuid])
-                                cursor.execute(f"UPDATE {table} SET {set_clause}, sync_status = ? WHERE uuid = ?", values)
-                                total_pulled += 1
-                    else:
-                        existing_match = None
-                        if table == 'arca_compras_csv' and data.get('nro_doc_emisor') and data.get('punto_venta') and data.get('nro_comprobante'):
-                            cursor.execute(
-                                "SELECT id FROM arca_compras_csv WHERE nro_doc_emisor = ? AND punto_venta = ? AND nro_comprobante = ?",
-                                (str(data['nro_doc_emisor']), str(data['punto_venta']), str(data['nro_comprobante']))
-                            )
-                            existing_match = cursor.fetchone()
-                        elif table == 'proveedores' and data.get('nombre'):
-                            cursor.execute(
-                                "SELECT id FROM proveedores WHERE LOWER(TRIM(nombre)) = ?",
-                                (str(data['nombre']).strip().lower(),)
-                            )
-                            existing_match = cursor.fetchone()
-                        elif table == 'categorias_gastos' and data.get('nombre'):
-                            cursor.execute(
-                                "SELECT id FROM categorias_gastos WHERE LOWER(TRIM(nombre)) = ?",
-                                (str(data['nombre']).strip().lower(),)
-                            )
-                            existing_match = cursor.fetchone()
+                        cursor.execute(f"SELECT id, updated_at FROM {table} WHERE uuid = ?", (rec_uuid,))
+                        local_row = cursor.fetchone()
 
-                        if existing_match:
-                            set_cols = [k for k in data.keys() if k not in ('id', 'uuid') and k in valid_cols]
-                            if set_cols:
-                                set_clause = ", ".join([f"{k} = ?" for k in set_cols])
-                                values = [data[k] for k in set_cols]
-                                values.extend([rec_uuid, 1, existing_match['id']])
-                                cursor.execute(f"UPDATE {table} SET {set_clause}, uuid = ?, sync_status = ? WHERE id = ?", values)
-                                total_pulled += 1
+                        if local_row:
+                            local_updated = str(local_row['updated_at'] or '')
+                            if (remote_updated and remote_updated > local_updated) or tbl_force_full:
+                                set_cols = [k for k in data.keys() if k not in ('id', 'uuid') and k in valid_cols]
+                                if set_cols:
+                                    set_clause = ", ".join([f"{k} = ?" for k in set_cols])
+                                    values = [data[k] for k in set_cols]
+                                    values.extend([1, rec_uuid])
+                                    cursor.execute(f"UPDATE {table} SET {set_clause}, sync_status = ? WHERE uuid = ?", values)
+                                    total_pulled += 1
                         else:
-                            data['uuid'] = rec_uuid
-                            data['sync_status'] = 1
-                            keys = [k for k in data.keys() if k != 'id' and k in valid_cols]
-                            cols_str = ", ".join(keys)
-                            placeholders = ", ".join(["?"] * len(keys))
-                            vals = [data[k] for k in keys]
-                            try:
-                                cursor.execute(f"INSERT INTO {table} ({cols_str}) VALUES ({placeholders})", vals)
-                                total_pulled += 1
-                            except Exception as e_ins:
-                                pass
+                            existing_match = None
+                            if table == 'arca_compras_csv' and data.get('nro_doc_emisor') and data.get('punto_venta') and data.get('nro_comprobante'):
+                                cursor.execute(
+                                    "SELECT id, updated_at FROM arca_compras_csv WHERE nro_doc_emisor = ? AND punto_venta = ? AND nro_comprobante = ?",
+                                    (str(data['nro_doc_emisor']), str(data['punto_venta']), str(data['nro_comprobante']))
+                                )
+                                existing_match = cursor.fetchone()
+
+                            if existing_match:
+                                loc_m_upd = str(existing_match['updated_at'] or '')
+                                if (remote_updated and remote_updated > loc_m_upd) or tbl_force_full:
+                                    set_cols = [k for k in data.keys() if k not in ('id', 'uuid') and k in valid_cols]
+                                    if set_cols:
+                                        set_clause = ", ".join([f"{k} = ?" for k in set_cols])
+                                        values = [data[k] for k in set_cols]
+                                        values.extend([rec_uuid, 1, existing_match['id']])
+                                        cursor.execute(f"UPDATE {table} SET {set_clause}, uuid = ?, sync_status = ? WHERE id = ?", values)
+                                        total_pulled += 1
+                            else:
+                                data['uuid'] = rec_uuid
+                                data['sync_status'] = 1
+                                keys = [k for k in data.keys() if k != 'id' and k in valid_cols]
+                                cols_str = ", ".join(keys)
+                                placeholders = ", ".join(["?"] * len(keys))
+                                vals = [data[k] for k in keys]
+                                try:
+                                    cursor.execute(f"INSERT INTO {table} ({cols_str}) VALUES ({placeholders})", vals)
+                                    total_pulled += 1
+                                except Exception:
+                                    pass
 
                 cursor.execute('''
                     INSERT INTO configuraciones (clave, valor) VALUES (?, ?)
                     ON CONFLICT(clave) DO UPDATE SET valor = excluded.valor
-                ''', (f'last_pull_{table}', current_pull_time))
+                ''', (f'last_pull_{table}', max_remote_seen if max_remote_seen else current_pull_time))
                 conn.commit()
             except Exception as ex:
                 err_str = str(ex)
@@ -669,16 +1287,20 @@ def sync_cycle(force_pull=False, force_tables=None, _caller='auto'):
         pulled = 0
         if should_pull:
             bypass = force_pull
-            ftables = force_tables if force_tables is not None else (['proveedores', 'categorias_gastos', 'pagos_no_registrados'] if force_pull else None)
-            pulled = pull_remote_changes(force_full=False, _already_locked=True, bypass_global_check=bypass, force_tables=ftables)
+            pulled = pull_remote_changes(force_full=False, _already_locked=True, bypass_global_check=bypass, force_tables=force_tables)
             _last_routine_pull_ts = now
+            # Si el pull detectó categorías protegidas que deben sanearse de vuelta en Firestore, subirlas inmediatamente
+            if has_pending_local_changes():
+                push_local_changes(_already_locked=True)
 
         SYNC_STATUS["last_sync"] = datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
         if SYNC_STATUS["mode"] == "ERROR" and "Cuota" in str(SYNC_STATUS.get("message", "")):
             SYNC_STATUS["mode"] = "ONLINE_SYNC"
             SYNC_STATUS["message"] = "Conectado a Firebase Cloud Sync Relay"
+        return pulled
     except Exception as e:
         SYNC_STATUS["error"] = str(e)
+        return 0
     finally:
         _sync_lock.release()
 

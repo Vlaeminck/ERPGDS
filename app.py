@@ -45,10 +45,11 @@ def api_firebase_sync_now():
 
 @app.route('/api/firebase/full_resync', methods=['POST', 'GET'])
 def api_firebase_full_resync():
+    cleanup_res = firebase_sync.cleanup_firestore_duplicates()
     reconciled = firebase_sync.reconcile_with_firestore()
     firebase_sync.pull_remote_changes(force_full=True)
     firebase_sync.push_local_changes()
-    return jsonify({"success": True, "reconciled": reconciled, "status": firebase_sync.get_sync_status()})
+    return jsonify({"success": True, "reconciled": reconciled, "cleanup": cleanup_res, "status": firebase_sync.get_sync_status()})
 
 app.config['UPLOAD_FOLDER'] = config.CSV_ARCA_FOLDER
 app.config['MAX_CONTENT_LENGTH'] = 16 * 1024 * 1024 # 16 MB max
@@ -107,18 +108,26 @@ def get_suppliers():
     import json
     conn = db_manager.get_connection()
     cursor = conn.cursor()
-    cursor.execute("SELECT nombre, cuit, categoria, keywords, detalles FROM proveedores ORDER BY nombre ASC")
-    rows = cursor.fetchall()
-    conn.close()
+    try:
+        cursor.execute("SELECT id, nombre, cuit, categoria, subcategoria, alias, keywords, detalles FROM proveedores WHERE is_deleted = 0 ORDER BY nombre ASC")
+        rows = cursor.fetchall()
+    finally:
+        conn.close()
 
     suppliers = []
     for r in rows:
         kw = json.loads(r['keywords']) if r['keywords'] else []
         det = json.loads(r['detalles']) if r['detalles'] else {}
+        cat_val = r['categoria'] or 'General'
         suppliers.append({
+            "id": r['id'],
             "name": r['nombre'],
+            "nombre": r['nombre'],
             "cuit": r['cuit'] or '',
-            "category": r['categoria'] or 'General',
+            "category": cat_val,
+            "categoria": cat_val,
+            "subcategoria": r['subcategoria'] or '',
+            "alias": r['alias'] or '',
             "keywords": kw,
             "regex": det.get("invoice_regex", r"(\d{4,5}\s*-\s*\d{8})")
         })
@@ -1797,9 +1806,9 @@ def api_dashboard_stats():
 
     base_join = '''
         FROM arca_compras_csv c
-        LEFT JOIN proveedores p ON (
+        LEFT JOIN proveedores p ON p.is_deleted = 0 AND (
             (c.nro_doc_emisor IS NOT NULL AND c.nro_doc_emisor != '' AND REPLACE(REPLACE(c.nro_doc_emisor, '-', ''), ' ', '') = REPLACE(REPLACE(p.cuit, '-', ''), ' ', ''))
-            OR (c.denominacion_emisor = p.nombre COLLATE NOCASE)
+            OR (TRIM(c.denominacion_emisor) = TRIM(p.nombre) COLLATE NOCASE)
         )
     '''
 
@@ -1874,9 +1883,13 @@ def api_dashboard_stats():
         SELECT 
             c.denominacion_emisor as razon_social,
             c.nro_doc_emisor as cuit,
-            COALESCE(NULLIF(p.categoria, ''), 'General') as rubro,
-            COALESCE(NULLIF(p.subcategoria, ''), 'General') as subcategoria,
-            COALESCE(NULLIF(p.alias, ''), c.denominacion_emisor) as display_name,
+            COALESCE(
+                NULLIF(MAX(CASE WHEN LOWER(TRIM(COALESCE(p.categoria, ''))) NOT IN ('', 'general') THEN TRIM(p.categoria) END), ''),
+                NULLIF(TRIM(MAX(p.categoria)), ''),
+                'General'
+            ) as rubro,
+            COALESCE(NULLIF(MAX(TRIM(p.subcategoria)), ''), '') as subcategoria,
+            COALESCE(NULLIF(MAX(TRIM(p.alias)), ''), c.denominacion_emisor) as display_name,
             COUNT(*) as cant_facturas,
             SUM(c.imp_total) as total,
             SUM(CASE WHEN c.estado != 'Pagado' THEN c.imp_total ELSE 0 END) as pendiente
@@ -1974,40 +1987,67 @@ def api_delete_categoria(cat_id):
 @app.route('/api/proveedores/<int:prov_id>/categoria', methods=['POST'])
 def api_update_proveedor_categoria(prov_id):
     data = request.json or {}
-    categoria = str(data.get('categoria', 'General')).strip()
-    subcategoria = str(data.get('subcategoria', '')).strip()
+    raw_cat = data.get('categoria')
+    categoria = str(raw_cat).strip() if raw_cat is not None else None
+    raw_sub = data.get('subcategoria')
+    subcategoria = str(raw_sub).strip() if raw_sub is not None else ''
+    allow_reset = bool(data.get('allow_reset_categoria', False))
 
-    db_manager.update_supplier_category(prov_id, categoria, subcategoria)
+    updated = db_manager.update_supplier_category(
+        prov_id,
+        categoria,
+        subcategoria,
+        allow_reset_categoria=allow_reset
+    )
+    if not updated:
+        return jsonify({"success": False, "message": f"Proveedor #{prov_id} no encontrado"}), 404
     try:
         import firebase_sync
         firebase_sync.sync_cycle()
-    except Exception:
-        pass
-    return jsonify({"success": True, "message": "Categoría de proveedor actualizada exitosamente"})
+    except Exception as e_sync:
+        print(f"[Sync] Error sync tras actualizar categoría de proveedor: {e_sync}")
+    return jsonify({"success": True, "proveedor": updated, "message": "Categoría de proveedor actualizada exitosamente"})
 
 
 @app.route('/api/proveedores/alias', methods=['GET', 'POST'])
 def api_proveedores_alias():
     if request.method == 'POST':
         data = request.json or {}
+        prov_id = data.get('id')
         nombre = str(data.get('nombre', '')).strip()
-        alias = str(data.get('alias', '')).strip()
+        alias = data.get('alias')
         categoria = data.get('categoria')
         subcategoria = data.get('subcategoria')
-        
-        if not nombre:
-            return jsonify({"success": False, "message": "El nombre del proveedor es obligatorio"}), 400
-            
-        db_manager.update_supplier_alias(nombre, alias)
-        if categoria is not None:
-            db_manager.update_supplier_category(nombre, str(categoria).strip(), str(subcategoria or '').strip())
-            
+        allow_reset = bool(data.get('allow_reset_categoria', False))
+
+        target_ref = prov_id if (prov_id is not None and str(prov_id).strip().isdigit()) else nombre
+        if not target_ref:
+            return jsonify({"success": False, "message": "El identificador o nombre del proveedor es obligatorio"}), 400
+
+        updated = db_manager.update_supplier_meta(
+            target_ref,
+            alias=str(alias).strip() if alias is not None else None,
+            categoria=str(categoria).strip() if categoria is not None else None,
+            subcategoria=str(subcategoria).strip() if subcategoria is not None else None,
+            allow_reset_categoria=allow_reset
+        )
+        if not updated and nombre and target_ref != nombre:
+            updated = db_manager.update_supplier_meta(
+                nombre,
+                alias=str(alias).strip() if alias is not None else None,
+                categoria=str(categoria).strip() if categoria is not None else None,
+                subcategoria=str(subcategoria).strip() if subcategoria is not None else None,
+                allow_reset_categoria=allow_reset
+            )
+        if not updated:
+            return jsonify({"success": False, "message": f"Proveedor '{nombre or prov_id}' no encontrado"}), 404
+
         try:
             import firebase_sync
             firebase_sync.sync_cycle()
-        except Exception:
-            pass
-        return jsonify({"success": True, "message": f"Datos guardados correctamente para {nombre}"})
+        except Exception as e_sync:
+            print(f"[Sync] Error sync tras guardar alias/categoría de proveedor: {e_sync}")
+        return jsonify({"success": True, "proveedor": updated, "message": f"Datos guardados correctamente para {updated['nombre']}"})
     else:
         rows = db_manager.get_all_unique_suppliers()
         return jsonify({"proveedores": rows})
