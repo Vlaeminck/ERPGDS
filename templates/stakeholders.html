@@ -2102,9 +2102,6 @@
                         <div>
                             <span><i class="fa-solid fa-chart-pie" style="color: #0284c7;"></i> <span
                                     id="title-chart-rubro">Gastos por Rubro / Categoría de Proveedor</span></span>
-                            <small style="color: #64748b; font-weight: 600; display: block; margin-top: 2px;">Detectá
-                                dónde se concentra el gasto y qué rubros crecieron respecto al mes anterior. Hacé clic
-                                en un rubro o en "Otros" para explorar.</small>
                             <small id="subtitle-chart-rubro"
                                 style="color: #64748b; font-weight: 600; display: block; margin-top: 2px;">Hacé clic en
                                 cualquier categoría para ver el desglose de sus subcategorías (drill-down) o en "Otros"
@@ -2112,44 +2109,43 @@
                         </div>
                         <div style="display: flex; gap: 8px; flex-wrap: wrap; align-items: center;">
                             <!-- Controles rápidos de alcance (Top 7 por defecto) -->
-                            <div class="rubro-scope-group" role="group" aria-label="Alcance del gráfico circular">
-                                <div id="rubro-scope-group-wrap" class="rubro-scope-group" role="group"
-                                    aria-label="Alcance del gráfico circular">
-                                    <button type="button" id="btn-scope-top7_otros" class="scope-pill-btn active"
-                                        onclick="setRubroScope('top7_otros')"
-                                        title="Mostrar los 7 rubros con mayor consumo + sector agrupado Otros">Top 7 +
-                                        Otros</button>
-                                    <button type="button" id="btn-scope-top7" class="scope-pill-btn"
-                                        onclick="setRubroScope('top7')"
-                                        title="Mostrar únicamente los 7 rubros con mayor consumo">Solo Top 7</button>
-                                    <button type="button" id="btn-scope-top12" class="scope-pill-btn"
-                                        onclick="setRubroScope('top12')"
-                                        title="Mostrar los 12 rubros con mayor consumo + Otros">Top 12</button>
-                                    <button type="button" id="btn-scope-all" class="scope-pill-btn"
-                                        onclick="setRubroScope('all')"
-                                        title="Mostrar todas las categorías">Todos</button>
-                                </div>
-                                <!-- Toggle Rubro vs Subcategoría -->
-                                <div style="display: flex; gap: 5px;">
-                                    <button id="btn-view-rubro-cat" class="btn btn-sm"
-                                        style="background: var(--primary-accent); color: #ffffff; border: none; font-weight: 700; border-radius: 7px; padding: 5px 10px; font-size: 0.77rem; cursor: pointer;"
-                                        onclick="setRubroViewMode('categoria')">
-                                        <i class="fa-solid fa-layer-group"></i> Por Rubro Principal
-                                    </button>
-                                    <button id="btn-view-rubro-sub" class="btn btn-sm"
-                                        style="background: #f1f5f9; color: #475569; border: 1px solid #cbd5e1; font-weight: 700; border-radius: 7px; padding: 5px 10px; font-size: 0.77rem; cursor: pointer;"
-                                        onclick="setRubroViewMode('subcategoria')">
-                                        <i class="fa-solid fa-sitemap"></i> Por Subcategoría
-                                    </button>
-                                </div>
-                                <button type="button" id="btn-rubro-restore-view" class="excel-quick-btn"
-                                    onclick="restoreRubroDefaultView()"
-                                    style="display: none; background: #ffffff; color: #1d4ed8; border-color: #93c5fd;"
-                                    title="Restaurar vista inicial (Top 7 + Otros)">
-                                    <i class="fa-solid fa-rotate-left"></i> Restaurar vista
+                            <div id="rubro-scope-group-wrap" class="rubro-scope-group" role="group"
+                                aria-label="Alcance del gráfico circular">
+                                <button type="button" id="btn-scope-top7_otros" class="scope-pill-btn active"
+                                    onclick="setRubroScope('top7_otros')"
+                                    title="Mostrar los 7 rubros con mayor consumo + sector agrupado Otros">Top 7 +
+                                    Otros</button>
+                                <button type="button" id="btn-scope-top7" class="scope-pill-btn"
+                                    onclick="setRubroScope('top7')"
+                                    title="Mostrar únicamente los 7 rubros con mayor consumo">Solo Top 7</button>
+                                <button type="button" id="btn-scope-top12" class="scope-pill-btn"
+                                    onclick="setRubroScope('top12')"
+                                    title="Mostrar los 12 rubros con mayor consumo + Otros">Top 12</button>
+                                <button type="button" id="btn-scope-all" class="scope-pill-btn"
+                                    onclick="setRubroScope('all')"
+                                    title="Mostrar todas las categorías">Todos</button>
+                            </div>
+                            <!-- Toggle Rubro vs Subcategoría -->
+                            <div style="display: flex; gap: 5px;">
+                                <button id="btn-view-rubro-cat" class="btn btn-sm"
+                                    style="background: var(--primary-accent); color: #ffffff; border: none; font-weight: 700; border-radius: 7px; padding: 5px 10px; font-size: 0.77rem; cursor: pointer;"
+                                    onclick="setRubroViewMode('categoria')">
+                                    <i class="fa-solid fa-layer-group"></i> Por Rubro Principal
+                                </button>
+                                <button id="btn-view-rubro-sub" class="btn btn-sm"
+                                    style="background: #f1f5f9; color: #475569; border: 1px solid #cbd5e1; font-weight: 700; border-radius: 7px; padding: 5px 10px; font-size: 0.77rem; cursor: pointer;"
+                                    onclick="setRubroViewMode('subcategoria')">
+                                    <i class="fa-solid fa-sitemap"></i> Por Subcategoría
                                 </button>
                             </div>
+                            <button type="button" id="btn-rubro-restore-view" class="excel-quick-btn"
+                                onclick="restoreRubroDefaultView()"
+                                style="display: none; background: #ffffff; color: #1d4ed8; border-color: #93c5fd;"
+                                title="Restaurar vista inicial (Top 7 + Otros)">
+                                <i class="fa-solid fa-rotate-left"></i> Restaurar vista
+                            </button>
                         </div>
+                    </div>
 
                         <!-- Barra de Navegación Drill-Down (visible al entrar en una categoría) -->
                         <div id="rubro-drill-bar" class="rubro-drill-bar"></div>

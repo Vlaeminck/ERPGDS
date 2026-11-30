@@ -3134,20 +3134,8 @@ function renderTopCategoriasChart(data) {
                 const clicked = items[idx];
                 if (!clicked) return;
                 if (mode === 'subcategoria' && filtroCat) {
-                    const subSelect = document.getElementById('dash-filter-subcat');
-                    if (subSelect && clicked.nombre && clicked.nombre !== 'Sin Subcategoría') {
-                        subSelect.value = clicked.nombre;
-                        fetchDashboardStats();
-                        showToast(`Filtrando por subcategoría: ${filtroCat} > ${clicked.nombre}`, 'info');
-                    }
                     applySingleSubToRanking(filtroCat, clicked.nombre);
                 } else {
-                    const catSelect = document.getElementById('dash-filter-cat');
-                    if (catSelect) {
-                        catSelect.value = clicked.nombre;
-                        onDashboardCategoryChange();
-                        showToast(`Filtrando Dashboard por categoría: ${clicked.nombre}`, 'info');
-                    }
                     enterRubroDrillDown(clicked.nombre, { scrollIntoView: true });
                 }
             },
@@ -3635,7 +3623,6 @@ function renderRubroChart(data) {
 
 function computeActiveRubroItemsFromExcelSelection() {
     const rubros = getNormalizedRubrosDetalle(dashboardRawData);
-    const isSub = (dashboardRubroViewMode === 'subcategoria');
     const drillRubro = getActiveDrillRubro();
     const activeItems = [];
 
@@ -3782,281 +3769,255 @@ function renderRubroChartFromState() {
     const activeItems = computeActiveRubroItemsFromExcelSelection();
     const totalSelected = activeItems.reduce((acc, it) => acc + Number(it.total || 0), 0);
 
-    // Aplicar alcance rápido (por defecto Top 7 + Otros)
     // Aplicar alcance rápido (en modo Drill-Down se muestran TODAS las subcategorías de la categoría)
     let slices = [];
     let hiddenOtrosItems = [];
-    if (dashboardRubroScope === 'top7_otros' && activeItems.length > 7) {
+    if (drillRubro) {
+        slices = activeItems.slice();
+    } else if (dashboardRubroScope === 'top7_otros' && activeItems.length > 7) {
+        slices = activeItems.slice(0, 7);
+        hiddenOtrosItems = activeItems.slice(7);
+    } else if (dashboardRubroScope === 'top7' && activeItems.length > 7) {
+        slices = activeItems.slice(0, 7);
+    } else if (dashboardRubroScope === 'top12' && activeItems.length > 12) {
+        slices = activeItems.slice(0, 12);
+        hiddenOtrosItems = activeItems.slice(12);
+    } else {
+        slices = activeItems.slice();
+    }
+
+    if (hiddenOtrosItems.length > 0) {
+        const otrosTotal = Math.round(hiddenOtrosItems.reduce((a, x) => a + x.total, 0) * 100) / 100;
+        const otrosComp = hiddenOtrosItems.reduce((a, x) => a + (x.comprobantes_count || 0), 0);
+        const otrosPrev = hiddenOtrosItems.reduce((a, x) => a + Number(x.total_anterior || 0), 0);
+        const hasPrev = hiddenOtrosItems.some(x => x.total_anterior !== null && x.total_anterior !== undefined);
+        const varM = hasPrev ? Math.round((otrosTotal - otrosPrev) * 100) / 100 : null;
+        const varP = (hasPrev && otrosPrev > 0.01) ? Math.round(((otrosTotal - otrosPrev) / otrosPrev) * 1000) / 10 : null;
+        slices.push({
+            type: 'otros',
+            categoria: '__otros__',
+            subcategoria: '',
+            label: `Otros (${hiddenOtrosItems.length} ${dashboardRubroViewMode === 'subcategoria' ? 'subrubros' : 'rubros'})`,
+            total: otrosTotal,
+            comprobantes_count: otrosComp,
+            proveedores_count: 0,
+            top_proveedor: hiddenOtrosItems.slice(0, 3).map(x => x.label).join(', '),
+            total_anterior: hasPrev ? otrosPrev : null,
+            variacion_monto: varM,
+            variacion_pct: varP,
+            es_nuevo_mes: false,
+            otros_count: hiddenOtrosItems.length
+        });
+    }
+
+    const totalVisible = slices.reduce((acc, s) => acc + Number(s.total || 0), 0);
+    const pctOfGrand = grandTotalAll > 0 ? Math.min(100, (totalVisible / grandTotalAll) * 100) : 0;
+
+    slices = slices.map((s, idx) => ({
+        ...s,
+        color: s.type === 'otros'
+            ? RUBRO_OTROS_COLOR
+            : RUBRO_CURATED_PALETTE[idx % RUBRO_CURATED_PALETTE.length],
+        pct_visible: totalVisible > 0 ? Math.round((s.total / totalVisible) * 1000) / 10 : 0,
+        pct_grand: grandTotalAll > 0 ? Math.round((s.total / grandTotalAll) * 1000) / 10 : 0
+    }));
+
+    const prevLabel = dashboardRawData?.rubros_insights?.prev_mes_label || '';
+
+    // Plugins inline de Chart.js: Total en el centro + Porcentajes nítidos sobre porciones grandes
+    const centerLine1 = slices.length > 0 ? formatCurrencyCompact(totalVisible) : '$ 0';
+    let centerLine2 = 'Sin datos';
+    let centerLine3 = '';
+    if (slices.length > 0) {
         if (drillRubro) {
-            slices = activeItems.slice();
-        } else if (dashboardRubroScope === 'top7_otros' && activeItems.length > 7) {
-            slices = activeItems.slice(0, 7);
-            hiddenOtrosItems = activeItems.slice(7);
-        } else if (dashboardRubroScope === 'top7' && activeItems.length > 7) {
-            slices = activeItems.slice(0, 7);
-        } else if (dashboardRubroScope === 'top12' && activeItems.length > 12) {
-            slices = activeItems.slice(0, 12);
-            hiddenOtrosItems = activeItems.slice(12);
+            const catShort = drillRubro.nombre.length > 18 ? drillRubro.nombre.slice(0, 16) + '…' : drillRubro.nombre;
+            centerLine2 = `${catShort} · ${pctOfGrand.toFixed(1)}%`;
+            centerLine3 = `${slices.length} subcategoría${slices.length === 1 ? '' : 's'}`;
+        } else if (dashboardRubroScope === 'top7') {
+            centerLine2 = `Top ${slices.length} · ${pctOfGrand.toFixed(1)}% del total`;
+            centerLine3 = `${activeItems.length} activos en filtro`;
+        } else if (hiddenOtrosItems.length > 0) {
+            centerLine2 = `${pctOfGrand.toFixed(1)}% del gasto total`;
+            centerLine3 = `Top ${slices.length - 1} + ${hiddenOtrosItems.length} en Otros`;
         } else {
-            slices = activeItems.slice();
+            centerLine2 = pctOfGrand >= 99.5 ? '100% del gasto' : `Selección · ${pctOfGrand.toFixed(1)}%`;
+            centerLine3 = `${slices.length} ${dashboardRubroViewMode === 'subcategoria' ? 'subrubros' : 'rubros'}`;
         }
+    }
 
-        if (hiddenOtrosItems.length > 0) {
-            const otrosTotal = Math.round(hiddenOtrosItems.reduce((a, x) => a + x.total, 0) * 100) / 100;
-            const otrosComp = hiddenOtrosItems.reduce((a, x) => a + (x.comprobantes_count || 0), 0);
-            const otrosPrev = hiddenOtrosItems.reduce((a, x) => a + Number(x.total_anterior || 0), 0);
-            const hasPrev = hiddenOtrosItems.some(x => x.total_anterior !== null && x.total_anterior !== undefined);
-            const varM = hasPrev ? Math.round((otrosTotal - otrosPrev) * 100) / 100 : null;
-            const varP = (hasPrev && otrosPrev > 0.01) ? Math.round(((otrosTotal - otrosPrev) / otrosPrev) * 1000) / 10 : null;
-            slices.push({
-                type: 'otros',
-                categoria: '__otros__',
-                subcategoria: '',
-                label: `Otros (${hiddenOtrosItems.length} ${dashboardRubroViewMode === 'subcategoria' ? 'subrubros' : 'rubros'})`,
-                total: otrosTotal,
-                comprobantes_count: otrosComp,
-                proveedores_count: 0,
-                top_proveedor: hiddenOtrosItems.slice(0, 3).map(x => x.label).join(', '),
-                total_anterior: hasPrev ? otrosPrev : null,
-                variacion_monto: varM,
-                variacion_pct: varP,
-                es_nuevo_mes: false,
-                otros_count: hiddenOtrosItems.length
-            });
-        }
+    const rubroCenterTextPlugin = {
+        id: 'rubroCenterText',
+        afterDraw(chart) {
+            const meta = chart.getDatasetMeta(0);
+            if (!meta || !meta.data || meta.data.length === 0) return;
+            const { x, y } = meta.data[0];
+            const ctx = chart.ctx;
+            ctx.save();
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'middle';
 
-        const totalVisible = slices.reduce((acc, s) => acc + Number(s.total || 0), 0);
-        const pctOfGrand = grandTotalAll > 0 ? Math.min(100, (totalVisible / grandTotalAll) * 100) : 0;
+            ctx.font = '800 18px "Albert Sans", sans-serif';
+            ctx.fillStyle = '#0f172a';
+            ctx.fillText(centerLine1, x, y - 10);
 
-        slices = slices.map((s, idx) => ({
-            ...s,
-            color: s.type === 'otros'
-                ? RUBRO_OTROS_COLOR
-                : RUBRO_CURATED_PALETTE[idx % RUBRO_CURATED_PALETTE.length],
-            pct_visible: totalVisible > 0 ? Math.round((s.total / totalVisible) * 1000) / 10 : 0,
-            pct_grand: grandTotalAll > 0 ? Math.round((s.total / grandTotalAll) * 1000) / 10 : 0
-        }));
+            ctx.font = '700 11px "Albert Sans", sans-serif';
+            ctx.fillStyle = '#475569';
+            ctx.fillText(centerLine2, x, y + 10);
 
-        const prevLabel = dashboardRawData?.rubros_insights?.prev_mes_label || '';
-
-        // Plugins inline de Chart.js: Total en el centro + Porcentajes nítidos sobre porciones grandes
-        const centerLine1 = slices.length > 0 ? formatCurrencyCompact(totalVisible) : '$ 0';
-        let centerLine2 = 'Sin datos';
-        let centerLine3 = '';
-        if (slices.length > 0) {
-            if (dashboardRubroScope === 'top7') {
-                if (drillRubro) {
-                    const catShort = drillRubro.nombre.length > 18 ? drillRubro.nombre.slice(0, 16) + '…' : drillRubro.nombre;
-                    centerLine2 = `${catShort} · ${pctOfGrand.toFixed(1)}%`;
-                    centerLine3 = `${slices.length} subcategoría${slices.length === 1 ? '' : 's'}`;
-                } else if (dashboardRubroScope === 'top7') {
-                    centerLine2 = `Top ${slices.length} · ${pctOfGrand.toFixed(1)}% del total`;
-                    centerLine3 = `${activeItems.length} activos en filtro`;
-                } else if (hiddenOtrosItems.length > 0) {
-                    centerLine2 = `${pctOfGrand.toFixed(1)}% del gasto total`;
-                    centerLine3 = `Top ${slices.length - 1} + ${hiddenOtrosItems.length} en Otros`;
-                } else {
-                    centerLine2 = pctOfGrand >= 99.5 ? '100% del gasto' : `Selección · ${pctOfGrand.toFixed(1)}%`;
-                    centerLine3 = `${slices.length} ${dashboardRubroViewMode === 'subcategoria' ? 'subrubros' : 'rubros'}`;
-                }
+            if (centerLine3) {
+                ctx.font = '600 10px "Albert Sans", sans-serif';
+                ctx.fillStyle = '#64748b';
+                ctx.fillText(centerLine3, x, y + 25);
             }
+            ctx.restore();
+        }
+    };
 
-            const rubroCenterTextPlugin = {
-                id: 'rubroCenterText',
-                afterDraw(chart) {
-                    const meta = chart.getDatasetMeta(0);
-                    if (!meta || !meta.data || meta.data.length === 0) return;
-                    const { x, y } = meta.data[0];
-                    const ctx = chart.ctx;
-                    ctx.save();
-                    ctx.textAlign = 'center';
-                    ctx.textBaseline = 'middle';
+    const rubroSlicePercentPlugin = {
+        id: 'rubroSlicePercent',
+        afterDatasetsDraw(chart) {
+            if (!slices.length || totalVisible <= 0) return;
+            const meta = chart.getDatasetMeta(0);
+            const ctx = chart.ctx;
+            ctx.save();
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'middle';
+            ctx.font = '800 11px "Albert Sans", sans-serif';
 
-                    ctx.font = '800 18px "Albert Sans", sans-serif';
-                    ctx.fillStyle = '#0f172a';
-                    ctx.fillText(centerLine1, x, y - 10);
+            meta.data.forEach((arc, i) => {
+                const sl = slices[i];
+                if (!sl || sl.pct_visible < 5.5) return;
+                const angle = (arc.startAngle + arc.endAngle) / 2;
+                const radius = (arc.innerRadius + arc.outerRadius) / 2;
+                const px = arc.x + Math.cos(angle) * radius;
+                const py = arc.y + Math.sin(angle) * radius;
+                ctx.fillStyle = sl.type === 'otros' ? '#334155' : '#ffffff';
+                ctx.fillText(`${Math.round(sl.pct_visible)}%`, px, py);
+            });
+            ctx.restore();
+        }
+    };
 
-                    ctx.font = '700 11px "Albert Sans", sans-serif';
-                    ctx.fillStyle = '#475569';
-                    ctx.fillText(centerLine2, x, y + 10);
-
-                    if (centerLine3) {
-                        ctx.font = '600 10px "Albert Sans", sans-serif';
-                        ctx.fillStyle = '#64748b';
-                        ctx.fillText(centerLine3, x, y + 25);
-                    }
-                    ctx.restore();
-                }
-            };
-
-            const rubroSlicePercentPlugin = {
-                id: 'rubroSlicePercent',
-                afterDatasetsDraw(chart) {
-                    if (!slices.length || totalVisible <= 0) return;
-                    const meta = chart.getDatasetMeta(0);
-                    const ctx = chart.ctx;
-                    ctx.save();
-                    ctx.textAlign = 'center';
-                    ctx.textBaseline = 'middle';
-                    ctx.font = '800 11px "Albert Sans", sans-serif';
-
-                    meta.data.forEach((arc, i) => {
-                        const sl = slices[i];
-                        if (!sl || sl.pct_visible < 5.5) return;
-                        const angle = (arc.startAngle + arc.endAngle) / 2;
-                        const radius = (arc.innerRadius + arc.outerRadius) / 2;
-                        const px = arc.x + Math.cos(angle) * radius;
-                        const py = arc.y + Math.sin(angle) * radius;
-                        ctx.fillStyle = sl.type === 'otros' ? '#334155' : '#ffffff';
-                        ctx.fillText(`${Math.round(sl.pct_visible)}%`, px, py);
-                    });
-                    ctx.restore();
-                }
-            };
-
-            chartRubro = new Chart(ctxRubro, {
-                type: 'doughnut',
-                data: {
-                    labels: slices.length ? slices.map(s => s.label) : ['Sin Datos'],
-                    datasets: [{
-                        data: slices.length ? slices.map(s => s.total) : [0],
-                        backgroundColor: slices.length ? slices.map(s => s.color) : ['#e2e8f0'],
-                        borderWidth: 2,
-                        borderColor: '#ffffff',
-                        hoverOffset: 8
-                    }]
-                },
-                options: {
-                    responsive: true,
-                    maintainAspectRatio: false,
-                    cutout: '60%',
-                    onClick: (evt, elements) => {
-                        if (!elements || elements.length === 0) return;
-                        const sl = slices[elements[0].index];
-                        if (sl) handleRubroSliceClick(sl);
-                    },
-                    plugins: {
-                        legend: { display: false },
-                        tooltip: {
-                            callbacks: {
-                                title: function (ctxItems) {
-                                    const sl = slices[ctxItems[0]?.dataIndex];
-                                    return sl ? sl.label : '';
-                                },
-                                label: function (context) {
-                                    const sl = slices[context.dataIndex];
-                                    if (!sl) return formatCurrency(context.raw);
-                                    const lines = [
-                                        `Gasto: ${formatCurrency(sl.total)} (${sl.pct_visible.toFixed(1)}% del gráfico)`
-                                    ];
-                                    if (Math.abs(sl.pct_visible - sl.pct_grand) >= 0.2) {
-                                        lines.push(`Peso sobre total general: ${sl.pct_grand.toFixed(1)}%`);
-                                    }
-                                    if (sl.es_nuevo_mes) {
-                                        lines.push(`vs ${prevLabel || 'mes ant.'}: Nuevo en este período`);
-                                    } else if (sl.variacion_pct !== null && sl.variacion_pct !== undefined) {
-                                        const arrow = sl.variacion_pct > 0 ? '▲ +' : (sl.variacion_pct < 0 ? '▼ ' : '= ');
-                                        lines.push(`vs ${prevLabel || 'mes ant.'}: ${arrow}${Number(sl.variacion_pct).toFixed(1)}%`);
-                                    }
-                                    if (sl.type === 'otros') {
-                                        lines.push(`Incluye: ${sl.top_proveedor}…`);
-                                        lines.push(`💡 Hacé clic para expandir todos los rubros`);
-                                    } else {
-                                        if (sl.comprobantes_count) {
-                                            lines.push(`Facturas: ${sl.comprobantes_count}${sl.proveedores_count ? ` · Provs: ${sl.proveedores_count}` : ''}`);
-                                        }
-                                        if (sl.top_proveedor) {
-                                            lines.push(`Principal: ${sl.top_proveedor}`);
-                                        }
-                                        if (sl.type === 'categoria') {
-                                            lines.push(`🔍 Clic para ver subcategorías de ${sl.categoria}`);
-                                        } else if (sl.type === 'drill_sub') {
-                                            lines.push(`🔍 Clic para ver proveedores en el Ranking`);
-                                        }
-                                    }
-                                    return lines;
+    chartRubro = new Chart(ctxRubro, {
+        type: 'doughnut',
+        data: {
+            labels: slices.length ? slices.map(s => s.label) : ['Sin Datos'],
+            datasets: [{
+                data: slices.length ? slices.map(s => s.total) : [0],
+                backgroundColor: slices.length ? slices.map(s => s.color) : ['#e2e8f0'],
+                borderWidth: 2,
+                borderColor: '#ffffff',
+                hoverOffset: 8
+            }]
+        },
+        options: {
+            responsive: true,
+            maintainAspectRatio: false,
+            cutout: '60%',
+            onClick: (evt, elements) => {
+                if (!elements || elements.length === 0) return;
+                const sl = slices[elements[0].index];
+                if (sl) handleRubroSliceClick(sl);
+            },
+            plugins: {
+                legend: { display: false },
+                tooltip: {
+                    callbacks: {
+                        title: function (ctxItems) {
+                            const sl = slices[ctxItems[0]?.dataIndex];
+                            return sl ? sl.label : '';
+                        },
+                        label: function (context) {
+                            const sl = slices[context.dataIndex];
+                            if (!sl) return formatCurrency(context.raw);
+                            const lines = [
+                                `Gasto: ${formatCurrency(sl.total)} (${sl.pct_visible.toFixed(1)}% del gráfico)`
+                            ];
+                            if (Math.abs(sl.pct_visible - sl.pct_grand) >= 0.2) {
+                                lines.push(`Peso sobre total general: ${sl.pct_grand.toFixed(1)}%`);
+                            }
+                            if (sl.es_nuevo_mes) {
+                                lines.push(`vs ${prevLabel || 'mes ant.'}: Nuevo en este período`);
+                            } else if (sl.variacion_pct !== null && sl.variacion_pct !== undefined) {
+                                const arrow = sl.variacion_pct > 0 ? '▲ +' : (sl.variacion_pct < 0 ? '▼ ' : '= ');
+                                lines.push(`vs ${prevLabel || 'mes ant.'}: ${arrow}${Number(sl.variacion_pct).toFixed(1)}%`);
+                            }
+                            if (sl.type === 'otros') {
+                                lines.push(`Incluye: ${sl.top_proveedor}…`);
+                                lines.push(`💡 Hacé clic para expandir todos los rubros`);
+                            } else {
+                                if (sl.comprobantes_count) {
+                                    lines.push(`Facturas: ${sl.comprobantes_count}${sl.proveedores_count ? ` · Provs: ${sl.proveedores_count}` : ''}`);
+                                }
+                                if (sl.top_proveedor) {
+                                    lines.push(`Principal: ${sl.top_proveedor}`);
+                                }
+                                if (sl.type === 'categoria') {
+                                    lines.push(`🔍 Clic para ver subcategorías de ${sl.categoria}`);
+                                } else if (sl.type === 'drill_sub') {
+                                    lines.push(`🔍 Clic para ver proveedores en el Ranking`);
                                 }
                             }
+                            return lines;
                         }
                     }
-                },
-                plugins: [rubroCenterTextPlugin, rubroSlicePercentPlugin]
-            });
-
-            renderRubroKpiBreakdown(slices, prevLabel);
-            updateExcelFilterSummary(activeItems.length, totalSelected, grandTotalAll);
-            updateRestoreViewButtonVisibility();
-        }
-
-        function handleRubroSliceClick(sl) {
-            if (!sl) return;
-            if (sl.type === 'otros') {
-                setRubroScope('all');
-                showToast('Mostrando todos los rubros activos', 'info');
-                return;
-            }
-            const catSelect = document.getElementById('dash-filter-cat');
-            if (sl.type === 'subcategoria' && sl.subcategoria) {
-                if (catSelect) {
-                    catSelect.value = sl.categoria;
-                    onDashboardCategoryChange();
-                    setTimeout(() => {
-                        const subSelect = document.getElementById('dash-filter-subcat');
-                        if (subSelect) {
-                            subSelect.value = sl.subcategoria;
-                            fetchDashboardStats();
-                        }
-                    }, 120);
-                }
-                showToast(`Filtrando por subcategoría: ${sl.categoria} > ${sl.subcategoria}`, 'info');
-            } else if (sl.categoria) {
-                if (catSelect) {
-                    catSelect.value = sl.categoria;
-                    onDashboardCategoryChange();
-                    showToast(`Filtrando ranking por rubro: ${sl.categoria}`, 'info');
-                }
-                if (sl.type === 'drill_sub') {
-                    applySingleSubToRanking(sl.categoria, sl.subcategoria);
-                    return;
-                }
-                if (sl.type === 'categoria' && sl.categoria) {
-                    enterRubroDrillDown(sl.categoria);
-                    return;
-                }
-                if (sl.type === 'subcategoria' && sl.categoria) {
-                    applySingleSubToRanking(sl.categoria, sl.subcategoria);
                 }
             }
+        },
+        plugins: [rubroCenterTextPlugin, rubroSlicePercentPlugin]
+    });
 
-            function renderRubroKpiBreakdown(slices, prevLabel) {
-                const container = document.getElementById('rubro-kpi-breakdown');
-                if (!container) return;
+    renderRubroKpiBreakdown(slices, prevLabel);
+    updateExcelFilterSummary(activeItems.length, totalSelected, grandTotalAll);
+    updateRestoreViewButtonVisibility();
+}
 
-                if (!slices || slices.length === 0) {
-                    container.innerHTML = `<div style="text-align: center; color: #64748b; padding: 2.5rem 1rem; font-size: 0.85rem; font-weight: 600;">No hay rubros seleccionados en el filtro inferior. Marcá al menos una categoría o tocá "Top 7".</div>`;
-                    container.innerHTML = `<div style="text-align: center; color: #64748b; padding: 2.5rem 1rem; font-size: 0.85rem; font-weight: 600;">No hay rubros seleccionados en el filtro inferior. Marcá al menos una categoría o tocá "Restaurar vista".</div>`;
-                    return;
-                }
+function handleRubroSliceClick(sl) {
+    if (!sl) return;
+    if (sl.type === 'otros') {
+        setRubroScope('all');
+        showToast('Mostrando todos los rubros activos', 'info');
+        return;
+    }
+    if (sl.type === 'drill_sub') {
+        applySingleSubToRanking(sl.categoria, sl.subcategoria);
+        return;
+    }
+    if (sl.type === 'categoria' && sl.categoria) {
+        enterRubroDrillDown(sl.categoria);
+        return;
+    }
+    if (sl.type === 'subcategoria' && sl.categoria) {
+        applySingleSubToRanking(sl.categoria, sl.subcategoria);
+    }
+}
 
-                container.innerHTML = slices.map((sl, idx) => {
-                    const deltaHtml = buildDeltaBadgeHtml(sl.variacion_pct, sl.es_nuevo_mes, prevLabel);
-                    const isOtros = (sl.type === 'otros');
-                    const isCat = (sl.type === 'categoria');
-                    const isDrillSub = (sl.type === 'drill_sub');
-                    const subHintPill = (isCat && sl.subcategorias_count > 0)
-                        ? `<span style="font-size: 0.68rem; font-weight: 700; color: #2563eb; background: #eff6ff; border: 1px solid #bfdbfe; padding: 0px 6px; border-radius: 999px; white-space: nowrap;" title="Clic para abrir drill-down de subcategorías">${sl.subcategorias_count} sub ▸</span>`
-                        : (isCat ? `<span style="font-size: 0.68rem; font-weight: 700; color: #64748b; white-space: nowrap;">▸</span>` : '');
+function renderRubroKpiBreakdown(slices, prevLabel) {
+    const container = document.getElementById('rubro-kpi-breakdown');
+    if (!container) return;
 
-                    const metaLeft = isOtros
-                        ? `<i class="fa-solid fa-up-right-and-down-left-from-center"></i> Clic para ver los ${sl.otros_count} rubros agrupados`
-                        : `${sl.comprobantes_count || 0} comp.${sl.proveedores_count ? ` · ${sl.proveedores_count} prov.` : ''}`;
+    if (!slices || slices.length === 0) {
+        container.innerHTML = `<div style="text-align: center; color: #64748b; padding: 2.5rem 1rem; font-size: 0.85rem; font-weight: 600;">No hay rubros seleccionados en el filtro inferior. Marcá al menos una categoría o tocá "Restaurar vista".</div>`;
+        return;
+    }
+
+    container.innerHTML = slices.map((sl, idx) => {
+        const deltaHtml = buildDeltaBadgeHtml(sl.variacion_pct, sl.es_nuevo_mes, prevLabel);
+        const isOtros = (sl.type === 'otros');
+        const isCat = (sl.type === 'categoria');
+        const isDrillSub = (sl.type === 'drill_sub');
+        const subHintPill = (isCat && sl.subcategorias_count > 0)
+            ? `<span style="font-size: 0.68rem; font-weight: 700; color: #2563eb; background: #eff6ff; border: 1px solid #bfdbfe; padding: 0px 6px; border-radius: 999px; white-space: nowrap;" title="Clic para abrir drill-down de subcategorías">${sl.subcategorias_count} sub ▸</span>`
+            : (isCat ? `<span style="font-size: 0.68rem; font-weight: 700; color: #64748b; white-space: nowrap;">▸</span>` : '');
+
+        const metaLeft = isOtros
+            ? `<i class="fa-solid fa-up-right-and-down-left-from-center"></i> Clic para ver los ${sl.otros_count} rubros agrupados`
             : `${sl.comprobantes_count || 0} comp.${sl.proveedores_count ? ` · ${sl.proveedores_count} prov.` : ''}${isDrillSub ? ` · ${sl.pct_grand.toFixed(1)}% del total general` : ''}`;
-                    const metaRight = isOtros
-                        ? escapeHtml(String(sl.top_proveedor || '').slice(0, 46)) + (String(sl.top_proveedor || '').length > 46 ? '…' : '')
-                        : (sl.top_proveedor ? `Top: <strong>${escapeHtml(sl.top_proveedor)}</strong>` : '');
+        const metaRight = isOtros
+            ? escapeHtml(String(sl.top_proveedor || '').slice(0, 46)) + (String(sl.top_proveedor || '').length > 46 ? '…' : '')
+            : (sl.top_proveedor ? `Top: <strong>${escapeHtml(sl.top_proveedor)}</strong>` : '');
 
-                    return `
-            <div class="rubro-kpi-row ${isOtros ? 'is-otros' : ''}" data-slice-idx="${idx}">
+        return `
             <div class="rubro-kpi-row ${isOtros ? 'is-otros' : ''}" data-slice-idx="${idx}" title="${isCat ? 'Clic para hacer drill-down en las subcategorías de ' + escapeHtml(sl.categoria) : (isDrillSub ? 'Clic para filtrar proveedores en el Ranking' : '')}">
                 <div class="rubro-kpi-row-top">
                     <div class="rubro-kpi-name" title="${escapeHtml(sl.label)}">
@@ -4079,131 +4040,128 @@ function renderRubroChartFromState() {
                 </div>
             </div>
         `;
-                }).join('');
+    }).join('');
 
-                container.querySelectorAll('.rubro-kpi-row').forEach(rowEl => {
-                    rowEl.addEventListener('click', () => {
-                        const i = parseInt(rowEl.getAttribute('data-slice-idx'), 10);
-                        if (!isNaN(i) && slices[i]) {
-                            handleRubroSliceClick(slices[i]);
-                        }
-                    });
-                });
+    container.querySelectorAll('.rubro-kpi-row').forEach(rowEl => {
+        rowEl.addEventListener('click', () => {
+            const i = parseInt(rowEl.getAttribute('data-slice-idx'), 10);
+            if (!isNaN(i) && slices[i]) {
+                handleRubroSliceClick(slices[i]);
             }
+        });
+    });
+}
 
-            // ======================================================
-            // FILTRO JERÁRQUICO ESTILO EXCEL (CATEGORÍA / CAT + SUB)
-            // ======================================================
+// ======================================================
+// FILTRO JERÁRQUICO ESTILO EXCEL (CATEGORÍA / CAT + SUB)
+// ======================================================
 
-            function updateExcelFilterSummary(activeCount, totalSelected, grandTotal) {
-                const el = document.getElementById('excel-filter-summary');
-                if (!el) return;
-                const drillRubro = getActiveDrillRubro();
-                if (drillRubro) {
-                    const keys = getCatLeafKeys(drillRubro);
-                    const onCount = keys.filter(k => excelSelectedSubKeys.has(k)).length;
-                    const pct = drillRubro.total > 0 ? Math.min(100, (totalSelected / drillRubro.total) * 100) : 0;
-                    el.textContent = `Drill ${drillRubro.nombre}: ${onCount} de ${keys.length} subcategorías · ${formatCurrency(totalSelected)} (${pct.toFixed(1)}%)`;
-                    return;
-                }
-                const rubros = getNormalizedRubrosDetalle(dashboardRawData);
-                const totalCats = rubros.length;
-                const checkedCats = rubros.filter(r => getCatLeafKeys(r).some(k => excelSelectedSubKeys.has(k))).length;
-                const pct = grandTotal > 0 ? Math.min(100, (totalSelected / grandTotal) * 100) : 0;
-                el.textContent = `${checkedCats} de ${totalCats} categorías · ${formatCurrency(totalSelected)} (${pct.toFixed(1)}%)`;
-            }
+function updateExcelFilterSummary(activeCount, totalSelected, grandTotal) {
+    const el = document.getElementById('excel-filter-summary');
+    if (!el) return;
+    const drillRubro = getActiveDrillRubro();
+    if (drillRubro) {
+        const keys = getCatLeafKeys(drillRubro);
+        const onCount = keys.filter(k => excelSelectedSubKeys.has(k)).length;
+        const pct = drillRubro.total > 0 ? Math.min(100, (totalSelected / drillRubro.total) * 100) : 0;
+        el.textContent = `Drill ${drillRubro.nombre}: ${onCount} de ${keys.length} subcategorías · ${formatCurrency(totalSelected)} (${pct.toFixed(1)}%)`;
+        return;
+    }
+    const rubros = getNormalizedRubrosDetalle(dashboardRawData);
+    const totalCats = rubros.length;
+    const checkedCats = rubros.filter(r => getCatLeafKeys(r).some(k => excelSelectedSubKeys.has(k))).length;
+    const pct = grandTotal > 0 ? Math.min(100, (totalSelected / grandTotal) * 100) : 0;
+    el.textContent = `${checkedCats} de ${totalCats} categorías · ${formatCurrency(totalSelected)} (${pct.toFixed(1)}%)`;
+}
 
-            function setExcelFilterMode(mode) {
-                excelFilterMode = (mode === 'catsub') ? 'catsub' : 'cat';
-                const bCat = document.getElementById('btn-excel-lvl-cat');
-                const bSub = document.getElementById('btn-excel-lvl-catsub');
-                if (bCat) bCat.classList.toggle('active', excelFilterMode === 'cat');
-                if (bSub) bSub.classList.toggle('active', excelFilterMode === 'catsub');
+function setExcelFilterMode(mode) {
+    excelFilterMode = (mode === 'catsub') ? 'catsub' : 'cat';
+    const bCat = document.getElementById('btn-excel-lvl-cat');
+    const bSub = document.getElementById('btn-excel-lvl-catsub');
+    if (bCat) bCat.classList.toggle('active', excelFilterMode === 'cat');
+    if (bSub) bSub.classList.toggle('active', excelFilterMode === 'catsub');
 
-                if (excelFilterMode === 'catsub') {
-                    // Expandir automáticamente las Top 5 categorías para mostrar subcategorías de inmediato
-                    const rubros = getNormalizedRubrosDetalle(dashboardRawData);
-                    rubros.slice(0, 5).forEach(r => excelExpandedCats.add(r.nombre));
-                }
-                renderExcelRubroFilter();
-            }
+    if (excelFilterMode === 'catsub') {
+        // Expandir automáticamente las Top 5 categorías para mostrar subcategorías de inmediato
+        const rubros = getNormalizedRubrosDetalle(dashboardRawData);
+        rubros.slice(0, 5).forEach(r => excelExpandedCats.add(r.nombre));
+    }
+    renderExcelRubroFilter();
+}
 
-            function toggleExcelFilterPanel() {
-                excelFilterCollapsed = !excelFilterCollapsed;
-                const body = document.getElementById('excel-filter-collapsible');
-                const btn = document.getElementById('btn-excel-toggle-collapse');
-                if (body) body.style.display = excelFilterCollapsed ? 'none' : 'block';
-                if (btn) {
-                    btn.innerHTML = excelFilterCollapsed
-                        ? `<i class="fa-solid fa-chevron-down"></i> Mostrar`
-                        : `<i class="fa-solid fa-chevron-up"></i> Ocultar`;
-                }
-            }
+function toggleExcelFilterPanel() {
+    excelFilterCollapsed = !excelFilterCollapsed;
+    const body = document.getElementById('excel-filter-collapsible');
+    const btn = document.getElementById('btn-excel-toggle-collapse');
+    if (body) body.style.display = excelFilterCollapsed ? 'none' : 'block';
+    if (btn) {
+        btn.innerHTML = excelFilterCollapsed
+            ? `<i class="fa-solid fa-chevron-down"></i> Mostrar`
+            : `<i class="fa-solid fa-chevron-up"></i> Ocultar`;
+    }
+}
 
-            function renderExcelRubroFilter() {
-                const container = document.getElementById('excel-filter-tree');
-                if (!container || !dashboardRawData) return;
+function renderExcelRubroFilter() {
+    const container = document.getElementById('excel-filter-tree');
+    if (!container || !dashboardRawData) return;
 
-                const rubros = getNormalizedRubrosDetalle(dashboardRawData);
-                const drillRubro = getActiveDrillRubro();
-                const search = normalizeSearchText(document.getElementById('excel-filter-search')?.value || '');
-                const sortMode = document.getElementById('excel-filter-sort')?.value || 'amount_desc';
-                const prevLabel = dashboardRawData?.rubros_insights?.prev_mes_label || '';
+    const rubros = getNormalizedRubrosDetalle(dashboardRawData);
+    const drillRubro = getActiveDrillRubro();
+    const search = normalizeSearchText(document.getElementById('excel-filter-search')?.value || '');
+    const sortMode = document.getElementById('excel-filter-sort')?.value || 'amount_desc';
+    const prevLabel = dashboardRawData?.rubros_insights?.prev_mes_label || '';
 
-                let list = rubros.map(r => {
-                    const sourceRubros = drillRubro ? [drillRubro] : rubros;
-                    let list = sourceRubros.map(r => {
-                        const subs = Array.isArray(r.subcategorias) && r.subcategorias.length > 0
-                            ? r.subcategorias
-                            : [{ nombre: 'Sin Subcategoría', total: r.total, porcentaje: r.porcentaje, variacion_pct: r.variacion_pct }];
-                        return { ...r, _subs: subs };
-                    });
+    const sourceRubros = drillRubro ? [drillRubro] : rubros;
+    let list = sourceRubros.map(r => {
+        const subs = Array.isArray(r.subcategorias) && r.subcategorias.length > 0
+            ? r.subcategorias
+            : [{ nombre: 'Sin Subcategoría', total: r.total, porcentaje: r.porcentaje, variacion_pct: r.variacion_pct }];
+        return { ...r, _subs: subs };
+    });
 
-                    if (search) {
-                        list = list.filter(r => {
-                            if (normalizeSearchText(r.nombre).includes(search)) return true;
-                            return r._subs.some(s => normalizeSearchText(s.nombre).includes(search));
-                        });
-                    }
+    if (search) {
+        list = list.filter(r => {
+            if (normalizeSearchText(r.nombre).includes(search)) return true;
+            return r._subs.some(s => normalizeSearchText(s.nombre).includes(search));
+        });
+    }
 
-                    if (sortMode === 'alpha_asc') {
-                        list.sort((a, b) => a.nombre.localeCompare(b.nombre, 'es'));
-                    } else if (sortMode === 'delta_desc') {
-                        list.sort((a, b) => {
-                            const va = (a.variacion_pct === null || a.variacion_pct === undefined) ? -9999 : Number(a.variacion_pct);
-                            const vb = (b.variacion_pct === null || b.variacion_pct === undefined) ? -9999 : Number(b.variacion_pct);
-                            return (vb - va) || (b.total - a.total);
-                        });
-                    } else {
-                        list.sort((a, b) => b.total - a.total);
-                    }
+    if (sortMode === 'alpha_asc') {
+        list.sort((a, b) => a.nombre.localeCompare(b.nombre, 'es'));
+    } else if (sortMode === 'delta_desc') {
+        list.sort((a, b) => {
+            const va = (a.variacion_pct === null || a.variacion_pct === undefined) ? -9999 : Number(a.variacion_pct);
+            const vb = (b.variacion_pct === null || b.variacion_pct === undefined) ? -9999 : Number(b.variacion_pct);
+            return (vb - va) || (b.total - a.total);
+        });
+    } else {
+        list.sort((a, b) => b.total - a.total);
+    }
 
-                    if (list.length === 0) {
-                        container.innerHTML = `<div style="text-align: center; color: #64748b; padding: 1.2rem; font-size: 0.8rem; font-weight: 600;">No hay categorías ni subcategorías coincidentes con "${escapeHtml(search)}".</div>`;
-                        return;
-                    }
+    if (list.length === 0) {
+        container.innerHTML = `<div style="text-align: center; color: #64748b; padding: 1.2rem; font-size: 0.8rem; font-weight: 600;">No hay categorías ni subcategorías coincidentes con "${escapeHtml(search)}".</div>`;
+        return;
+    }
 
-                    const isTreeMode = (excelFilterMode === 'catsub');
-                    const isTreeMode = Boolean(drillRubro) || (excelFilterMode === 'catsub');
-                    const htmlNodes = list.map((r, idx) => {
-                        const leafKeys = r._subs.map(s => `${r.nombre}||${s.nombre}`);
-                        const checkedCount = leafKeys.filter(k => excelSelectedSubKeys.has(k)).length;
-                        const allChecked = checkedCount === leafKeys.length && leafKeys.length > 0;
-                        const noneChecked = checkedCount === 0;
-                        const isIndeterminate = !allChecked && !noneChecked;
+    const isTreeMode = Boolean(drillRubro) || (excelFilterMode === 'catsub');
+    const htmlNodes = list.map((r, idx) => {
+        const leafKeys = r._subs.map(s => `${r.nombre}||${s.nombre}`);
+        const checkedCount = leafKeys.filter(k => excelSelectedSubKeys.has(k)).length;
+        const allChecked = checkedCount === leafKeys.length && leafKeys.length > 0;
+        const noneChecked = checkedCount === 0;
+        const isIndeterminate = !allChecked && !noneChecked;
 
-                        const hasMultipleOrRealSubs = r._subs.some(s => s.nombre !== 'Sin Subcategoría');
-                        const isExpanded = (isTreeMode && hasMultipleOrRealSubs && (excelExpandedCats.has(r.nombre) || Boolean(search)));
-                        const isExpanded = Boolean(drillRubro) || (isTreeMode && hasMultipleOrRealSubs && (excelExpandedCats.has(r.nombre) || Boolean(search)));
-                        const deltaHtml = buildDeltaBadgeHtml(r.variacion_pct, r.es_nuevo_mes, prevLabel);
+        const hasMultipleOrRealSubs = r._subs.some(s => s.nombre !== 'Sin Subcategoría');
+        const isExpanded = Boolean(drillRubro) || (isTreeMode && hasMultipleOrRealSubs && (excelExpandedCats.has(r.nombre) || Boolean(search)));
+        const deltaHtml = buildDeltaBadgeHtml(r.variacion_pct, r.es_nuevo_mes, prevLabel);
 
-                        const subsHtml = isExpanded ? `
+        const subsHtml = isExpanded ? `
             <div class="excel-sub-list">
                 ${r._subs.map(s => {
-                            const sk = `${r.nombre}||${s.nombre}`;
-                            const sChecked = excelSelectedSubKeys.has(sk);
-                            const subMatch = search && normalizeSearchText(s.nombre).includes(search);
-                            return `
+            const sk = `${r.nombre}||${s.nombre}`;
+            const sChecked = excelSelectedSubKeys.has(sk);
+            const subMatch = search && normalizeSearchText(s.nombre).includes(search);
+            return `
                         <label class="excel-sub-row" style="${subMatch ? 'background: #fef9c3; border-radius: 4px; padding: 1px 4px;' : ''}">
                             <span style="display: inline-flex; align-items: center; gap: 6px; min-width: 0;">
                                 <input type="checkbox" data-excel-sub="${escapeHtml(sk)}" ${sChecked ? 'checked' : ''}>
@@ -4212,11 +4170,11 @@ function renderRubroChartFromState() {
                             <span style="font-size: 0.72rem; font-weight: 700; color: #475569; white-space: nowrap;">${formatCurrencyCompact(s.total)}</span>
                         </label>
                     `;
-                        }).join('')}
+        }).join('')}
             </div>
         ` : '';
 
-                        return `
+        return `
             <div class="excel-cat-node ${noneChecked ? 'is-unchecked' : 'is-checked'}">
                 <div class="excel-cat-row">
                     ${(isTreeMode && hasMultipleOrRealSubs) ? `
@@ -4236,91 +4194,88 @@ function renderRubroChartFromState() {
                 ${subsHtml}
             </div>
         `;
-                    }).join('');
+    }).join('');
 
-                    container.innerHTML = `<div class="excel-cat-grid ${isTreeMode ? 'tree-mode' : ''}">${htmlNodes}</div>`;
+    container.innerHTML = `<div class="excel-cat-grid ${isTreeMode ? 'tree-mode' : ''}">${htmlNodes}</div>`;
 
-                    // Aplicar estado tri-estado real (indeterminate) y eventos limpios
-                    container.querySelectorAll('input[data-excel-cat]').forEach(cb => {
-                        if (cb.getAttribute('data-indeterminate') === '1') {
-                            cb.indeterminate = true;
-                        }
-                        cb.addEventListener('change', () => {
-                            toggleExcelCat(cb.getAttribute('data-excel-cat'), cb.checked);
-                        });
-                    });
+    // Aplicar estado tri-estado real (indeterminate) y eventos limpios
+    container.querySelectorAll('input[data-excel-cat]').forEach(cb => {
+        if (cb.getAttribute('data-indeterminate') === '1') {
+            cb.indeterminate = true;
+        }
+        cb.addEventListener('change', () => {
+            toggleExcelCat(cb.getAttribute('data-excel-cat'), cb.checked);
+        });
+    });
 
-                    container.querySelectorAll('[data-excel-cat-label]').forEach(lbl => {
-                        lbl.addEventListener('click', () => {
-                            const catNom = lbl.getAttribute('data-excel-cat-label');
-                            const r = rubros.find(x => x.nombre === catNom);
-                            if (!r) return;
-                            const keys = getCatLeafKeys(r);
-                            const allOn = keys.every(k => excelSelectedSubKeys.has(k));
-                            toggleExcelCat(catNom, !allOn);
-                        });
-                    });
+    container.querySelectorAll('[data-excel-cat-label]').forEach(lbl => {
+        lbl.addEventListener('click', () => {
+            const catNom = lbl.getAttribute('data-excel-cat-label');
+            const r = rubros.find(x => x.nombre === catNom);
+            if (!r) return;
+            const keys = getCatLeafKeys(r);
+            const allOn = keys.every(k => excelSelectedSubKeys.has(k));
+            toggleExcelCat(catNom, !allOn);
+        });
+    });
 
-                    container.querySelectorAll('input[data-excel-sub]').forEach(cb => {
-                        cb.addEventListener('change', () => {
-                            toggleExcelSub(cb.getAttribute('data-excel-sub'), cb.checked);
-                        });
-                    });
+    container.querySelectorAll('input[data-excel-sub]').forEach(cb => {
+        cb.addEventListener('change', () => {
+            toggleExcelSub(cb.getAttribute('data-excel-sub'), cb.checked);
+        });
+    });
 
-                    container.querySelectorAll('button[data-excel-expand]').forEach(btn => {
-                        btn.addEventListener('click', () => {
-                            const catNom = btn.getAttribute('data-excel-expand');
-                            if (excelExpandedCats.has(catNom)) excelExpandedCats.delete(catNom);
-                            else excelExpandedCats.add(catNom);
-                            renderExcelRubroFilter();
-                        });
-                    });
-                }
+    container.querySelectorAll('button[data-excel-expand]').forEach(btn => {
+        btn.addEventListener('click', () => {
+            const catNom = btn.getAttribute('data-excel-expand');
+            if (excelExpandedCats.has(catNom)) excelExpandedCats.delete(catNom);
+            else excelExpandedCats.add(catNom);
+            renderExcelRubroFilter();
+        });
+    });
+}
 
 function toggleExcelCat(catName, checked) {
-                        const rubros = getNormalizedRubrosDetalle(dashboardRawData);
-                        const r = rubros.find(x => x.nombre === catName);
-                        if (!r) return;
-                        getCatLeafKeys(r).forEach(k => {
-                            if (checked) excelSelectedSubKeys.add(k);
-                            else excelSelectedSubKeys.delete(k);
-                        });
-                        renderRubroChartFromState();
-                        renderExcelRubroFilter();
-                    }
+    const rubros = getNormalizedRubrosDetalle(dashboardRawData);
+    const r = rubros.find(x => x.nombre === catName);
+    if (!r) return;
+    getCatLeafKeys(r).forEach(k => {
+        if (checked) excelSelectedSubKeys.add(k);
+        else excelSelectedSubKeys.delete(k);
+    });
+    renderRubroChartFromState();
+    renderExcelRubroFilter();
+}
 
 function toggleExcelSub(subKey, checked) {
-                        if (checked) excelSelectedSubKeys.add(subKey);
-                        else excelSelectedSubKeys.delete(subKey);
-                        renderRubroChartFromState();
-                        renderExcelRubroFilter();
-                    }
+    if (checked) excelSelectedSubKeys.add(subKey);
+    else excelSelectedSubKeys.delete(subKey);
+    renderRubroChartFromState();
+    renderExcelRubroFilter();
+}
 
 function excelSelectAll() {
-                        const rubros = getNormalizedRubrosDetalle(dashboardRawData);
-                        rubros.forEach(r => getCatLeafKeys(r).forEach(k => excelSelectedSubKeys.add(k)));
-                        const drillRubro = getActiveDrillRubro();
-                        if (drillRubro) {
-                            getCatLeafKeys(drillRubro).forEach(k => excelSelectedSubKeys.add(k));
-                        } else {
-                            const rubros = getNormalizedRubrosDetalle(dashboardRawData);
-                            rubros.forEach(r => getCatLeafKeys(r).forEach(k => excelSelectedSubKeys.add(k)));
-                        }
-                        renderRubroChartFromState();
-                        renderExcelRubroFilter();
-                    }
+    const drillRubro = getActiveDrillRubro();
+    if (drillRubro) {
+        getCatLeafKeys(drillRubro).forEach(k => excelSelectedSubKeys.add(k));
+    } else {
+        const rubros = getNormalizedRubrosDetalle(dashboardRawData);
+        rubros.forEach(r => getCatLeafKeys(r).forEach(k => excelSelectedSubKeys.add(k)));
+    }
+    renderRubroChartFromState();
+    renderExcelRubroFilter();
+}
 
 function excelClearAll() {
-                        excelSelectedSubKeys.clear();
-                        const drillRubro = getActiveDrillRubro();
-                        if (drillRubro) {
-                            getCatLeafKeys(drillRubro).forEach(k => excelSelectedSubKeys.delete(k));
-                        } else {
-                            excelSelectedSubKeys.clear();
-                        }
-                        renderRubroChartFromState();
-                        renderExcelRubroFilter();
-                    }
+    const drillRubro = getActiveDrillRubro();
+    if (drillRubro) {
+        getCatLeafKeys(drillRubro).forEach(k => excelSelectedSubKeys.delete(k));
+    } else {
+        excelSelectedSubKeys.clear();
+    }
+    renderRubroChartFromState();
+    renderExcelRubroFilter();
+}
 
 function excelSelectTopN(n = 7) {
                         dashboardRubroDrillCat = null;
