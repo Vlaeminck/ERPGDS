@@ -105,6 +105,7 @@ ERPGDS/
 ├── db_manager.py              # Administrador de SQLite (Esquema de 16 tablas, conexión WAL y migraciones)
 ├── fiscal_engine.py           # Motor impositivo argentino (Parser ARCA, IVA 0%-27%, NC -1, OCR, Reglas CUIT, DDJJ Excel)
 ├── supplier_autocat.py        # Motor de Auto Categoría de proveedores (Gemini 4 Hydrogen + Google Search ARCA/AFIP CLAE)
+├── category_normalizer.py     # Filtro Normalizador Híbrido (4 capas) y consolidador de categorías/subcategorías redundantes + depuración Firestore
 ├── firebase_sync.py           # Motor de sincronización bidireccional en tiempo real con Firestore
 ├── processor.py               # Motor OCR, parsing de facturas, OCR Gemini y organización
 ├── arca_bot.py                # Bot Selenium para automatización del portal ARCA (AFIP)
@@ -185,6 +186,8 @@ La base de datos contiene **16 tablas relacionales**:
 - `GET /api/categorias`: Retorna el árbol (`tree`) y lista plana (`flat`) de categorías y subcategorías.
 - `POST /api/categorias`: Crea una categoría principal o subcategoría y sincroniza con Firestore.
 - `DELETE /api/categorias/<id>`: Elimina una categoría/subcategoría en SQLite y en Firestore.
+- `GET /api/categorias/consolidar/preview`: Vista previa (solo lectura) de categorías y subcategorías redundantes detectadas y proveedores a reasignar.
+- `POST /api/categorias/consolidar/aplicar`: Consolida rubros redundantes en SQLite (`proveedores`, `pagos_no_registrados`, `categorias_gastos`), elimina documentos obsoletos en Firestore y ejecuta `sync_cycle()`.
 
 ### 🏢 Proveedores & Nombres de Fantasía (Alias) & Auto Categoría IA
 - `GET /api/suppliers`: Lista única de proveedores y metadatos (incluyendo ficha `arca_info` guardada en `detalles`).
@@ -196,7 +199,7 @@ La base de datos contiene **16 tablas relacionales**:
 - `POST /api/proveedores/auto_categoria/aplicar`: Crea automáticamente categorías/subcategorías nuevas aprobadas en `categorias_gastos`, persiste los rubros y la ficha ARCA en `proveedores.detalles` y sincroniza con Firestore.
 
 ### 📊 Dashboard & Métricas Cloud
-- `GET /api/dashboard/stats?mes=YYYY-MM`: Retorna métricas de compras (excluyendo NC en estado `Descartada`), evolución mensual, distribución por métodos de pago (con soporte de pagos múltiples y `Nota de Crédito`), conteo de `notas_credito`, top proveedores, mapa de calor y desglose por rubro para Stakeholders.
+- `GET /api/dashboard/stats?mes=YYYY-MM`: Retorna métricas de compras (excluyendo NC en estado `Descartada`), evolución mensual, distribución por métodos de pago (con soporte de pagos múltiples y `Nota de Crédito`), conteo de `notas_credito`, top proveedores, **top categorías** (`top_categorias`), mapa de calor y desglose ejecutivo por rubro (`rubros_detalle`, `subrubros_detalle` ordenados por importe con comparativa vs. mes anterior, proveedor #1 y `rubros_insights` de concentración/desvíos) para Stakeholders.
 - `GET /api/dashboard/empresa?mes=YYYY-MM`: Resumen financiero integral (ingresos, egresos, rentabilidad neta, cubiertos).
 - `GET /api/meses_disponibles`: Lista los meses con actividad registrada en el sistema.
 

@@ -25,6 +25,7 @@ let chartEvolucion = null;
 let chartCategoria = null;
 let chartMetodo = null;
 let chartTop = null;
+let chartTopCategorias = null;
 let chartRubro = null;
 let chartDesgloseMetodos = null;
 let chartDesgloseCategorias = null;
@@ -119,6 +120,17 @@ function formatCurrency(num) {
     if (isPrivacyMode()) return '$ ***.***';
     if (num === null || num === undefined || isNaN(num)) return '$ 0';
     return '$ ' + Math.round(Number(num)).toLocaleString('es-AR');
+}
+
+function formatCurrencyCompact(num) {
+    if (isPrivacyMode()) return '$ ***';
+    if (num === null || num === undefined || isNaN(num)) return '$ 0';
+    const val = Number(num);
+    const sign = val < 0 ? '-' : '';
+    const abs = Math.abs(val);
+    if (abs >= 1000000) return `${sign}$ ${(abs / 1000000).toFixed(1)}M`;
+    if (abs >= 1000) return `${sign}$ ${Math.round(abs / 1000)}k`;
+    return `${sign}$ ${Math.round(abs)}`;
 }
 
 
@@ -2622,6 +2634,37 @@ function renderCuentasPagarTable() {
 let dashboardRawData = null;
 let currentRankingList = [];
 let dashboardRubroViewMode = 'categoria'; // 'categoria' | 'subcategoria'
+let dashboardRubroScope = 'top7_otros';   // 'top7_otros' | 'top7' | 'top12' | 'all'
+let excelFilterMode = 'cat';              // 'cat' | 'catsub'
+let excelFilterCollapsed = false;
+let excelSelectedSubKeys = new Set();     // keys: "Categoria||Subcategoria"
+let excelExpandedCats = new Set();
+let excelLastDataSignature = '';
+let rankingExcelFilter = null;            // null | { subKeys: Set, catNames: Set, summary: string }
+
+const RUBRO_CURATED_PALETTE = [
+    '#2563eb', // Azul intenso
+    '#e11d48', // Carmesí
+    '#059669', // Esmeralda
+    '#d97706', // Ámbar
+    '#7c3aed', // Violeta
+    '#0891b2', // Cian
+    '#ea580c', // Naranja
+    '#4f46e5', // Índigo
+    '#16a34a', // Verde
+    '#db2777', // Magenta
+    '#0284c7', // Celeste fuerte
+    '#ca8a04', // Mostaza
+    '#9333ea', // Púrpura
+    '#0d9488', // Teal
+    '#dc2626', // Rojo
+    '#65a30d', // Lima oscuro
+    '#6366f1', // Lavanda fuerte
+    '#be123c', // Borgoña
+    '#1d4ed8', // Azul marino
+    '#475569'  // Pizarra
+];
+const RUBRO_OTROS_COLOR = '#cbd5e1';
 
 function populateDashboardFilterCategories() {
     const catSelect = document.getElementById('dash-filter-cat');
@@ -2687,8 +2730,22 @@ function resetDashboardFilters() {
     if (metodoSelect) metodoSelect.value = 'all';
     if (estadoSelect) estadoSelect.value = 'all';
     if (searchInput) searchInput.value = '';
+    rankingExcelFilter = null;
+    excelLastDataSignature = '';
+    dashboardRubroScope = 'top7_otros';
 
     fetchDashboardStats();
+}
+
+function setRubroScope(scope) {
+    dashboardRubroScope = scope || 'top7_otros';
+    ['top7_otros', 'top7', 'top12', 'all'].forEach(s => {
+        const el = document.getElementById(`btn-scope-${s}`);
+        if (el) el.classList.toggle('active', s === dashboardRubroScope);
+    });
+    if (dashboardRawData) {
+        renderRubroChartFromState();
+    }
 }
 
 function setRubroViewMode(mode) {
@@ -2708,7 +2765,7 @@ function setRubroViewMode(mode) {
             btnSub.style.color = '#475569';
             btnSub.style.border = '1px solid #cbd5e1';
         }
-        if (titleEl) titleEl.textContent = 'Gastos por Rubro Principal';
+        if (titleEl) titleEl.textContent = 'Gastos por Rubro / Categoría de Proveedor';
     } else {
         if (btnSub) {
             btnSub.style.background = 'var(--primary-accent)';
@@ -2720,11 +2777,11 @@ function setRubroViewMode(mode) {
             btnCat.style.color = '#475569';
             btnCat.style.border = '1px solid #cbd5e1';
         }
-        if (titleEl) titleEl.textContent = 'Gastos por Subcategoría';
+        if (titleEl) titleEl.textContent = 'Gastos por Subcategoría de Proveedor';
     }
 
     if (dashboardRawData) {
-        renderRubroChart(dashboardRawData);
+        renderRubroChartFromState();
     }
 }
 
@@ -2972,7 +3029,7 @@ function renderDashboardCharts(data) {
                 scales: {
                     x: {
                         ticks: {
-                            callback: val => '$ ' + (val >= 1000000 ? (val/1000000).toFixed(1) + 'M' : (val >= 1000 ? (val/1000).toFixed(0) + 'k' : val))
+                            callback: val => formatCurrencyCompact(val)
                         },
                         grid: { color: 'rgba(226, 232, 240, 0.6)' }
                     },
@@ -2982,93 +3039,962 @@ function renderDashboardCharts(data) {
         });
     }
 
-    // 5. Gráfico por Rubro / Subcategoría
+    // 4B. Gráfico Top Categorías (lado a lado con Top Proveedores)
+    renderTopCategoriasChart(data);
+
+    // 5. Gráfico Ejecutivo por Rubro / Subcategoría + Filtro Estilo Excel
     renderRubroChart(data);
 }
 
-function renderRubroChart(data) {
-    const ctxRubro = document.getElementById('chart-rubro');
-    if (!ctxRubro || typeof Chart === 'undefined') return;
-    if (chartRubro) chartRubro.destroy();
+function buildDeltaBadgeHtml(varPct, esNuevo, prevLabel) {
+    if (esNuevo) {
+        return `<span class="delta-pill delta-pill-new" title="Sin gasto en ${escapeHtml(prevLabel || 'mes anterior')}"><i class="fa-solid fa-sparkles"></i> Nuevo</span>`;
+    }
+    if (varPct === null || varPct === undefined || isNaN(varPct)) return '';
+    const v = Number(varPct);
+    const prevTxt = prevLabel ? ` vs ${prevLabel}` : ' vs mes ant.';
+    if (v >= 15) {
+        return `<span class="delta-pill delta-pill-up-high" title="Suba fuerte${escapeHtml(prevTxt)}">▲ +${v.toFixed(1)}%</span>`;
+    }
+    if (v > 0.5) {
+        return `<span class="delta-pill delta-pill-up" title="Suba${escapeHtml(prevTxt)}">▲ +${v.toFixed(1)}%</span>`;
+    }
+    if (v <= -0.5) {
+        return `<span class="delta-pill delta-pill-down" title="Baja${escapeHtml(prevTxt)}">▼ ${v.toFixed(1)}%</span>`;
+    }
+    return `<span class="delta-pill delta-pill-flat" title="Estable${escapeHtml(prevTxt)}">= 0%</span>`;
+}
 
-    const isSub = (dashboardRubroViewMode === 'subcategoria');
-    const rubroObj = isSub ? (data.gastos_subrubro || {}) : (data.gastos_rubro || {});
-    const rubroLabels = Object.keys(rubroObj);
-    const rubroValues = Object.values(rubroObj);
+function renderTopCategoriasChart(data) {
+    const ctxTopCat = document.getElementById('chart-top-categorias');
+    if (!ctxTopCat || typeof Chart === 'undefined') return;
+    if (chartTopCategorias) chartTopCategorias.destroy();
 
-    const palette = [
-        '#e11d48', '#059669', '#2563eb', '#d97706',
-        '#7c3aed', '#0891b2', '#ea580c', '#4b5563',
-        '#84cc16', '#ec4899', '#6366f1', '#14b8a6',
-        '#f59e0b', '#10b981', '#3b82f6', '#8b5cf6'
-    ];
+    const tcObj = data.top_categorias || {};
+    let items = Array.isArray(tcObj.items) ? tcObj.items : [];
+    const mode = tcObj.mode || 'categoria';
+    const filtroCat = tcObj.filtro_categoria || '';
+    const prevLabel = data.rubros_insights?.prev_mes_label || '';
 
-    chartRubro = new Chart(ctxRubro, {
-        type: 'doughnut',
+    // Fallback por si el backend antiguo solo devolvió gastos_rubro
+    if (items.length === 0 && data.gastos_rubro) {
+        items = Object.entries(data.gastos_rubro)
+            .map(([nombre, total]) => ({ nombre, label: nombre, total: Number(total || 0), porcentaje: 0 }))
+            .filter(x => x.total > 0)
+            .sort((a, b) => b.total - a.total)
+            .slice(0, 10);
+    }
+
+    const titleEl = document.getElementById('title-top-categorias');
+    const subEl = document.getElementById('sub-top-categorias');
+    if (titleEl) {
+        titleEl.textContent = (mode === 'subcategoria' && filtroCat)
+            ? `Top Subcategorías (${filtroCat})`
+            : 'Top Categorías';
+    }
+    if (subEl) {
+        const sumPct = items.reduce((acc, it) => acc + Number(it.porcentaje || 0), 0);
+        subEl.textContent = (mode === 'subcategoria' && filtroCat)
+            ? `Desglose interno por subrubro en ${filtroCat}`
+            : (items.length > 0 ? `Top ${items.length} rubros · ${Math.min(100, sumPct).toFixed(1)}% del gasto` : 'Sin gastos registrados');
+    }
+
+    const labels = items.map(it => {
+        const n = it.nombre || it.label || '';
+        return n.length > 24 ? n.slice(0, 22) + '…' : n;
+    });
+    const values = items.map(it => it.total);
+
+    chartTopCategorias = new Chart(ctxTopCat, {
+        type: 'bar',
         data: {
-            labels: rubroLabels.length ? rubroLabels : ['Sin Datos'],
+            labels: labels.length ? labels : ['Sin Categorías'],
             datasets: [{
-                data: rubroValues.length ? rubroValues : [0],
-                backgroundColor: palette.slice(0, Math.max(rubroLabels.length, 1)),
-                borderWidth: 2,
-                borderColor: '#ffffff'
+                label: 'Gasto por Categoría',
+                data: values.length ? values : [0],
+                backgroundColor: items.map((_, i) => i === 0 ? 'rgba(13, 148, 136, 0.92)' : 'rgba(13, 148, 136, 0.72)'),
+                borderColor: '#0f766e',
+                borderWidth: 1,
+                borderRadius: 6
             }]
         },
         options: {
+            indexAxis: 'y',
             responsive: true,
             maintainAspectRatio: false,
             onClick: (evt, elements) => {
-                if (elements && elements.length > 0) {
-                    const idx = elements[0].index;
-                    const clickedLabel = rubroLabels[idx];
-                    if (!clickedLabel || clickedLabel === 'Sin Datos') return;
-
-                    if (isSub && clickedLabel.includes('>')) {
-                        const parts = clickedLabel.split('>').map(s => s.trim());
-                        const parentCat = parts[0];
-                        const subCat = parts[1];
-                        const catSelect = document.getElementById('dash-filter-cat');
-                        if (catSelect) {
-                            catSelect.value = parentCat;
-                            onDashboardCategoryChange();
-                            setTimeout(() => {
-                                const subSelect = document.getElementById('dash-filter-subcat');
-                                if (subSelect) {
-                                    subSelect.value = subCat;
-                                    fetchDashboardStats();
-                                }
-                            }, 100);
-                        }
-                        showToast(`Filtrando por subcategoría: ${clickedLabel}`, 'info');
-                    } else {
-                        const catSelect = document.getElementById('dash-filter-cat');
-                        if (catSelect) {
-                            catSelect.value = clickedLabel;
-                            onDashboardCategoryChange();
-                            showToast(`Filtrando ranking por rubro: ${clickedLabel}`, 'info');
-                        }
+                if (!elements || elements.length === 0) return;
+                const idx = elements[0].index;
+                const clicked = items[idx];
+                if (!clicked) return;
+                if (mode === 'subcategoria' && filtroCat) {
+                    const subSelect = document.getElementById('dash-filter-subcat');
+                    if (subSelect && clicked.nombre && clicked.nombre !== 'Sin Subcategoría') {
+                        subSelect.value = clicked.nombre;
+                        fetchDashboardStats();
+                        showToast(`Filtrando por subcategoría: ${filtroCat} > ${clicked.nombre}`, 'info');
+                    }
+                } else {
+                    const catSelect = document.getElementById('dash-filter-cat');
+                    if (catSelect) {
+                        catSelect.value = clicked.nombre;
+                        onDashboardCategoryChange();
+                        showToast(`Filtrando Dashboard por categoría: ${clicked.nombre}`, 'info');
                     }
                 }
             },
             plugins: {
-                legend: {
-                    position: 'bottom',
-                    labels: {
-                        font: { weight: 'bold', family: 'Albert Sans' },
-                        boxWidth: 14,
-                        padding: 12
-                    }
-                },
+                legend: { display: false },
                 tooltip: {
                     callbacks: {
+                        title: function(ctxItems) {
+                            const idx = ctxItems[0]?.dataIndex;
+                            return items[idx] ? (items[idx].label || items[idx].nombre) : '';
+                        },
                         label: function(context) {
-                            return context.label + ': ' + formatCurrency(context.raw);
+                            const it = items[context.dataIndex];
+                            if (!it) return 'Gasto: ' + formatCurrency(context.raw);
+                            const pctPart = it.porcentaje !== undefined ? ` (${Number(it.porcentaje).toFixed(1)}%)` : '';
+                            const lines = [`Gasto: ${formatCurrency(it.total)}${pctPart}`];
+                            if (it.es_nuevo_mes) {
+                                lines.push(`vs ${prevLabel || 'mes ant.'}: Nuevo en este período`);
+                            } else if (it.variacion_pct !== null && it.variacion_pct !== undefined) {
+                                const arrow = it.variacion_pct > 0 ? '▲ +' : (it.variacion_pct < 0 ? '▼ ' : '= ');
+                                const diffSign = (it.variacion_monto || 0) >= 0 ? '+' : '-';
+                                lines.push(`vs ${prevLabel || 'mes ant.'}: ${arrow}${Number(it.variacion_pct).toFixed(1)}% (${diffSign}${formatCurrency(Math.abs(it.variacion_monto || 0))})`);
+                            }
+                            if (it.comprobantes_count) {
+                                lines.push(`Comprobantes: ${it.comprobantes_count}${it.proveedores_count ? ` · Proveedores: ${it.proveedores_count}` : ''}`);
+                            }
+                            if (it.top_proveedor) {
+                                lines.push(`Principal: ${it.top_proveedor}`);
+                            }
+                            return lines;
                         }
+                    }
+                }
+            },
+            scales: {
+                x: {
+                    ticks: {
+                        callback: val => formatCurrencyCompact(val)
+                    },
+                    grid: { color: 'rgba(226, 232, 240, 0.6)' }
+                },
+                y: {
+                    grid: { display: false },
+                    ticks: {
+                        color: '#0f172a',
+                        font: { weight: '600', size: 11 }
                     }
                 }
             }
         }
     });
+}
+
+function getNormalizedRubrosDetalle(data) {
+    if (data && Array.isArray(data.rubros_detalle) && data.rubros_detalle.length > 0) {
+        return data.rubros_detalle;
+    }
+    const raw = (data && data.gastos_rubro) ? data.gastos_rubro : {};
+    const entries = Object.entries(raw)
+        .map(([nombre, total]) => ({ nombre, total: Number(total || 0) }))
+        .filter(x => x.total > 0)
+        .sort((a, b) => b.total - a.total);
+    const sum = entries.reduce((a, b) => a + b.total, 0);
+    return entries.map(e => ({
+        nombre: e.nombre,
+        total: e.total,
+        porcentaje: sum > 0 ? Math.round((e.total / sum) * 1000) / 10 : 0,
+        comprobantes_count: 0,
+        proveedores_count: 0,
+        top_proveedor: '',
+        total_anterior: null,
+        variacion_monto: null,
+        variacion_pct: null,
+        es_nuevo_mes: false,
+        subcategorias: [{
+            categoria: e.nombre,
+            nombre: 'Sin Subcategoría',
+            label: e.nombre,
+            total: e.total,
+            porcentaje: sum > 0 ? Math.round((e.total / sum) * 1000) / 10 : 0,
+            porcentaje_rubro: 100,
+            comprobantes_count: 0,
+            proveedores_count: 0,
+            top_proveedor: '',
+            total_anterior: null,
+            variacion_monto: null,
+            variacion_pct: null,
+            es_nuevo_mes: false
+        }]
+    }));
+}
+
+function getCatLeafKeys(rubroObj) {
+    const subs = Array.isArray(rubroObj.subcategorias) && rubroObj.subcategorias.length > 0
+        ? rubroObj.subcategorias
+        : [{ nombre: 'Sin Subcategoría' }];
+    return subs.map(s => `${rubroObj.nombre}||${s.nombre}`);
+}
+
+function initExcelSelectionFromData(data) {
+    const rubros = getNormalizedRubrosDetalle(data);
+    const sig = [
+        data?.filtros_activos?.mes || 'all',
+        data?.filtros_activos?.sucursal || 'all',
+        rubros.map(r => `${r.nombre}:${(r.subcategorias || []).length}`).join('|')
+    ].join('::');
+
+    if (sig !== excelLastDataSignature || excelSelectedSubKeys.size === 0) {
+        excelLastDataSignature = sig;
+        excelSelectedSubKeys = new Set();
+        rubros.forEach(r => {
+            getCatLeafKeys(r).forEach(k => excelSelectedSubKeys.add(k));
+        });
+    }
+}
+
+function renderRubroInsights(data) {
+    const container = document.getElementById('rubro-insights-bar');
+    if (!container) return;
+    const ins = data?.rubros_insights || {};
+    const rubros = getNormalizedRubrosDetalle(data);
+    if (!rubros.length) {
+        container.innerHTML = '';
+        return;
+    }
+
+    const cards = [];
+
+    if (ins.top1) {
+        cards.push(`
+            <div class="rubro-insight-card insight-info">
+                <i class="fa-solid fa-fire" style="color: #dc2626; font-size: 1rem; margin-top: 2px;"></i>
+                <div style="min-width: 0;">
+                    <div class="rubro-insight-label">Mayor Consumo</div>
+                    <div class="rubro-insight-value">${escapeHtml(ins.top1.nombre)} · ${formatCurrency(ins.top1.total)}</div>
+                    <div class="rubro-insight-meta">${Number(ins.top1.porcentaje).toFixed(1)}% del total${ins.top1.top_proveedor ? ` · #1: ${escapeHtml(ins.top1.top_proveedor)}` : ''}</div>
+                </div>
+            </div>
+        `);
+    }
+
+    const top3Pct = Number(ins.top3_porcentaje || 0);
+    const top7Pct = Number(ins.top7_porcentaje || 0);
+    const top3Names = rubros.slice(0, 3).map(r => r.nombre).join(', ');
+    cards.push(`
+        <div class="rubro-insight-card">
+            <i class="fa-solid fa-bullseye" style="color: #4f46e5; font-size: 1rem; margin-top: 2px;"></i>
+            <div style="min-width: 0;">
+                <div class="rubro-insight-label">Concentración del Gasto</div>
+                <div class="rubro-insight-value">Top 3 = ${top3Pct.toFixed(1)}% · Top 7 = ${top7Pct.toFixed(1)}%</div>
+                <div class="rubro-insight-meta" title="${escapeHtml(top3Names)}">${escapeHtml(top3Names.length > 42 ? top3Names.slice(0, 40) + '…' : top3Names)}</div>
+            </div>
+        </div>
+    `);
+
+    if (ins.mayor_suba && ins.prev_mes_label) {
+        const ms = ins.mayor_suba;
+        const isHigh = Number(ms.variacion_pct || 0) >= 15;
+        cards.push(`
+            <div class="rubro-insight-card ${isHigh ? 'insight-danger' : 'insight-warn'}">
+                <i class="fa-solid fa-arrow-trend-up" style="color: ${isHigh ? '#dc2626' : '#d97706'}; font-size: 1rem; margin-top: 2px;"></i>
+                <div style="min-width: 0;">
+                    <div class="rubro-insight-label">Mayor Suba vs ${escapeHtml(ins.prev_mes_label)}</div>
+                    <div class="rubro-insight-value">${escapeHtml(ms.nombre)} · ▲ +${Number(ms.variacion_pct).toFixed(1)}%</div>
+                    <div class="rubro-insight-meta">+${formatCurrency(ms.variacion_monto)} (antes ${formatCurrency(ms.total_anterior)})</div>
+                </div>
+            </div>
+        `);
+    } else if (ins.mayor_baja && ins.prev_mes_label) {
+        const mb = ins.mayor_baja;
+        cards.push(`
+            <div class="rubro-insight-card insight-ok">
+                <i class="fa-solid fa-arrow-trend-down" style="color: #059669; font-size: 1rem; margin-top: 2px;"></i>
+                <div style="min-width: 0;">
+                    <div class="rubro-insight-label">Mayor Ahorro vs ${escapeHtml(ins.prev_mes_label)}</div>
+                    <div class="rubro-insight-value">${escapeHtml(mb.nombre)} · ▼ ${Number(mb.variacion_pct).toFixed(1)}%</div>
+                    <div class="rubro-insight-meta">-${formatCurrency(Math.abs(mb.variacion_monto || 0))} respecto a ${escapeHtml(ins.prev_mes_label)}</div>
+                </div>
+            </div>
+        `);
+    }
+
+    if (Number(ins.general_porcentaje || 0) >= 3.0) {
+        cards.push(`
+            <div class="rubro-insight-card insight-warn" style="cursor: pointer;" onclick="switchTab('tab-alias')" title="Ir a Proveedores & Alias para categorizar con Auto Categoría">
+                <i class="fa-solid fa-tag" style="color: #b45309; font-size: 1rem; margin-top: 2px;"></i>
+                <div style="min-width: 0;">
+                    <div class="rubro-insight-label">Sin Clasificar ("General")</div>
+                    <div class="rubro-insight-value">${formatCurrency(ins.general_monto)} (${Number(ins.general_porcentaje).toFixed(1)}%)</div>
+                    <div class="rubro-insight-meta">Clic para clasificar en Proveedores &amp; Alias →</div>
+                </div>
+            </div>
+        `);
+    }
+
+    container.innerHTML = cards.join('');
+}
+
+function renderRubroChart(data) {
+    initExcelSelectionFromData(data);
+    renderRubroInsights(data);
+    ['top7_otros', 'top7', 'top12', 'all'].forEach(s => {
+        const el = document.getElementById(`btn-scope-${s}`);
+        if (el) el.classList.toggle('active', s === dashboardRubroScope);
+    });
+    renderRubroChartFromState();
+    renderExcelRubroFilter();
+}
+
+function computeActiveRubroItemsFromExcelSelection() {
+    const rubros = getNormalizedRubrosDetalle(dashboardRawData);
+    const isSub = (dashboardRubroViewMode === 'subcategoria');
+    const activeItems = [];
+
+    if (!isSub) {
+        rubros.forEach(r => {
+            const subs = Array.isArray(r.subcategorias) && r.subcategorias.length > 0
+                ? r.subcategorias
+                : [{
+                    categoria: r.nombre,
+                    nombre: 'Sin Subcategoría',
+                    label: r.nombre,
+                    total: r.total,
+                    comprobantes_count: r.comprobantes_count,
+                    proveedores_count: r.proveedores_count,
+                    top_proveedor: r.top_proveedor,
+                    total_anterior: r.total_anterior,
+                    variacion_monto: r.variacion_monto,
+                    variacion_pct: r.variacion_pct,
+                    es_nuevo_mes: r.es_nuevo_mes
+                }];
+
+            const selectedSubs = subs.filter(s => excelSelectedSubKeys.has(`${r.nombre}||${s.nombre}`));
+            if (selectedSubs.length === 0) return;
+
+            if (selectedSubs.length === subs.length) {
+                activeItems.push({
+                    type: 'categoria',
+                    categoria: r.nombre,
+                    subcategoria: '',
+                    label: r.nombre,
+                    total: r.total,
+                    comprobantes_count: r.comprobantes_count,
+                    proveedores_count: r.proveedores_count,
+                    top_proveedor: r.top_proveedor,
+                    total_anterior: r.total_anterior,
+                    variacion_monto: r.variacion_monto,
+                    variacion_pct: r.variacion_pct,
+                    es_nuevo_mes: r.es_nuevo_mes
+                });
+            } else {
+                // Selección parcial de subcategorías dentro de esta categoría
+                const subTotal = selectedSubs.reduce((a, s) => a + Number(s.total || 0), 0);
+                const subComp = selectedSubs.reduce((a, s) => a + Number(s.comprobantes_count || 0), 0);
+                const subPrev = selectedSubs.reduce((a, s) => a + Number(s.total_anterior || 0), 0);
+                const hasPrev = selectedSubs.some(s => s.total_anterior !== null && s.total_anterior !== undefined);
+                const varM = hasPrev ? Math.round((subTotal - subPrev) * 100) / 100 : null;
+                const varP = (hasPrev && subPrev > 0.01) ? Math.round(((subTotal - subPrev) / subPrev) * 1000) / 10 : null;
+                const topSub = [...selectedSubs].sort((a, b) => b.total - a.total)[0];
+                activeItems.push({
+                    type: 'categoria',
+                    categoria: r.nombre,
+                    subcategoria: '',
+                    label: `${r.nombre} (${selectedSubs.length}/${subs.length} sub)`,
+                    total: Math.round(subTotal * 100) / 100,
+                    comprobantes_count: subComp,
+                    proveedores_count: topSub?.proveedores_count || 0,
+                    top_proveedor: topSub?.top_proveedor || r.top_proveedor,
+                    total_anterior: hasPrev ? subPrev : null,
+                    variacion_monto: varM,
+                    variacion_pct: varP,
+                    es_nuevo_mes: hasPrev && subPrev <= 0.01 && subTotal > 0.01
+                });
+            }
+        });
+    } else {
+        rubros.forEach(r => {
+            const subs = Array.isArray(r.subcategorias) && r.subcategorias.length > 0 ? r.subcategorias : [];
+            subs.forEach(s => {
+                if (!excelSelectedSubKeys.has(`${r.nombre}||${s.nombre}`)) return;
+                activeItems.push({
+                    type: 'subcategoria',
+                    categoria: r.nombre,
+                    subcategoria: s.nombre === 'Sin Subcategoría' ? '' : s.nombre,
+                    label: s.label || (s.nombre !== 'Sin Subcategoría' ? `${r.nombre} > ${s.nombre}` : r.nombre),
+                    total: Number(s.total || 0),
+                    comprobantes_count: s.comprobantes_count || 0,
+                    proveedores_count: s.proveedores_count || 0,
+                    top_proveedor: s.top_proveedor || '',
+                    total_anterior: s.total_anterior,
+                    variacion_monto: s.variacion_monto,
+                    variacion_pct: s.variacion_pct,
+                    es_nuevo_mes: s.es_nuevo_mes
+                });
+            });
+        });
+    }
+
+    activeItems.sort((a, b) => b.total - a.total);
+    return activeItems;
+}
+
+function renderRubroChartFromState() {
+    const ctxRubro = document.getElementById('chart-rubro');
+    if (!ctxRubro || typeof Chart === 'undefined' || !dashboardRawData) return;
+    if (chartRubro) chartRubro.destroy();
+
+    const rubrosAll = getNormalizedRubrosDetalle(dashboardRawData);
+    const grandTotalAll = rubrosAll.reduce((acc, r) => acc + Number(r.total || 0), 0);
+    const activeItems = computeActiveRubroItemsFromExcelSelection();
+    const totalSelected = activeItems.reduce((acc, it) => acc + Number(it.total || 0), 0);
+
+    // Aplicar alcance rápido (por defecto Top 7 + Otros)
+    let slices = [];
+    let hiddenOtrosItems = [];
+    if (dashboardRubroScope === 'top7_otros' && activeItems.length > 7) {
+        slices = activeItems.slice(0, 7);
+        hiddenOtrosItems = activeItems.slice(7);
+    } else if (dashboardRubroScope === 'top7' && activeItems.length > 7) {
+        slices = activeItems.slice(0, 7);
+    } else if (dashboardRubroScope === 'top12' && activeItems.length > 12) {
+        slices = activeItems.slice(0, 12);
+        hiddenOtrosItems = activeItems.slice(12);
+    } else {
+        slices = activeItems.slice();
+    }
+
+    if (hiddenOtrosItems.length > 0) {
+        const otrosTotal = Math.round(hiddenOtrosItems.reduce((a, x) => a + x.total, 0) * 100) / 100;
+        const otrosComp = hiddenOtrosItems.reduce((a, x) => a + (x.comprobantes_count || 0), 0);
+        const otrosPrev = hiddenOtrosItems.reduce((a, x) => a + Number(x.total_anterior || 0), 0);
+        const hasPrev = hiddenOtrosItems.some(x => x.total_anterior !== null && x.total_anterior !== undefined);
+        const varM = hasPrev ? Math.round((otrosTotal - otrosPrev) * 100) / 100 : null;
+        const varP = (hasPrev && otrosPrev > 0.01) ? Math.round(((otrosTotal - otrosPrev) / otrosPrev) * 1000) / 10 : null;
+        slices.push({
+            type: 'otros',
+            categoria: '__otros__',
+            subcategoria: '',
+            label: `Otros (${hiddenOtrosItems.length} ${dashboardRubroViewMode === 'subcategoria' ? 'subrubros' : 'rubros'})`,
+            total: otrosTotal,
+            comprobantes_count: otrosComp,
+            proveedores_count: 0,
+            top_proveedor: hiddenOtrosItems.slice(0, 3).map(x => x.label).join(', '),
+            total_anterior: hasPrev ? otrosPrev : null,
+            variacion_monto: varM,
+            variacion_pct: varP,
+            es_nuevo_mes: false,
+            otros_count: hiddenOtrosItems.length
+        });
+    }
+
+    const totalVisible = slices.reduce((acc, s) => acc + Number(s.total || 0), 0);
+    const pctOfGrand = grandTotalAll > 0 ? Math.min(100, (totalVisible / grandTotalAll) * 100) : 0;
+
+    slices = slices.map((s, idx) => ({
+        ...s,
+        color: s.type === 'otros'
+            ? RUBRO_OTROS_COLOR
+            : RUBRO_CURATED_PALETTE[idx % RUBRO_CURATED_PALETTE.length],
+        pct_visible: totalVisible > 0 ? Math.round((s.total / totalVisible) * 1000) / 10 : 0,
+        pct_grand: grandTotalAll > 0 ? Math.round((s.total / grandTotalAll) * 1000) / 10 : 0
+    }));
+
+    const prevLabel = dashboardRawData?.rubros_insights?.prev_mes_label || '';
+
+    // Plugins inline de Chart.js: Total en el centro + Porcentajes nítidos sobre porciones grandes
+    const centerLine1 = slices.length > 0 ? formatCurrencyCompact(totalVisible) : '$ 0';
+    let centerLine2 = 'Sin datos';
+    let centerLine3 = '';
+    if (slices.length > 0) {
+        if (dashboardRubroScope === 'top7') {
+            centerLine2 = `Top ${slices.length} · ${pctOfGrand.toFixed(1)}% del total`;
+            centerLine3 = `${activeItems.length} activos en filtro`;
+        } else if (hiddenOtrosItems.length > 0) {
+            centerLine2 = `${pctOfGrand.toFixed(1)}% del gasto total`;
+            centerLine3 = `Top ${slices.length - 1} + ${hiddenOtrosItems.length} en Otros`;
+        } else {
+            centerLine2 = pctOfGrand >= 99.5 ? '100% del gasto' : `Selección · ${pctOfGrand.toFixed(1)}%`;
+            centerLine3 = `${slices.length} ${dashboardRubroViewMode === 'subcategoria' ? 'subrubros' : 'rubros'}`;
+        }
+    }
+
+    const rubroCenterTextPlugin = {
+        id: 'rubroCenterText',
+        afterDraw(chart) {
+            const meta = chart.getDatasetMeta(0);
+            if (!meta || !meta.data || meta.data.length === 0) return;
+            const { x, y } = meta.data[0];
+            const ctx = chart.ctx;
+            ctx.save();
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'middle';
+
+            ctx.font = '800 18px "Albert Sans", sans-serif';
+            ctx.fillStyle = '#0f172a';
+            ctx.fillText(centerLine1, x, y - 10);
+
+            ctx.font = '700 11px "Albert Sans", sans-serif';
+            ctx.fillStyle = '#475569';
+            ctx.fillText(centerLine2, x, y + 10);
+
+            if (centerLine3) {
+                ctx.font = '600 10px "Albert Sans", sans-serif';
+                ctx.fillStyle = '#64748b';
+                ctx.fillText(centerLine3, x, y + 25);
+            }
+            ctx.restore();
+        }
+    };
+
+    const rubroSlicePercentPlugin = {
+        id: 'rubroSlicePercent',
+        afterDatasetsDraw(chart) {
+            if (!slices.length || totalVisible <= 0) return;
+            const meta = chart.getDatasetMeta(0);
+            const ctx = chart.ctx;
+            ctx.save();
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'middle';
+            ctx.font = '800 11px "Albert Sans", sans-serif';
+
+            meta.data.forEach((arc, i) => {
+                const sl = slices[i];
+                if (!sl || sl.pct_visible < 5.5) return;
+                const angle = (arc.startAngle + arc.endAngle) / 2;
+                const radius = (arc.innerRadius + arc.outerRadius) / 2;
+                const px = arc.x + Math.cos(angle) * radius;
+                const py = arc.y + Math.sin(angle) * radius;
+                ctx.fillStyle = sl.type === 'otros' ? '#334155' : '#ffffff';
+                ctx.fillText(`${Math.round(sl.pct_visible)}%`, px, py);
+            });
+            ctx.restore();
+        }
+    };
+
+    chartRubro = new Chart(ctxRubro, {
+        type: 'doughnut',
+        data: {
+            labels: slices.length ? slices.map(s => s.label) : ['Sin Datos'],
+            datasets: [{
+                data: slices.length ? slices.map(s => s.total) : [0],
+                backgroundColor: slices.length ? slices.map(s => s.color) : ['#e2e8f0'],
+                borderWidth: 2,
+                borderColor: '#ffffff',
+                hoverOffset: 8
+            }]
+        },
+        options: {
+            responsive: true,
+            maintainAspectRatio: false,
+            cutout: '60%',
+            onClick: (evt, elements) => {
+                if (!elements || elements.length === 0) return;
+                const sl = slices[elements[0].index];
+                if (sl) handleRubroSliceClick(sl);
+            },
+            plugins: {
+                legend: { display: false },
+                tooltip: {
+                    callbacks: {
+                        title: function(ctxItems) {
+                            const sl = slices[ctxItems[0]?.dataIndex];
+                            return sl ? sl.label : '';
+                        },
+                        label: function(context) {
+                            const sl = slices[context.dataIndex];
+                            if (!sl) return formatCurrency(context.raw);
+                            const lines = [
+                                `Gasto: ${formatCurrency(sl.total)} (${sl.pct_visible.toFixed(1)}% del gráfico)`
+                            ];
+                            if (Math.abs(sl.pct_visible - sl.pct_grand) >= 0.2) {
+                                lines.push(`Peso sobre total general: ${sl.pct_grand.toFixed(1)}%`);
+                            }
+                            if (sl.es_nuevo_mes) {
+                                lines.push(`vs ${prevLabel || 'mes ant.'}: Nuevo en este período`);
+                            } else if (sl.variacion_pct !== null && sl.variacion_pct !== undefined) {
+                                const arrow = sl.variacion_pct > 0 ? '▲ +' : (sl.variacion_pct < 0 ? '▼ ' : '= ');
+                                lines.push(`vs ${prevLabel || 'mes ant.'}: ${arrow}${Number(sl.variacion_pct).toFixed(1)}%`);
+                            }
+                            if (sl.type === 'otros') {
+                                lines.push(`Incluye: ${sl.top_proveedor}…`);
+                                lines.push(`💡 Hacé clic para expandir todos los rubros`);
+                            } else {
+                                if (sl.comprobantes_count) {
+                                    lines.push(`Facturas: ${sl.comprobantes_count}${sl.proveedores_count ? ` · Provs: ${sl.proveedores_count}` : ''}`);
+                                }
+                                if (sl.top_proveedor) {
+                                    lines.push(`Principal: ${sl.top_proveedor}`);
+                                }
+                            }
+                            return lines;
+                        }
+                    }
+                }
+            }
+        },
+        plugins: [rubroCenterTextPlugin, rubroSlicePercentPlugin]
+    });
+
+    renderRubroKpiBreakdown(slices, prevLabel);
+    updateExcelFilterSummary(activeItems.length, totalSelected, grandTotalAll);
+}
+
+function handleRubroSliceClick(sl) {
+    if (!sl) return;
+    if (sl.type === 'otros') {
+        setRubroScope('all');
+        showToast('Mostrando todos los rubros activos', 'info');
+        return;
+    }
+    const catSelect = document.getElementById('dash-filter-cat');
+    if (sl.type === 'subcategoria' && sl.subcategoria) {
+        if (catSelect) {
+            catSelect.value = sl.categoria;
+            onDashboardCategoryChange();
+            setTimeout(() => {
+                const subSelect = document.getElementById('dash-filter-subcat');
+                if (subSelect) {
+                    subSelect.value = sl.subcategoria;
+                    fetchDashboardStats();
+                }
+            }, 120);
+        }
+        showToast(`Filtrando por subcategoría: ${sl.categoria} > ${sl.subcategoria}`, 'info');
+    } else if (sl.categoria) {
+        if (catSelect) {
+            catSelect.value = sl.categoria;
+            onDashboardCategoryChange();
+            showToast(`Filtrando ranking por rubro: ${sl.categoria}`, 'info');
+        }
+    }
+}
+
+function renderRubroKpiBreakdown(slices, prevLabel) {
+    const container = document.getElementById('rubro-kpi-breakdown');
+    if (!container) return;
+
+    if (!slices || slices.length === 0) {
+        container.innerHTML = `<div style="text-align: center; color: #64748b; padding: 2.5rem 1rem; font-size: 0.85rem; font-weight: 600;">No hay rubros seleccionados en el filtro inferior. Marcá al menos una categoría o tocá "Top 7".</div>`;
+        return;
+    }
+
+    container.innerHTML = slices.map((sl, idx) => {
+        const deltaHtml = buildDeltaBadgeHtml(sl.variacion_pct, sl.es_nuevo_mes, prevLabel);
+        const isOtros = (sl.type === 'otros');
+        const metaLeft = isOtros
+            ? `<i class="fa-solid fa-up-right-and-down-left-from-center"></i> Clic para ver los ${sl.otros_count} rubros agrupados`
+            : `${sl.comprobantes_count || 0} comp.${sl.proveedores_count ? ` · ${sl.proveedores_count} prov.` : ''}`;
+        const metaRight = isOtros
+            ? escapeHtml(String(sl.top_proveedor || '').slice(0, 46)) + (String(sl.top_proveedor || '').length > 46 ? '…' : '')
+            : (sl.top_proveedor ? `Top: <strong>${escapeHtml(sl.top_proveedor)}</strong>` : '');
+
+        return `
+            <div class="rubro-kpi-row ${isOtros ? 'is-otros' : ''}" data-slice-idx="${idx}">
+                <div class="rubro-kpi-row-top">
+                    <div class="rubro-kpi-name" title="${escapeHtml(sl.label)}">
+                        <span class="rubro-kpi-dot" style="background: ${sl.color};"></span>
+                        <span style="overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">${escapeHtml(sl.label)}</span>
+                    </div>
+                    <div class="rubro-kpi-amounts">
+                        ${deltaHtml}
+                        <span style="font-weight: 800; font-size: 0.86rem; color: #0f172a;">${formatCurrency(sl.total)}</span>
+                        <span style="font-weight: 800; font-size: 0.78rem; color: #2563eb; min-width: 42px; text-align: right;">${sl.pct_visible.toFixed(1)}%</span>
+                    </div>
+                </div>
+                <div class="rubro-kpi-bar-bg">
+                    <div class="rubro-kpi-bar-fill" style="width: ${Math.min(100, sl.pct_visible)}%; background: ${sl.color};"></div>
+                </div>
+                <div class="rubro-kpi-meta">
+                    <span>${metaLeft}</span>
+                    <span>${metaRight}</span>
+                </div>
+            </div>
+        `;
+    }).join('');
+
+    container.querySelectorAll('.rubro-kpi-row').forEach(rowEl => {
+        rowEl.addEventListener('click', () => {
+            const i = parseInt(rowEl.getAttribute('data-slice-idx'), 10);
+            if (!isNaN(i) && slices[i]) {
+                handleRubroSliceClick(slices[i]);
+            }
+        });
+    });
+}
+
+// ======================================================
+// FILTRO JERÁRQUICO ESTILO EXCEL (CATEGORÍA / CAT + SUB)
+// ======================================================
+
+function updateExcelFilterSummary(activeCount, totalSelected, grandTotal) {
+    const el = document.getElementById('excel-filter-summary');
+    if (!el) return;
+    const rubros = getNormalizedRubrosDetalle(dashboardRawData);
+    const totalCats = rubros.length;
+    const checkedCats = rubros.filter(r => getCatLeafKeys(r).some(k => excelSelectedSubKeys.has(k))).length;
+    const pct = grandTotal > 0 ? Math.min(100, (totalSelected / grandTotal) * 100) : 0;
+    el.textContent = `${checkedCats} de ${totalCats} categorías · ${formatCurrency(totalSelected)} (${pct.toFixed(1)}%)`;
+}
+
+function setExcelFilterMode(mode) {
+    excelFilterMode = (mode === 'catsub') ? 'catsub' : 'cat';
+    const bCat = document.getElementById('btn-excel-lvl-cat');
+    const bSub = document.getElementById('btn-excel-lvl-catsub');
+    if (bCat) bCat.classList.toggle('active', excelFilterMode === 'cat');
+    if (bSub) bSub.classList.toggle('active', excelFilterMode === 'catsub');
+
+    if (excelFilterMode === 'catsub') {
+        // Expandir automáticamente las Top 5 categorías para mostrar subcategorías de inmediato
+        const rubros = getNormalizedRubrosDetalle(dashboardRawData);
+        rubros.slice(0, 5).forEach(r => excelExpandedCats.add(r.nombre));
+    }
+    renderExcelRubroFilter();
+}
+
+function toggleExcelFilterPanel() {
+    excelFilterCollapsed = !excelFilterCollapsed;
+    const body = document.getElementById('excel-filter-collapsible');
+    const btn = document.getElementById('btn-excel-toggle-collapse');
+    if (body) body.style.display = excelFilterCollapsed ? 'none' : 'block';
+    if (btn) {
+        btn.innerHTML = excelFilterCollapsed
+            ? `<i class="fa-solid fa-chevron-down"></i> Mostrar`
+            : `<i class="fa-solid fa-chevron-up"></i> Ocultar`;
+    }
+}
+
+function renderExcelRubroFilter() {
+    const container = document.getElementById('excel-filter-tree');
+    if (!container || !dashboardRawData) return;
+
+    const rubros = getNormalizedRubrosDetalle(dashboardRawData);
+    const search = normalizeSearchText(document.getElementById('excel-filter-search')?.value || '');
+    const sortMode = document.getElementById('excel-filter-sort')?.value || 'amount_desc';
+    const prevLabel = dashboardRawData?.rubros_insights?.prev_mes_label || '';
+
+    let list = rubros.map(r => {
+        const subs = Array.isArray(r.subcategorias) && r.subcategorias.length > 0
+            ? r.subcategorias
+            : [{ nombre: 'Sin Subcategoría', total: r.total, porcentaje: r.porcentaje, variacion_pct: r.variacion_pct }];
+        return { ...r, _subs: subs };
+    });
+
+    if (search) {
+        list = list.filter(r => {
+            if (normalizeSearchText(r.nombre).includes(search)) return true;
+            return r._subs.some(s => normalizeSearchText(s.nombre).includes(search));
+        });
+    }
+
+    if (sortMode === 'alpha_asc') {
+        list.sort((a, b) => a.nombre.localeCompare(b.nombre, 'es'));
+    } else if (sortMode === 'delta_desc') {
+        list.sort((a, b) => {
+            const va = (a.variacion_pct === null || a.variacion_pct === undefined) ? -9999 : Number(a.variacion_pct);
+            const vb = (b.variacion_pct === null || b.variacion_pct === undefined) ? -9999 : Number(b.variacion_pct);
+            return (vb - va) || (b.total - a.total);
+        });
+    } else {
+        list.sort((a, b) => b.total - a.total);
+    }
+
+    if (list.length === 0) {
+        container.innerHTML = `<div style="text-align: center; color: #64748b; padding: 1.2rem; font-size: 0.8rem; font-weight: 600;">No hay categorías ni subcategorías coincidentes con "${escapeHtml(search)}".</div>`;
+        return;
+    }
+
+    const isTreeMode = (excelFilterMode === 'catsub');
+    const htmlNodes = list.map((r, idx) => {
+        const leafKeys = r._subs.map(s => `${r.nombre}||${s.nombre}`);
+        const checkedCount = leafKeys.filter(k => excelSelectedSubKeys.has(k)).length;
+        const allChecked = checkedCount === leafKeys.length && leafKeys.length > 0;
+        const noneChecked = checkedCount === 0;
+        const isIndeterminate = !allChecked && !noneChecked;
+
+        const hasMultipleOrRealSubs = r._subs.some(s => s.nombre !== 'Sin Subcategoría');
+        const isExpanded = (isTreeMode && hasMultipleOrRealSubs && (excelExpandedCats.has(r.nombre) || Boolean(search)));
+        const deltaHtml = buildDeltaBadgeHtml(r.variacion_pct, r.es_nuevo_mes, prevLabel);
+
+        const subsHtml = isExpanded ? `
+            <div class="excel-sub-list">
+                ${r._subs.map(s => {
+                    const sk = `${r.nombre}||${s.nombre}`;
+                    const sChecked = excelSelectedSubKeys.has(sk);
+                    const subMatch = search && normalizeSearchText(s.nombre).includes(search);
+                    return `
+                        <label class="excel-sub-row" style="${subMatch ? 'background: #fef9c3; border-radius: 4px; padding: 1px 4px;' : ''}">
+                            <span style="display: inline-flex; align-items: center; gap: 6px; min-width: 0;">
+                                <input type="checkbox" data-excel-sub="${escapeHtml(sk)}" ${sChecked ? 'checked' : ''}>
+                                <span style="overflow: hidden; text-overflow: ellipsis; white-space: nowrap;" title="${escapeHtml(s.nombre)}">${escapeHtml(s.nombre)}</span>
+                            </span>
+                            <span style="font-size: 0.72rem; font-weight: 700; color: #475569; white-space: nowrap;">${formatCurrencyCompact(s.total)}</span>
+                        </label>
+                    `;
+                }).join('')}
+            </div>
+        ` : '';
+
+        return `
+            <div class="excel-cat-node ${noneChecked ? 'is-unchecked' : 'is-checked'}">
+                <div class="excel-cat-row">
+                    ${(isTreeMode && hasMultipleOrRealSubs) ? `
+                        <button type="button" class="excel-expand-btn" data-excel-expand="${escapeHtml(r.nombre)}" title="${isExpanded ? 'Contraer subcategorías' : 'Expandir subcategorías'}">
+                            <i class="fa-solid ${isExpanded ? 'fa-chevron-down' : 'fa-chevron-right'}"></i>
+                        </button>
+                    ` : ''}
+                    <input type="checkbox" data-excel-cat="${escapeHtml(r.nombre)}" data-indeterminate="${isIndeterminate ? '1' : '0'}" ${allChecked ? 'checked' : ''}>
+                    <span style="font-weight: 700; flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; cursor: pointer;" title="${escapeHtml(r.nombre)}" data-excel-cat-label="${escapeHtml(r.nombre)}">
+                        ${escapeHtml(r.nombre)}
+                        ${hasMultipleOrRealSubs && isTreeMode ? `<span style="font-size: 0.68rem; color: #64748b; font-weight: 600;">(${checkedCount}/${leafKeys.length})</span>` : ''}
+                    </span>
+                    ${deltaHtml}
+                    <span style="font-weight: 800; font-size: 0.76rem; color: #0f172a; white-space: nowrap;">${formatCurrencyCompact(r.total)}</span>
+                    <span style="font-size: 0.71rem; font-weight: 700; color: #2563eb; min-width: 34px; text-align: right;">${Number(r.porcentaje || 0).toFixed(0)}%</span>
+                </div>
+                ${subsHtml}
+            </div>
+        `;
+    }).join('');
+
+    container.innerHTML = `<div class="excel-cat-grid ${isTreeMode ? 'tree-mode' : ''}">${htmlNodes}</div>`;
+
+    // Aplicar estado tri-estado real (indeterminate) y eventos limpios
+    container.querySelectorAll('input[data-excel-cat]').forEach(cb => {
+        if (cb.getAttribute('data-indeterminate') === '1') {
+            cb.indeterminate = true;
+        }
+        cb.addEventListener('change', () => {
+            toggleExcelCat(cb.getAttribute('data-excel-cat'), cb.checked);
+        });
+    });
+
+    container.querySelectorAll('[data-excel-cat-label]').forEach(lbl => {
+        lbl.addEventListener('click', () => {
+            const catNom = lbl.getAttribute('data-excel-cat-label');
+            const r = rubros.find(x => x.nombre === catNom);
+            if (!r) return;
+            const keys = getCatLeafKeys(r);
+            const allOn = keys.every(k => excelSelectedSubKeys.has(k));
+            toggleExcelCat(catNom, !allOn);
+        });
+    });
+
+    container.querySelectorAll('input[data-excel-sub]').forEach(cb => {
+        cb.addEventListener('change', () => {
+            toggleExcelSub(cb.getAttribute('data-excel-sub'), cb.checked);
+        });
+    });
+
+    container.querySelectorAll('button[data-excel-expand]').forEach(btn => {
+        btn.addEventListener('click', () => {
+            const catNom = btn.getAttribute('data-excel-expand');
+            if (excelExpandedCats.has(catNom)) excelExpandedCats.delete(catNom);
+            else excelExpandedCats.add(catNom);
+            renderExcelRubroFilter();
+        });
+    });
+}
+
+function toggleExcelCat(catName, checked) {
+    const rubros = getNormalizedRubrosDetalle(dashboardRawData);
+    const r = rubros.find(x => x.nombre === catName);
+    if (!r) return;
+    getCatLeafKeys(r).forEach(k => {
+        if (checked) excelSelectedSubKeys.add(k);
+        else excelSelectedSubKeys.delete(k);
+    });
+    renderRubroChartFromState();
+    renderExcelRubroFilter();
+}
+
+function toggleExcelSub(subKey, checked) {
+    if (checked) excelSelectedSubKeys.add(subKey);
+    else excelSelectedSubKeys.delete(subKey);
+    renderRubroChartFromState();
+    renderExcelRubroFilter();
+}
+
+function excelSelectAll() {
+    const rubros = getNormalizedRubrosDetalle(dashboardRawData);
+    rubros.forEach(r => getCatLeafKeys(r).forEach(k => excelSelectedSubKeys.add(k)));
+    renderRubroChartFromState();
+    renderExcelRubroFilter();
+}
+
+function excelClearAll() {
+    excelSelectedSubKeys.clear();
+    renderRubroChartFromState();
+    renderExcelRubroFilter();
+}
+
+function excelSelectTopN(n = 7) {
+    const rubros = getNormalizedRubrosDetalle(dashboardRawData);
+    excelSelectedSubKeys.clear();
+    rubros.slice(0, n).forEach(r => getCatLeafKeys(r).forEach(k => excelSelectedSubKeys.add(k)));
+    dashboardRubroScope = 'all';
+    ['top7_otros', 'top7', 'top12', 'all'].forEach(s => {
+        const el = document.getElementById(`btn-scope-${s}`);
+        if (el) el.classList.toggle('active', s === 'all');
+    });
+    renderRubroChartFromState();
+    renderExcelRubroFilter();
+}
+
+function excelExcludeGeneral() {
+    const rubros = getNormalizedRubrosDetalle(dashboardRawData);
+    const gen = rubros.find(r => r.nombre.toLowerCase() === 'general');
+    if (gen) {
+        getCatLeafKeys(gen).forEach(k => excelSelectedSubKeys.delete(k));
+    }
+    renderRubroChartFromState();
+    renderExcelRubroFilter();
+    showToast('Rubro "General" excluido del gráfico circular', 'info');
+}
+
+function applyExcelSelectionToRanking() {
+    const rubros = getNormalizedRubrosDetalle(dashboardRawData);
+    const allKeys = new Set();
+    rubros.forEach(r => getCatLeafKeys(r).forEach(k => allKeys.add(k)));
+
+    if (excelSelectedSubKeys.size === 0) {
+        showToast('Marcá al menos una categoría antes de aplicar al Ranking', 'error');
+        return;
+    }
+
+    if (excelSelectedSubKeys.size >= allKeys.size) {
+        rankingExcelFilter = null;
+        renderRankingTable();
+        showToast('Ranking mostrando todos los rubros', 'info');
+        return;
+    }
+
+    const activeCatNames = new Set();
+    rubros.forEach(r => {
+        if (getCatLeafKeys(r).some(k => excelSelectedSubKeys.has(k))) {
+            activeCatNames.add(r.nombre);
+        }
+    });
+
+    rankingExcelFilter = {
+        subKeysLower: new Set(Array.from(excelSelectedSubKeys).map(k => k.toLowerCase())),
+        catNames: activeCatNames,
+        summary: activeCatNames.size <= 2
+            ? Array.from(activeCatNames).join(', ')
+            : `${activeCatNames.size} rubros (${excelSelectedSubKeys.size} subrubros)`
+    };
+    renderRankingTable();
+    const rankingEl = document.getElementById('ranking-header-title');
+    if (rankingEl) rankingEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    showToast(`Ranking filtrado desde Excel: ${rankingExcelFilter.summary}`, 'success');
+}
+
+function clearRankingExcelFilter() {
+    rankingExcelFilter = null;
+    renderRankingTable();
 }
 
 function renderRankingTable() {
@@ -3080,6 +4006,23 @@ function renderRankingTable() {
     const limitVal = document.getElementById('select-ranking-limit')?.value || '25';
 
     let list = [...currentRankingList];
+
+    // Aplicar filtro múltiple desde el Filtro Estilo Excel si está activo
+    const excelBadgeEl = document.getElementById('ranking-excel-badge');
+    if (rankingExcelFilter && rankingExcelFilter.subKeysLower && rankingExcelFilter.subKeysLower.size > 0) {
+        list = list.filter(p => {
+            const pCat = ((p.categoria || p.rubro || 'General').trim() || 'General').toLowerCase();
+            const pSub = ((p.subcategoria || '').trim() || 'Sin Subcategoría').toLowerCase();
+            return rankingExcelFilter.subKeysLower.has(`${pCat}||${pSub}`);
+        });
+        if (excelBadgeEl) {
+            excelBadgeEl.style.display = 'inline-flex';
+            excelBadgeEl.innerHTML = `<span style="display: inline-flex; align-items: center; gap: 6px; background: #ecfeff; color: #0e7490; border: 1px solid #67e8f9; font-weight: 700; font-size: 0.76rem; padding: 3px 9px; border-radius: 999px;"><i class="fa-solid fa-table-cells"></i> Filtro Excel: ${escapeHtml(rankingExcelFilter.summary)} <button type="button" onclick="clearRankingExcelFilter()" style="background: none; border: none; color: #0e7490; cursor: pointer; font-weight: 900; padding: 0 2px;" title="Quitar filtro Excel">&times;</button></span>`;
+        }
+    } else if (excelBadgeEl) {
+        excelBadgeEl.style.display = 'none';
+        excelBadgeEl.innerHTML = '';
+    }
 
     if (searchTerm) {
         list = list.filter(p =>
@@ -3554,6 +4497,170 @@ async function deleteCategory(id, name) {
         }
     } catch (e) {
         showToast('Error de conexión al eliminar categoría', 'error');
+    }
+}
+
+async function openConsolidarCategoriasModal() {
+    const modal = document.getElementById('modal-consolidar-categorias');
+    const body = document.getElementById('consolidar-cat-body');
+    const statusEl = document.getElementById('consolidar-cat-status');
+    const confirmBtn = document.getElementById('btn-confirm-consolidar-cat');
+    if (!modal || !body) return;
+
+    modal.style.display = 'flex';
+    if (confirmBtn) {
+        confirmBtn.disabled = true;
+        confirmBtn.innerHTML = `<i class="fa-solid fa-check-double"></i> Confirmar y Consolidar`;
+    }
+    if (statusEl) statusEl.textContent = 'Analizando duplicados...';
+    body.innerHTML = `<div style="text-align: center; padding: 2rem; color: #475569; font-weight: 600;"><i class="fa-solid fa-spinner fa-spin" style="color: #0e7490; font-size: 1.5rem;"></i><div style="margin-top: 8px;">Analizando categorías, subcategorías y proveedores...</div></div>`;
+
+    try {
+        const res = await fetch('/api/categorias/consolidar/preview');
+        const data = await res.json();
+        if (!res.ok || !data.success) {
+            throw new Error(data.message || 'No se pudo obtener la vista previa');
+        }
+
+        if (!data.pendiente) {
+            body.innerHTML = `
+                <div style="background: #ecfdf5; border: 1px solid #a7f3d0; border-radius: 10px; padding: 1.25rem; text-align: center; color: #065f46;">
+                    <i class="fa-solid fa-circle-check" style="font-size: 2rem; color: #059669; margin-bottom: 8px; display: block;"></i>
+                    <div style="font-weight: 800; font-size: 1rem; margin-bottom: 4px;">Tus categorías ya están consolidadas y limpias</div>
+                    <div style="font-size: 0.84rem; font-weight: 600; color: #047857;">
+                        Actualmente tenés <strong>${data.categorias_antes}</strong> categorías principales y <strong>${data.subcategorias_antes}</strong> subcategorías sin redundancias pendientes.
+                    </div>
+                </div>
+            `;
+            if (statusEl) statusEl.textContent = 'Sin cambios pendientes.';
+            if (confirmBtn) confirmBtn.disabled = true;
+            return;
+        }
+
+        const catMerges = data.fusiones_categorias || [];
+        const subMerges = data.fusiones_subcategorias || [];
+
+        body.innerHTML = `
+            <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(165px, 1fr)); gap: 10px; margin-bottom: 1rem;">
+                <div style="background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 10px; padding: 0.75rem 0.9rem;">
+                    <div style="font-size: 0.72rem; font-weight: 800; color: #475569; text-transform: uppercase;">Categorías Principales</div>
+                    <div style="font-size: 1.15rem; font-weight: 800; color: #0f172a; margin-top: 3px;">${data.categorias_antes} <span style="color: #059669;">→ ${data.categorias_despues}</span></div>
+                    <div style="font-size: 0.73rem; font-weight: 700; color: #059669;">-${data.categorias_reducidas} redundante(s)</div>
+                </div>
+                <div style="background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 10px; padding: 0.75rem 0.9rem;">
+                    <div style="font-size: 0.72rem; font-weight: 800; color: #475569; text-transform: uppercase;">Subcategorías</div>
+                    <div style="font-size: 1.15rem; font-weight: 800; color: #0f172a; margin-top: 3px;">${data.subcategorias_antes} <span style="color: #0284c7;">→ ${data.subcategorias_despues}</span></div>
+                    <div style="font-size: 0.73rem; font-weight: 700; color: #0284c7;">-${data.subcategorias_reducidas} duplicada(s)</div>
+                </div>
+                <div style="background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 10px; padding: 0.75rem 0.9rem;">
+                    <div style="font-size: 0.72rem; font-weight: 800; color: #475569; text-transform: uppercase;">Proveedores a Reasignar</div>
+                    <div style="font-size: 1.15rem; font-weight: 800; color: #0f172a; margin-top: 3px;">${data.proveedores_afectados}</div>
+                    <div style="font-size: 0.73rem; font-weight: 600; color: #64748b;">Con sincronización Firebase</div>
+                </div>
+            </div>
+
+            ${catMerges.length > 0 ? `
+                <div style="margin-bottom: 1rem;">
+                    <div style="font-size: 0.8rem; font-weight: 800; color: #0f172a; margin-bottom: 6px;">
+                        <i class="fa-solid fa-code-merge" style="color: #0e7490;"></i> Fusiones de Categorías Principales (${catMerges.length})
+                    </div>
+                    <div style="max-height: 220px; overflow-y: auto; border: 1px solid #e2e8f0; border-radius: 8px;">
+                        <table style="width: 100%; border-collapse: collapse; font-size: 0.8rem; color: #0f172a;">
+                            <thead style="position: sticky; top: 0; background: #f8fafc;">
+                                <tr>
+                                    <th style="padding: 6px 8px; text-align: left; border-bottom: 1px solid #cbd5e1; color: #334155;">Categoría Origen</th>
+                                    <th style="padding: 6px 8px; text-align: left; border-bottom: 1px solid #cbd5e1; color: #334155;">Categoría Destino (Canónica)</th>
+                                    <th style="padding: 6px 8px; text-align: left; border-bottom: 1px solid #cbd5e1; color: #334155;">Subcategorías</th>
+                                    <th style="padding: 6px 8px; text-align: center; border-bottom: 1px solid #cbd5e1; color: #334155;">Provs.</th>
+                                </tr>
+                            </thead>
+                            <tbody>
+                                ${catMerges.map(m => `
+                                    <tr>
+                                        <td style="padding: 5px 8px; border-bottom: 1px solid #f1f5f9; color: #64748b; text-decoration: line-through;">${escapeHtml(m.origen)}</td>
+                                        <td style="padding: 5px 8px; border-bottom: 1px solid #f1f5f9; font-weight: 800; color: #0f172a;">${escapeHtml(m.destino)}</td>
+                                        <td style="padding: 5px 8px; border-bottom: 1px solid #f1f5f9; color: #334155; font-size: 0.76rem;">${(m.subcategorias || []).map(s => escapeHtml(s)).join(', ') || '-'}</td>
+                                        <td style="padding: 5px 8px; border-bottom: 1px solid #f1f5f9; text-align: center; font-weight: 700;">${m.proveedores}</td>
+                                    </tr>
+                                `).join('')}
+                            </tbody>
+                        </table>
+                    </div>
+                </div>
+            ` : ''}
+
+            ${subMerges.length > 0 ? `
+                <div>
+                    <div style="font-size: 0.8rem; font-weight: 800; color: #0f172a; margin-bottom: 6px;">
+                        <i class="fa-solid fa-tags" style="color: #2563eb;"></i> Normalización de Subcategorías Redundantes (${subMerges.length})
+                    </div>
+                    <div style="max-height: 180px; overflow-y: auto; border: 1px solid #e2e8f0; border-radius: 8px;">
+                        <table style="width: 100%; border-collapse: collapse; font-size: 0.78rem; color: #0f172a;">
+                            <thead style="position: sticky; top: 0; background: #f8fafc;">
+                                <tr>
+                                    <th style="padding: 6px 8px; text-align: left; border-bottom: 1px solid #cbd5e1; color: #334155;">Categoría</th>
+                                    <th style="padding: 6px 8px; text-align: left; border-bottom: 1px solid #cbd5e1; color: #334155;">Subcategoría Origen</th>
+                                    <th style="padding: 6px 8px; text-align: left; border-bottom: 1px solid #cbd5e1; color: #334155;">Subcategoría Destino</th>
+                                    <th style="padding: 6px 8px; text-align: center; border-bottom: 1px solid #cbd5e1; color: #334155;">Provs.</th>
+                                </tr>
+                            </thead>
+                            <tbody>
+                                ${subMerges.map(s => `
+                                    <tr>
+                                        <td style="padding: 5px 8px; border-bottom: 1px solid #f1f5f9; font-weight: 700; color: #334155;">${escapeHtml(s.categoria)}</td>
+                                        <td style="padding: 5px 8px; border-bottom: 1px solid #f1f5f9; color: #64748b; text-decoration: line-through;">${escapeHtml(s.origen)}</td>
+                                        <td style="padding: 5px 8px; border-bottom: 1px solid #f1f5f9; font-weight: 800; color: #0f172a;">${escapeHtml(s.destino)}</td>
+                                        <td style="padding: 5px 8px; border-bottom: 1px solid #f1f5f9; text-align: center; font-weight: 700;">${s.proveedores}</td>
+                                    </tr>
+                                `).join('')}
+                            </tbody>
+                        </table>
+                    </div>
+                </div>
+            ` : ''}
+        `;
+
+        if (statusEl) statusEl.textContent = `Se eliminarán ${data.filas_cat_a_eliminar} fila(s) redundante(s) de categorias_gastos (local y Firestore).`;
+        if (confirmBtn) confirmBtn.disabled = false;
+    } catch (err) {
+        body.innerHTML = `<div style="background: #fef2f2; border: 1px solid #fecaca; border-radius: 10px; padding: 1rem; color: #991b1b; font-weight: 700;">${escapeHtml(err.message || 'Error cargando vista previa')}</div>`;
+        if (statusEl) statusEl.textContent = 'Error en el análisis.';
+    }
+}
+
+function closeConsolidarCategoriasModal() {
+    const modal = document.getElementById('modal-consolidar-categorias');
+    if (modal) modal.style.display = 'none';
+}
+
+async function confirmConsolidarCategorias() {
+    const btn = document.getElementById('btn-confirm-consolidar-cat');
+    if (btn) {
+        btn.disabled = true;
+        btn.innerHTML = `<i class="fa-solid fa-spinner fa-spin"></i> Consolidando y sincronizando...`;
+    }
+    try {
+        const res = await fetch('/api/categorias/consolidar/aplicar', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+        });
+        const data = await res.json();
+        if (!res.ok || !data.success) {
+            throw new Error(data.message || 'Error al consolidar categorías');
+        }
+        showToast(data.message || 'Categorías consolidadas con éxito', 'success');
+        closeConsolidarCategoriasModal();
+        await loadCategories();
+        await loadProveedoresAlias(true);
+        renderArcaCloudTable();
+        fetchCuentasPagarCloud();
+        fetchDashboardStats();
+    } catch (err) {
+        showToast(err.message || 'Error al aplicar consolidación', 'error');
+        if (btn) {
+            btn.disabled = false;
+            btn.innerHTML = `<i class="fa-solid fa-check-double"></i> Confirmar y Consolidar`;
+        }
     }
 }
 

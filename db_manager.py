@@ -4161,4 +4161,357 @@ def update_arca_otros_tributos_manual(arca_id, detalle_dict=None, reset=False):
         conn.close()
 
 
+def _get_previous_month_str(mes):
+    """Dado 'YYYY-MM', retorna el mes calendario inmediato anterior 'YYYY-MM' (o '' si es inválido/'all')."""
+    m = str(mes or '').strip()
+    if len(m) != 7 or m[4] != '-':
+        return ''
+    try:
+        y = int(m[:4])
+        mo = int(m[5:7])
+        if mo < 1 or mo > 12:
+            return ''
+        if mo == 1:
+            return f"{y - 1:04d}-12"
+        return f"{y:04d}-{mo - 1:02d}"
+    except Exception:
+        return ''
+
+
+def _format_month_short_es(mes):
+    m = str(mes or '').strip()
+    if len(m) != 7 or m[4] != '-':
+        return ''
+    names = ('Ene', 'Feb', 'Mar', 'Abr', 'May', 'Jun', 'Jul', 'Ago', 'Sep', 'Oct', 'Nov', 'Dic')
+    try:
+        y = int(m[:4])
+        mo = int(m[5:7])
+        if 1 <= mo <= 12:
+            return f"{names[mo - 1]} {y}"
+    except Exception:
+        pass
+    return m
+
+
+def _aggregate_period_rubros(cursor, target_mes, sucursal_filtro=''):
+    """
+    Agrega gastos netos (ARCA excluyendo Descartada con NC en negativo + Pagos No Registrados)
+    por rubro principal, subcategoría y proveedor para un período y sucursal dados.
+    """
+    arca_suc_clause, arca_suc_params = build_arca_sucursal_filter_sql(sucursal_filtro, table_alias='c')
+    pnr_suc_clause, pnr_suc_params = build_pnr_sucursal_filter_sql(sucursal_filtro, table_alias='pnr')
+
+    arca_where = ["c.estado != 'Descartada'"]
+    arca_params = []
+    if target_mes and target_mes != 'all':
+        arca_where.append("c.mes = ?")
+        arca_params.append(target_mes)
+    if arca_suc_clause:
+        arca_where.append(arca_suc_clause)
+        arca_params.extend(arca_suc_params)
+    arca_where_sql = "WHERE " + " AND ".join(arca_where)
+
+    # Agrupar por c.id en subconsulta para evitar duplicación de importes ante eventuales múltiples joins en proveedores
+    cursor.execute(f'''
+        SELECT rubro, subrubro, prov_display,
+               SUM(monto_neto) as total,
+               COUNT(*) as comp_count
+        FROM (
+            SELECT c.id,
+                   COALESCE(
+                       NULLIF(MAX(CASE WHEN LOWER(TRIM(COALESCE(p.categoria, ''))) NOT IN ('', 'general') THEN TRIM(p.categoria) END), ''),
+                       NULLIF(TRIM(MAX(p.categoria)), ''),
+                       'General'
+                   ) as rubro,
+                   COALESCE(NULLIF(TRIM(MAX(p.subcategoria)), ''), 'Sin Subcategoría') as subrubro,
+                   COALESCE(
+                       NULLIF(TRIM(MAX(p.alias)), ''),
+                       NULLIF(TRIM(MAX(p.nombre)), ''),
+                       NULLIF(TRIM(c.denominacion_emisor), ''),
+                       'Desconocido'
+                   ) as prov_display,
+                   CASE WHEN {SQL_IS_NC_C} THEN -c.imp_total ELSE c.imp_total END as monto_neto
+            FROM arca_compras_csv c
+            LEFT JOIN proveedores p ON p.is_deleted = 0 AND (
+                (c.nro_doc_emisor IS NOT NULL AND c.nro_doc_emisor != '' AND REPLACE(p.cuit, '-', '') = REPLACE(c.nro_doc_emisor, '-', ''))
+                OR (TRIM(c.denominacion_emisor) = TRIM(p.nombre) COLLATE NOCASE)
+            )
+            {arca_where_sql}
+            GROUP BY c.id
+        ) subq
+        GROUP BY rubro, subrubro, prov_display
+    ''', arca_params)
+    arca_rows = cursor.fetchall()
+
+    pnr_where = ["1=1"]
+    pnr_params = []
+    if target_mes and target_mes != 'all':
+        pnr_where.append("pnr.fecha LIKE ?")
+        pnr_params.append(f"{target_mes}%")
+    if pnr_suc_clause:
+        pnr_where.append(pnr_suc_clause)
+        pnr_params.extend(pnr_suc_params)
+    pnr_where_sql = "WHERE " + " AND ".join(pnr_where)
+
+    cursor.execute(f'''
+        SELECT COALESCE(NULLIF(TRIM(pnr.categoria), ''), 'General') as rubro,
+               COALESCE(NULLIF(TRIM(pnr.subcategoria), ''), 'Sin Subcategoría') as subrubro,
+               COALESCE(NULLIF(TRIM(pnr.proveedor), ''), 'Pago No Registrado') as prov_display,
+               SUM(pnr.monto) as total,
+               COUNT(pnr.id) as comp_count
+        FROM pagos_no_registrados pnr
+        {pnr_where_sql}
+        GROUP BY rubro, subrubro, prov_display
+    ''', pnr_params)
+    pnr_rows = cursor.fetchall()
+
+    rubros_acc = {}
+    for row in list(arca_rows) + list(pnr_rows):
+        r_nom = str(row['rubro'] or 'General').strip() or 'General'
+        s_nom = str(row['subrubro'] or 'Sin Subcategoría').strip() or 'Sin Subcategoría'
+        p_nom = str(row['prov_display'] or 'Desconocido').strip() or 'Desconocido'
+        monto = float(row['total'] or 0.0)
+        cnt = int(row['comp_count'] or 0)
+
+        r_entry = rubros_acc.setdefault(r_nom, {
+            "total": 0.0,
+            "comp_count": 0,
+            "prov_totals": {},
+            "subs": {}
+        })
+        r_entry["total"] += monto
+        r_entry["comp_count"] += cnt
+        r_entry["prov_totals"][p_nom] = r_entry["prov_totals"].get(p_nom, 0.0) + monto
+
+        s_entry = r_entry["subs"].setdefault(s_nom, {
+            "total": 0.0,
+            "comp_count": 0,
+            "prov_totals": {}
+        })
+        s_entry["total"] += monto
+        s_entry["comp_count"] += cnt
+        s_entry["prov_totals"][p_nom] = s_entry["prov_totals"].get(p_nom, 0.0) + monto
+
+    return rubros_acc
+
+
+def compute_dashboard_rubro_analytics(cursor, mes='', sucursal_filtro='', categoria_filtro=''):
+    """
+    Calcula las estructuras ordenadas y accionables de rubros/subcategorías para el Dashboard:
+    - rubros_detalle (ordenado por total DESC, con subcategorías anidadas y delta vs. mes anterior)
+    - subrubros_detalle (lista plana ordenada por total DESC)
+    - top_categorias (Top 10 categorías o Top 10 subcategorías si hay categoría filtrada)
+    - rubros_insights (mayor gasto, concentración Top 3 / Top 7, mayor suba/baja vs mes anterior, alerta General)
+    """
+    curr_acc = _aggregate_period_rubros(cursor, mes, sucursal_filtro)
+    prev_mes = _get_previous_month_str(mes)
+    prev_acc = _aggregate_period_rubros(cursor, prev_mes, sucursal_filtro) if prev_mes else {}
+
+    gran_total_pos = sum(max(0.0, v["total"]) for v in curr_acc.values())
+    prev_total_pos = sum(max(0.0, v["total"]) for v in prev_acc.values()) if prev_acc else 0.0
+
+    def _calc_delta(curr_val, prev_val, has_prev_period):
+        if not has_prev_period:
+            return None, None, False
+        var_monto = round(curr_val - prev_val, 2)
+        if prev_val > 0.01:
+            var_pct = round(((curr_val - prev_val) / prev_val) * 100.0, 1)
+            return var_monto, var_pct, False
+        if curr_val > 0.01:
+            return var_monto, None, True
+        return 0.0, 0.0, False
+
+    has_prev = bool(prev_mes and prev_total_pos > 0.01)
+
+    rubros_detalle = []
+    subrubros_all = []
+
+    for r_nom, r_data in curr_acc.items():
+        r_total = round(r_data["total"], 2)
+        if r_total <= 0.009:
+            continue
+        r_comp = int(r_data["comp_count"])
+        prov_items = sorted(
+            [(k, round(v, 2)) for k, v in r_data["prov_totals"].items() if v > 0.009],
+            key=lambda x: -x[1]
+        )
+        r_provs_count = len(prov_items) or len(r_data["prov_totals"])
+        top_prov_name = prov_items[0][0] if prov_items else ''
+        top_prov_monto = prov_items[0][1] if prov_items else 0.0
+        top_prov_pct = round((top_prov_monto / r_total) * 100.0, 1) if r_total > 0 and top_prov_monto > 0 else 0.0
+
+        prev_r_total = round(prev_acc.get(r_nom, {}).get("total", 0.0), 2) if has_prev else 0.0
+        var_m, var_p, es_nuevo = _calc_delta(r_total, prev_r_total, has_prev)
+
+        r_pct = round((r_total / gran_total_pos) * 100.0, 1) if gran_total_pos > 0 else 0.0
+        r_ticket = round(r_total / r_comp, 2) if r_comp > 0 else 0.0
+
+        subs_list = []
+        prev_subs_map = (prev_acc.get(r_nom, {}).get("subs") or {}) if has_prev else {}
+        for s_nom, s_data in r_data["subs"].items():
+            s_total = round(s_data["total"], 2)
+            if s_total <= 0.009:
+                continue
+            s_comp = int(s_data["comp_count"])
+            s_provs = sorted(
+                [(k, round(v, 2)) for k, v in s_data["prov_totals"].items() if v > 0.009],
+                key=lambda x: -x[1]
+            )
+            s_top_prov = s_provs[0][0] if s_provs else ''
+            s_prev_tot = round(prev_subs_map.get(s_nom, {}).get("total", 0.0), 2) if has_prev else 0.0
+            s_vm, s_vp, s_nuevo = _calc_delta(s_total, s_prev_tot, has_prev)
+            s_label = f"{r_nom} > {s_nom}" if s_nom != 'Sin Subcategoría' else r_nom
+
+            sub_obj = {
+                "categoria": r_nom,
+                "nombre": s_nom,
+                "label": s_label,
+                "total": s_total,
+                "porcentaje": round((s_total / gran_total_pos) * 100.0, 1) if gran_total_pos > 0 else 0.0,
+                "porcentaje_rubro": round((s_total / r_total) * 100.0, 1) if r_total > 0 else 0.0,
+                "comprobantes_count": s_comp,
+                "proveedores_count": len(s_provs) or len(s_data["prov_totals"]),
+                "top_proveedor": s_top_prov,
+                "total_anterior": s_prev_tot if has_prev else None,
+                "variacion_monto": s_vm,
+                "variacion_pct": s_vp,
+                "es_nuevo_mes": s_nuevo,
+            }
+            subs_list.append(sub_obj)
+            subrubros_all.append(sub_obj)
+
+        subs_list.sort(key=lambda x: (-x["total"], x["nombre"].lower()))
+
+        rubros_detalle.append({
+            "nombre": r_nom,
+            "total": r_total,
+            "porcentaje": r_pct,
+            "comprobantes_count": r_comp,
+            "proveedores_count": r_provs_count,
+            "ticket_promedio": r_ticket,
+            "top_proveedor": top_prov_name,
+            "top_proveedor_monto": top_prov_monto,
+            "top_proveedor_pct": top_prov_pct,
+            "total_anterior": prev_r_total if has_prev else None,
+            "variacion_monto": var_m,
+            "variacion_pct": var_p,
+            "es_nuevo_mes": es_nuevo,
+            "subcategorias": subs_list,
+        })
+
+    rubros_detalle.sort(key=lambda x: (-x["total"], x["nombre"].lower()))
+    subrubros_all.sort(key=lambda x: (-x["total"], x["label"].lower()))
+
+    # Top Categorías (o Top Subcategorías si el usuario filtró una categoría específica)
+    cat_f = str(categoria_filtro or '').strip()
+    if cat_f and cat_f.lower() != 'all':
+        matched_r = next((r for r in rubros_detalle if r["nombre"].lower() == cat_f.lower()), None)
+        top_src = (matched_r["subcategorias"] if matched_r else [])[:10]
+        top_categorias = {
+            "mode": "subcategoria",
+            "filtro_categoria": matched_r["nombre"] if matched_r else cat_f,
+            "items": top_src,
+        }
+    else:
+        top_categorias = {
+            "mode": "categoria",
+            "filtro_categoria": "",
+            "items": [
+                {
+                    "nombre": r["nombre"],
+                    "label": r["nombre"],
+                    "total": r["total"],
+                    "porcentaje": r["porcentaje"],
+                    "comprobantes_count": r["comprobantes_count"],
+                    "proveedores_count": r["proveedores_count"],
+                    "top_proveedor": r["top_proveedor"],
+                    "total_anterior": r["total_anterior"],
+                    "variacion_monto": r["variacion_monto"],
+                    "variacion_pct": r["variacion_pct"],
+                    "es_nuevo_mes": r["es_nuevo_mes"],
+                }
+                for r in rubros_detalle[:10]
+            ],
+        }
+
+    # Insights ejecutivos para lectura rápida de decisión
+    top1 = None
+    if rubros_detalle:
+        r0 = rubros_detalle[0]
+        top1 = {
+            "nombre": r0["nombre"],
+            "total": r0["total"],
+            "porcentaje": r0["porcentaje"],
+            "top_proveedor": r0["top_proveedor"],
+        }
+
+    top3_pct = round(sum(r["porcentaje"] for r in rubros_detalle[:3]), 1)
+    top7_pct = round(sum(r["porcentaje"] for r in rubros_detalle[:7]), 1)
+
+    material_threshold = max(50000.0, gran_total_pos * 0.015)
+    mayor_suba = None
+    mayor_baja = None
+    if has_prev:
+        subas = [
+            r for r in rubros_detalle
+            if r["variacion_pct"] is not None and r["variacion_monto"] is not None
+            and r["variacion_monto"] > 0 and r["variacion_pct"] >= 5.0
+            and r["total"] >= material_threshold
+        ]
+        if not subas:
+            subas = [
+                r for r in rubros_detalle
+                if r["variacion_pct"] is not None and r["variacion_monto"] is not None and r["variacion_monto"] > 0
+            ]
+        if subas:
+            subas.sort(key=lambda x: (-x["variacion_monto"], -x["variacion_pct"]))
+            ms = subas[0]
+            mayor_suba = {
+                "nombre": ms["nombre"],
+                "total": ms["total"],
+                "total_anterior": ms["total_anterior"],
+                "variacion_monto": ms["variacion_monto"],
+                "variacion_pct": ms["variacion_pct"],
+            }
+
+        bajas = [
+            r for r in rubros_detalle
+            if r["variacion_pct"] is not None and r["variacion_monto"] is not None
+            and r["variacion_monto"] < 0 and (r["total_anterior"] or 0) >= material_threshold
+        ]
+        if bajas:
+            bajas.sort(key=lambda x: (x["variacion_monto"], x["variacion_pct"]))
+            mb = bajas[0]
+            mayor_baja = {
+                "nombre": mb["nombre"],
+                "total": mb["total"],
+                "total_anterior": mb["total_anterior"],
+                "variacion_monto": mb["variacion_monto"],
+                "variacion_pct": mb["variacion_pct"],
+            }
+
+    gen_entry = next((r for r in rubros_detalle if r["nombre"].lower() == 'general'), None)
+    rubros_insights = {
+        "prev_mes": prev_mes if has_prev else "",
+        "prev_mes_label": _format_month_short_es(prev_mes) if has_prev else "",
+        "gran_total_rubros": round(gran_total_pos, 2),
+        "total_rubros_activos": len(rubros_detalle),
+        "top1": top1,
+        "top3_porcentaje": top3_pct,
+        "top7_porcentaje": top7_pct,
+        "mayor_suba": mayor_suba,
+        "mayor_baja": mayor_baja,
+        "general_monto": gen_entry["total"] if gen_entry else 0.0,
+        "general_porcentaje": gen_entry["porcentaje"] if gen_entry else 0.0,
+    }
+
+    return {
+        "rubros_detalle": rubros_detalle,
+        "subrubros_detalle": subrubros_all,
+        "top_categorias": top_categorias,
+        "rubros_insights": rubros_insights,
+    }
+
+
+
 

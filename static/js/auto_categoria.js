@@ -802,8 +802,9 @@
 
             <!-- Formulario Editable -->
             <div style="background: #ffffff; border: 1.5px solid #c7d2fe; border-radius: 10px; padding: 1rem;">
-                <div class="ac-section-label" style="color: #4338ca; margin-bottom: 10px;">
-                    <i class="fa-solid fa-pen-to-square"></i> Clasificación a Aplicar en el ERP (Podés editarla libremente antes de guardar)
+                <div class="ac-section-label" style="color: #4338ca; margin-bottom: 10px; justify-content: space-between; flex-wrap: wrap;">
+                    <span><i class="fa-solid fa-pen-to-square"></i> Clasificación a Aplicar en el ERP (Podés editarla libremente antes de guardar)</span>
+                    ${sug.normalizado_desde ? `<span class="ac-pill" style="background: #ecfeff; color: #0e7490; border: 1px solid #a5f3fc; text-transform: none; letter-spacing: 0;" title="El Filtro Normalizador unificó una categoría redundante"><i class="fa-solid fa-filter"></i> Normalizado: ${esc(sug.normalizado_desde)}</span>` : ''}
                 </div>
                 <div class="ac-edit-grid">
                     <div>
@@ -1349,6 +1350,7 @@
             <td>
                 <input type="text" id="ac-b-cat-${idx}" class="ac-input-sm" list="ac-cat-datalist" value="${esc(item.categoria)}" placeholder="Categoría...">
                 <div id="ac-b-cat-badge-${idx}" style="margin-top: 4px;">${getCategoryStatusBadge(item.categoria)}</div>
+                ${sug.normalizado_desde ? `<div style="margin-top: 3px;"><span class="ac-pill" style="background: #ecfeff; color: #0e7490; border: 1px solid #a5f3fc; font-size: 0.65rem;" title="${esc(sug.normalizado_desde)}"><i class="fa-solid fa-filter"></i> Normalizado</span></div>` : ''}
             </td>
             <td>
                 <input type="text" id="ac-b-sub-${idx}" class="ac-input-sm" list="${subListId}" value="${esc(item.subcategoria)}" placeholder="Subcategoría...">

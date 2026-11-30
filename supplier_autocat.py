@@ -8,6 +8,7 @@ import requests
 
 import config
 import db_manager
+import category_normalizer
 
 PRIMARY_MODEL = os.environ.get("GEMINI_AUTOCAT_MODEL", "gemini-4-hydrogen").strip() or "gemini-4-hydrogen"
 FALLBACK_MODEL = "gemini-3.8-flash"
@@ -108,13 +109,16 @@ Identificá el CUIT, el rubro principal y los subrubros (con código de activida
 Datos disponibles del proveedor en nuestro ERP:
 {extra_ctx}
 
-Categorías y subcategorías existentes actualmente en el ERP (úsalas como referencia de estilo y reutilizalas SI coinciden con precisión para evitar duplicados por plural o tildes, pero tenés TOTAL LIBERTAD para proponer una nueva categoría principal y/o una nueva subcategoría más precisa según la actividad ARCA y el rubro comercial real de la empresa):
+Categorías y subcategorías canónicas existentes actualmente en el ERP:
 {cats_ref}
 
-Instrucciones obligatorias de investigación y clasificación:
+Instrucciones obligatorias de investigación y clasificación (Modo Híbrido Inteligente):
 1. PRIMERO realizá búsquedas web en Google para verificar los registros públicos de ARCA / AFIP de Argentina (padrón de actividades CLAE F.883, CUIT Online, Boletín Oficial, sitio comercial oficial) usando el CUIT y la Razón Social de este proveedor.
-2. En "categoria_sugerida", proponé un rubro principal claro, conciso y práctico para gestión de compras/gastos (1 a 3 palabras en formato Title Case, ej: "Carnes", "Bebidas", "Servicios & Mantenimiento", "Seguridad", "Combustibles", "Logística", "Tecnología & Sistemas", "Almacén", "Construcción & Ferretería"). No uses "General" salvo que sea imposible identificar a qué se dedica.
-3. En "subcategoria_sugerida", proponé un subrubro específico y útil (1 a 3 palabras en formato Title Case, ej: "Vacuno", "Gaseosa", "Monitoreo Alarmas", "Peajes", "Telecomunicaciones", "Software Gastronómico", "Fiambres", "Panificados"). Evitá copiar textos largos del CLAE literal como subcategoría; sintetizalo en un nombre limpio para el ERP.
+2. REGLA ESTRICTA ANTI-DUPLICADOS en "categoria_sugerida":
+   - PRIORIZÁ SIEMPRE elegir una categoría principal YA EXISTENTE de la lista superior (con su ortografía exacta) siempre que el rubro del proveedor encaje allí.
+   - PROHIBIDO inventar variaciones redundantes, sinónimos o permutaciones con "&" de categorías existentes (ej.: NO crees "Librería" si existe "Librería & Oficina", NO crees "Tecnología & Electrónica" o "Audio & Electrónica" si existe "Tecnología & Sistemas", NO crees "Equipamiento Gastronómico" o "Equipamiento & Bazar" si existe "Equipamiento & Maquinaria", NO crees "Farmacia & Salud" si existe "Salud & Farmacia", NO crees "Electricidad & Iluminación" si existe "Construcción & Ferretería"). Colocá esa especificidad en "subcategoria_sugerida".
+   - Solo proponé una categoría principal nueva si el rubro comercial es completamente ajeno a TODAS las categorías principales listadas. No uses "General" salvo que sea imposible identificar a qué se dedica.
+3. En "subcategoria_sugerida", reutilizá una subcategoría existente de esa categoría padre si coincide (evitando duplicados por singular/plural o tildes, ej. usar "Estaciones de Servicio" y no "Estación De Servicio"), o proponé una subcategoría nueva concisa y útil (1 a 3 palabras en Title Case). Evitá copiar textos largos literales del CLAE.
 4. En "confianza":
    - "alta": encontraste el registro fiscal ARCA/AFIP (CUIT y actividad) o la empresa es inequívocamente conocida en Argentina.
    - "media": inferencia sólida por razón social/alias/referencias comerciales parciales sin confirmación completa de código CLAE.
@@ -454,9 +458,15 @@ def analyze_supplier(prov_id):
     existing_cuit = normalize_cuit(supplier.get("cuit") or "")
     detected_cuit = normalize_cuit(data_parsed.get("cuit_detectado") or "") or existing_cuit
 
-    cat_sug, sub_sug, is_new_cat, is_new_sub = _match_against_tree(
+    # Filtro Normalizador Híbrido: evita categorías/subcategorías redundantes en corridas individuales o masivas
+    norm_pair = category_normalizer.normalize_category_pair(
         data_parsed.get("categoria_sugerida"),
         data_parsed.get("subcategoria_sugerida"),
+        existing_tree=categories_tree,
+    )
+    cat_sug, sub_sug, is_new_cat, is_new_sub = _match_against_tree(
+        norm_pair["categoria"],
+        norm_pair["subcategoria"],
         categories_tree,
     )
 
@@ -483,6 +493,7 @@ def analyze_supplier(prov_id):
         "subcategoria_sugerida": sub_sug,
         "es_categoria_nueva": is_new_cat,
         "es_subcategoria_nueva": is_new_sub,
+        "normalizado_desde": norm_pair.get("normalizado_desde", ""),
         "confianza": confianza,
         "justificacion": justificacion,
         "fuente_web": used_search,
@@ -558,6 +569,11 @@ def apply_auto_categories(items):
         raw_sub = re.sub(r"\s+", " ", str(item.get("subcategoria") or "")).strip()
         raw_cuit = normalize_cuit(item.get("cuit") or "")
         arca_info = item.get("arca_info")
+
+        if raw_cat and not db_manager.is_generic_category(raw_cat) and not item.get("skip_normalizer"):
+            norm_res = category_normalizer.normalize_category_pair(raw_cat, raw_sub, existing_tree=tree_before)
+            raw_cat = norm_res["categoria"]
+            raw_sub = norm_res["subcategoria"]
 
         if not raw_cat:
             raw_cat = "General"

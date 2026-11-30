@@ -22,6 +22,7 @@ load_dotenv()
 import db_manager
 import firebase_sync
 import supplier_autocat
+import category_normalizer
 
 try:
     db_manager.init_db()
@@ -1252,6 +1253,17 @@ def api_delete_categoria(cat_id):
     return jsonify({"success": True, "message": "Categoría eliminada exitosamente"})
 
 
+@app.route('/api/categorias/consolidar/preview', methods=['GET'])
+def api_categorias_consolidar_preview():
+    return jsonify(category_normalizer.preview_consolidation())
+
+
+@app.route('/api/categorias/consolidar/aplicar', methods=['POST'])
+def api_categorias_consolidar_aplicar():
+    res = category_normalizer.execute_consolidation(sync_firebase=True)
+    return jsonify(res)
+
+
 @app.route('/api/proveedores/<int:prov_id>/categoria', methods=['POST'])
 def api_update_proveedor_categoria(prov_id):
     data = request.json or {}
@@ -1785,6 +1797,13 @@ def api_dashboard_stats():
     pnr_cnt = int(pnr_r[1] or 0) if pnr_r else 0
     total_consolidado = gran_total + pnr_tot
 
+    rubro_analytics = db_manager.compute_dashboard_rubro_analytics(
+        cursor,
+        mes=mes,
+        sucursal_filtro=sucursal_filtro,
+        categoria_filtro=categoria_filtro,
+    )
+
     conn.close()
     tree = db_manager.get_categories_tree()
 
@@ -1794,6 +1813,10 @@ def api_dashboard_stats():
         "gastos_metodo": gastos_metodo,
         "gastos_rubro": gastos_rubro,
         "gastos_subrubro": gastos_subrubro,
+        "rubros_detalle": rubro_analytics["rubros_detalle"],
+        "subrubros_detalle": rubro_analytics["subrubros_detalle"],
+        "top_categorias": rubro_analytics["top_categorias"],
+        "rubros_insights": rubro_analytics["rubros_insights"],
         "top_proveedores": top_proveedores,
         "ranking_proveedores": ranking_completo,
         "mapa_calor": mapa_calor,

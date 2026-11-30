@@ -305,6 +305,305 @@
             justify-content: space-between;
             align-items: center;
         }
+
+        .dashboard-top-pair {
+            grid-column: 1 / -1;
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(420px, 1fr));
+            gap: 1.5rem;
+        }
+        @media (max-width: 520px) {
+            .dashboard-top-pair { grid-template-columns: 1fr; }
+        }
+
+        .rubro-scope-group {
+            display: inline-flex;
+            align-items: center;
+            background: #f1f5f9;
+            border: 1px solid #cbd5e1;
+            border-radius: 8px;
+            padding: 2px;
+            gap: 2px;
+        }
+        .scope-pill-btn {
+            border: none;
+            background: transparent;
+            color: #475569;
+            font-weight: 700;
+            font-size: 0.76rem;
+            padding: 4px 9px;
+            border-radius: 6px;
+            cursor: pointer;
+            transition: all 0.15s;
+            white-space: nowrap;
+        }
+        .scope-pill-btn:hover { color: #0f172a; background: #e2e8f0; }
+        .scope-pill-btn.active {
+            background: #0f172a;
+            color: #ffffff;
+            box-shadow: 0 1px 2px rgba(15, 23, 42, 0.15);
+        }
+
+        .rubro-insights-bar {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+            gap: 10px;
+            margin-bottom: 1.15rem;
+        }
+        .rubro-insight-card {
+            display: flex;
+            align-items: flex-start;
+            gap: 9px;
+            padding: 0.65rem 0.85rem;
+            border-radius: 10px;
+            border: 1px solid #e2e8f0;
+            background: #f8fafc;
+            color: #0f172a;
+        }
+        .rubro-insight-card.insight-danger { background: #fef2f2; border-color: #fecaca; }
+        .rubro-insight-card.insight-warn { background: #fffbeb; border-color: #fde68a; }
+        .rubro-insight-card.insight-info { background: #eff6ff; border-color: #bfdbfe; }
+        .rubro-insight-card.insight-ok { background: #ecfdf5; border-color: #a7f3d0; }
+        .rubro-insight-label {
+            font-size: 0.69rem;
+            font-weight: 800;
+            text-transform: uppercase;
+            letter-spacing: 0.03em;
+            color: #475569;
+        }
+        .rubro-insight-value {
+            font-size: 0.86rem;
+            font-weight: 800;
+            color: #0f172a;
+            line-height: 1.3;
+            margin-top: 2px;
+        }
+        .rubro-insight-meta {
+            font-size: 0.74rem;
+            font-weight: 600;
+            color: #475569;
+            margin-top: 2px;
+        }
+
+        .rubro-visual-grid {
+            display: grid;
+            grid-template-columns: minmax(290px, 43%) 1fr;
+            gap: 1.4rem;
+            align-items: center;
+        }
+        @media (max-width: 960px) {
+            .rubro-visual-grid { grid-template-columns: 1fr; }
+        }
+
+        .rubro-kpi-breakdown {
+            max-height: 330px;
+            overflow-y: auto;
+            display: flex;
+            flex-direction: column;
+            gap: 6px;
+            padding-right: 4px;
+        }
+        .rubro-kpi-row {
+            display: flex;
+            flex-direction: column;
+            gap: 4px;
+            padding: 0.55rem 0.75rem;
+            border: 1px solid #e2e8f0;
+            border-radius: 9px;
+            background: #ffffff;
+            cursor: pointer;
+            transition: border-color 0.15s, background-color 0.15s, transform 0.1s;
+        }
+        .rubro-kpi-row:hover {
+            border-color: #93c5fd;
+            background: #f8fbff;
+            transform: translateX(2px);
+        }
+        .rubro-kpi-row.is-otros {
+            background: #f8fafc;
+            border-style: dashed;
+            border-color: #cbd5e1;
+        }
+        .rubro-kpi-row-top {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 8px;
+        }
+        .rubro-kpi-name {
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            font-weight: 800;
+            font-size: 0.85rem;
+            color: #0f172a;
+            min-width: 0;
+        }
+        .rubro-kpi-dot {
+            width: 11px;
+            height: 11px;
+            border-radius: 3px;
+            flex-shrink: 0;
+        }
+        .rubro-kpi-amounts {
+            display: flex;
+            align-items: center;
+            gap: 7px;
+            flex-shrink: 0;
+        }
+        .rubro-kpi-bar-bg {
+            width: 100%;
+            height: 5px;
+            background: #f1f5f9;
+            border-radius: 999px;
+            overflow: hidden;
+        }
+        .rubro-kpi-bar-fill {
+            height: 100%;
+            border-radius: 999px;
+            transition: width 0.25s ease;
+        }
+        .rubro-kpi-meta {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 8px;
+            font-size: 0.72rem;
+            color: #64748b;
+            font-weight: 600;
+            flex-wrap: wrap;
+        }
+
+        .delta-pill {
+            display: inline-flex;
+            align-items: center;
+            gap: 3px;
+            padding: 1px 6px;
+            border-radius: 999px;
+            font-size: 0.7rem;
+            font-weight: 800;
+            white-space: nowrap;
+        }
+        .delta-pill-up-high { background: #fee2e2; color: #b91c1c; border: 1px solid #fca5a5; }
+        .delta-pill-up { background: #fef3c7; color: #b45309; border: 1px solid #fcd34d; }
+        .delta-pill-down { background: #dcfce7; color: #15803d; border: 1px solid #86efac; }
+        .delta-pill-new { background: #eef2ff; color: #4338ca; border: 1px solid #c7d2fe; }
+        .delta-pill-flat { background: #f1f5f9; color: #475569; border: 1px solid #cbd5e1; }
+
+        /* Filtro Jerárquico Estilo Excel */
+        .excel-filter-panel {
+            margin-top: 1.2rem;
+            border: 1px solid #cbd5e1;
+            border-radius: 10px;
+            background: #f8fafc;
+            overflow: hidden;
+        }
+        .excel-filter-header {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            flex-wrap: wrap;
+            gap: 8px;
+            padding: 0.7rem 0.95rem;
+            background: #f1f5f9;
+            border-bottom: 1px solid #cbd5e1;
+        }
+        .excel-filter-toolbar {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            flex-wrap: wrap;
+            gap: 8px;
+            padding: 0.65rem 0.95rem;
+            background: #ffffff;
+            border-bottom: 1px solid #e2e8f0;
+        }
+        .excel-quick-btn {
+            border: 1px solid #cbd5e1;
+            background: #ffffff;
+            color: #334155;
+            font-weight: 700;
+            font-size: 0.75rem;
+            padding: 4px 8px;
+            border-radius: 6px;
+            cursor: pointer;
+            transition: all 0.12s;
+            white-space: nowrap;
+        }
+        .excel-quick-btn:hover { background: #f1f5f9; color: #0f172a; border-color: #94a3b8; }
+        .excel-quick-btn.active { background: #eff6ff; color: #1d4ed8; border-color: #93c5fd; }
+        .excel-filter-tree {
+            max-height: 245px;
+            overflow-y: auto;
+            padding: 0.75rem 0.95rem;
+            background: #f8fafc;
+        }
+        .excel-cat-grid {
+            display: grid;
+            grid-template-columns: repeat(auto-fill, minmax(265px, 1fr));
+            gap: 6px;
+        }
+        .excel-cat-grid.tree-mode {
+            grid-template-columns: repeat(auto-fill, minmax(310px, 1fr));
+        }
+        .excel-cat-node {
+            background: #ffffff;
+            border: 1px solid #e2e8f0;
+            border-radius: 8px;
+            padding: 0.42rem 0.6rem;
+            transition: border-color 0.12s;
+        }
+        .excel-cat-node.is-checked { border-color: #bfdbfe; background: #ffffff; }
+        .excel-cat-node.is-unchecked { opacity: 0.72; background: #f8fafc; }
+        .excel-cat-row {
+            display: flex;
+            align-items: center;
+            gap: 6px;
+            font-size: 0.8rem;
+            color: #0f172a;
+        }
+        .excel-cat-row input[type="checkbox"],
+        .excel-sub-row input[type="checkbox"] {
+            accent-color: #2563eb;
+            width: 15px;
+            height: 15px;
+            cursor: pointer;
+            flex-shrink: 0;
+        }
+        .excel-expand-btn {
+            border: none;
+            background: transparent;
+            color: #64748b;
+            width: 18px;
+            height: 18px;
+            padding: 0;
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            cursor: pointer;
+            border-radius: 4px;
+            flex-shrink: 0;
+            font-size: 0.72rem;
+        }
+        .excel-expand-btn:hover { background: #e2e8f0; color: #0f172a; }
+        .excel-sub-list {
+            margin-top: 5px;
+            padding-top: 5px;
+            padding-left: 20px;
+            border-top: 1px dashed #e2e8f0;
+            display: flex;
+            flex-direction: column;
+            gap: 4px;
+        }
+        .excel-sub-row {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 6px;
+            font-size: 0.75rem;
+            color: #334155;
+            font-weight: 600;
+        }
         .btn-copy-transparent {
             background: transparent;
             border: none;
@@ -1301,35 +1600,115 @@
                     </div>
                 </div>
 
-                <!-- Gráfico 4: Top Proveedores -->
-                <div class="chart-card">
-                    <div class="chart-card-title">
-                        <span><i class="fa-solid fa-ranking-star" style="color: var(--purple-accent);"></i> <span id="title-top-proveedores">Top Proveedores</span></span>
-                        <small id="sub-top-proveedores" style="color: #64748b; font-weight: 600;">Mayores importes facturados</small>
+                <!-- Fila Equilibrada 50/50: Top Proveedores + Top Categorías -->
+                <div class="dashboard-top-pair">
+                    <!-- Gráfico 4A: Top Proveedores -->
+                    <div class="chart-card">
+                        <div class="chart-card-title">
+                            <span><i class="fa-solid fa-ranking-star" style="color: var(--purple-accent);"></i> <span id="title-top-proveedores">Top Proveedores</span></span>
+                            <small id="sub-top-proveedores" style="color: #64748b; font-weight: 600;">Mayores importes facturados</small>
+                        </div>
+                        <div style="height: 290px; position: relative;">
+                            <canvas id="chart-top-proveedores"></canvas>
+                        </div>
                     </div>
-                    <div style="height: 280px; position: relative;">
-                        <canvas id="chart-top-proveedores"></canvas>
+
+                    <!-- Gráfico 4B: Top Categorías -->
+                    <div class="chart-card">
+                        <div class="chart-card-title">
+                            <span><i class="fa-solid fa-layer-group" style="color: #0d9488;"></i> <span id="title-top-categorias">Top Categorías</span></span>
+                            <small id="sub-top-categorias" style="color: #64748b; font-weight: 600;">Top 10 rubros por gasto</small>
+                        </div>
+                        <div style="height: 290px; position: relative;">
+                            <canvas id="chart-top-categorias"></canvas>
+                        </div>
                     </div>
                 </div>
 
-                <!-- Gráfico 5: Desglose por Rubro / Subcategoría de Proveedor -->
+                <!-- Gráfico 5: Análisis Ejecutivo de Gastos por Rubro / Categoría de Proveedor + Filtro Estilo Excel -->
                 <div class="chart-card" style="grid-column: 1 / -1;">
-                    <div class="chart-card-title" style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px;">
+                    <div class="chart-card-title" style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px;">
                         <div>
-                            <span><i class="fa-solid fa-tags" style="color: #06b6d4;"></i> <span id="title-chart-rubro">Gastos por Rubro / Categoría de Proveedor</span></span>
-                            <small style="color: #64748b; font-weight: 600; display: block; margin-top: 2px;">💡 Haga clic en un sector del gráfico para filtrar automáticamente el ranking por ese rubro.</small>
+                            <span><i class="fa-solid fa-chart-pie" style="color: #0284c7;"></i> <span id="title-chart-rubro">Gastos por Rubro / Categoría de Proveedor</span></span>
+                            <small style="color: #64748b; font-weight: 600; display: block; margin-top: 2px;">Detectá dónde se concentra el gasto y qué rubros crecieron respecto al mes anterior. Hacé clic en un rubro o en "Otros" para explorar.</small>
                         </div>
-                        <div style="display: flex; gap: 6px;">
-                            <button id="btn-view-rubro-cat" class="btn btn-sm" style="background: var(--primary-accent); color: #ffffff; border: none; font-weight: 700; border-radius: 6px; padding: 4px 10px; font-size: 0.78rem; cursor: pointer;" onclick="setRubroViewMode('categoria')">
-                                <i class="fa-solid fa-layer-group"></i> Por Rubro Principal
-                            </button>
-                            <button id="btn-view-rubro-sub" class="btn btn-sm" style="background: #f1f5f9; color: #475569; border: 1px solid #cbd5e1; font-weight: 700; border-radius: 6px; padding: 4px 10px; font-size: 0.78rem; cursor: pointer;" onclick="setRubroViewMode('subcategoria')">
-                                <i class="fa-solid fa-sitemap"></i> Por Subcategoría
-                            </button>
+                        <div style="display: flex; gap: 8px; flex-wrap: wrap; align-items: center;">
+                            <!-- Controles rápidos de alcance (Top 7 por defecto) -->
+                            <div class="rubro-scope-group" role="group" aria-label="Alcance del gráfico circular">
+                                <button type="button" id="btn-scope-top7_otros" class="scope-pill-btn active" onclick="setRubroScope('top7_otros')" title="Mostrar los 7 rubros con mayor consumo + sector agrupado Otros">Top 7 + Otros</button>
+                                <button type="button" id="btn-scope-top7" class="scope-pill-btn" onclick="setRubroScope('top7')" title="Mostrar únicamente los 7 rubros con mayor consumo">Solo Top 7</button>
+                                <button type="button" id="btn-scope-top12" class="scope-pill-btn" onclick="setRubroScope('top12')" title="Mostrar los 12 rubros con mayor consumo + Otros">Top 12</button>
+                                <button type="button" id="btn-scope-all" class="scope-pill-btn" onclick="setRubroScope('all')" title="Mostrar todas las categorías">Todos</button>
+                            </div>
+                            <!-- Toggle Rubro vs Subcategoría -->
+                            <div style="display: flex; gap: 5px;">
+                                <button id="btn-view-rubro-cat" class="btn btn-sm" style="background: var(--primary-accent); color: #ffffff; border: none; font-weight: 700; border-radius: 7px; padding: 5px 10px; font-size: 0.77rem; cursor: pointer;" onclick="setRubroViewMode('categoria')">
+                                    <i class="fa-solid fa-layer-group"></i> Por Rubro Principal
+                                </button>
+                                <button id="btn-view-rubro-sub" class="btn btn-sm" style="background: #f1f5f9; color: #475569; border: 1px solid #cbd5e1; font-weight: 700; border-radius: 7px; padding: 5px 10px; font-size: 0.77rem; cursor: pointer;" onclick="setRubroViewMode('subcategoria')">
+                                    <i class="fa-solid fa-sitemap"></i> Por Subcategoría
+                                </button>
+                            </div>
                         </div>
                     </div>
-                    <div style="height: 320px; position: relative;">
-                        <canvas id="chart-rubro"></canvas>
+
+                    <!-- Tira de Insights Ejecutivos (KPIs de decisión rápida) -->
+                    <div id="rubro-insights-bar" class="rubro-insights-bar"></div>
+
+                    <!-- Cuerpo 2 columnas: Doughnut a la izquierda + Desglose Accionable a la derecha -->
+                    <div class="rubro-visual-grid">
+                        <div style="height: 315px; position: relative; padding: 6px;">
+                            <canvas id="chart-rubro"></canvas>
+                        </div>
+                        <div id="rubro-kpi-breakdown" class="rubro-kpi-breakdown">
+                            <div style="text-align: center; color: #64748b; padding: 2rem; font-size: 0.84rem;">Cargando desglose por rubros...</div>
+                        </div>
+                    </div>
+
+                    <!-- Filtro Jerárquico Estilo Excel debajo del Gráfico Circular -->
+                    <div id="rubro-excel-filter-panel" class="excel-filter-panel">
+                        <div class="excel-filter-header">
+                            <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
+                                <span style="font-weight: 800; font-size: 0.83rem; color: #0f172a;">
+                                    <i class="fa-solid fa-table-cells" style="color: #15803d;"></i> Filtro de Rubros &amp; Subcategorías (Estilo Excel)
+                                </span>
+                                <span id="excel-filter-summary" style="font-size: 0.76rem; font-weight: 700; color: #334155; background: #ffffff; border: 1px solid #cbd5e1; padding: 2px 8px; border-radius: 999px;">Cargando...</span>
+                            </div>
+                            <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap;">
+                                <button type="button" id="btn-excel-apply-ranking" class="btn btn-sm" onclick="applyExcelSelectionToRanking()" style="background: #2563eb; color: #ffffff; border: none; font-weight: 700; font-size: 0.76rem; padding: 4px 10px; border-radius: 6px; cursor: pointer;" title="Filtrar también la tabla inferior de Ranking de Proveedores con las casillas marcadas">
+                                    <i class="fa-solid fa-filter"></i> Aplicar al Ranking
+                                </button>
+                                <button type="button" id="btn-excel-toggle-collapse" class="excel-quick-btn" onclick="toggleExcelFilterPanel()" title="Mostrar u ocultar el listado de casillas">
+                                    <i class="fa-solid fa-chevron-up"></i> Ocultar
+                                </button>
+                            </div>
+                        </div>
+
+                        <div id="excel-filter-collapsible">
+                            <div class="excel-filter-toolbar">
+                                <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap; flex: 1; min-width: 240px;">
+                                    <input type="text" id="excel-filter-search" class="form-control" placeholder="🔍 Buscar categoría o subcategoría..." oninput="renderExcelRubroFilter()" style="width: 235px; max-width: 100%; padding: 0.34rem 0.65rem; border-radius: 6px; border: 1px solid #cbd5e1; font-size: 0.79rem; font-weight: 600; color: #0f172a; background: #ffffff;">
+                                    <button type="button" class="excel-quick-btn" onclick="excelSelectAll()" title="Seleccionar todas las categorías visibles"><i class="fa-regular fa-square-check"></i> Todo</button>
+                                    <button type="button" class="excel-quick-btn" onclick="excelClearAll()" title="Desmarcar todas las casillas"><i class="fa-regular fa-square"></i> Limpiar</button>
+                                    <button type="button" class="excel-quick-btn" onclick="excelSelectTopN(7)" title="Marcar los 7 rubros con mayor gasto"><i class="fa-solid fa-arrow-up-wide-short"></i> Top 7</button>
+                                    <button type="button" class="excel-quick-btn" onclick="excelExcludeGeneral()" title="Quitar 'General' para ver rubros clasificados sin distorsión"><i class="fa-solid fa-ban"></i> Sin General</button>
+                                </div>
+                                <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap;">
+                                    <div class="rubro-scope-group" role="group" aria-label="Nivel de filtro Excel">
+                                        <button type="button" id="btn-excel-lvl-cat" class="scope-pill-btn active" onclick="setExcelFilterMode('cat')">Solo Categorías</button>
+                                        <button type="button" id="btn-excel-lvl-catsub" class="scope-pill-btn" onclick="setExcelFilterMode('catsub')">Cat + Subcategorías</button>
+                                    </div>
+                                    <select id="excel-filter-sort" class="form-control" onchange="renderExcelRubroFilter()" style="padding: 0.3rem 0.55rem; border-radius: 6px; border: 1px solid #cbd5e1; font-size: 0.76rem; font-weight: 700; color: #0f172a; background: #ffffff;" title="Ordenar listado del filtro">
+                                        <option value="amount_desc">Orden: Mayor gasto ↓</option>
+                                        <option value="delta_desc">Orden: Mayor suba % ↑</option>
+                                        <option value="alpha_asc">Orden: A → Z</option>
+                                    </select>
+                                </div>
+                            </div>
+                            <div id="excel-filter-tree" class="excel-filter-tree">
+                                <div style="text-align: center; color: #64748b; padding: 1rem; font-size: 0.8rem;">Cargando categorías...</div>
+                            </div>
+                        </div>
                     </div>
                 </div>
             </div>
@@ -1338,9 +1717,10 @@
             <div class="glass-card" style="background: #ffffff; border: 1px solid #e2e8f0; border-radius: 12px; padding: 1.5rem; margin-top: 1.5rem; box-shadow: 0 1px 3px rgba(0,0,0,0.02);">
                 <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 1rem; margin-bottom: 1.2rem;">
                     <div>
-                        <div style="display: flex; align-items: center; gap: 8px;">
+                        <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
                             <h3 style="font-size: 1.15rem; font-weight: 800; margin: 0;" id="ranking-header-title">🏆 Ranking de Consumo & Facturación por Proveedor</h3>
                             <span id="ranking-count-badge" class="badge" style="background: #e0e7ff; color: #3730a3; font-weight: 700; font-size: 0.8rem; padding: 3px 8px; border-radius: 999px;">0 proveedores</span>
+                            <span id="ranking-excel-badge" style="display: none;"></span>
                         </div>
                         <p style="color: #64748b; font-size: 0.85rem; margin: 4px 0 0;" id="ranking-header-subtitle">Listado ordenado por mayor volumen de facturación según los filtros aplicados.</p>
                     </div>
@@ -1699,9 +2079,14 @@
                             <p style="margin: 2px 0 0; color: #64748b; font-size: 0.8rem;">Cree y elimine rubros (ej: Carnes, Limpieza) y sus subcategorías (ej: Vacuno, Químicos) sincronizados con Firebase.</p>
                         </div>
                     </div>
-                    <button class="btn btn-sm" style="background: #f1f5f9; border: 1px solid #cbd5e1; font-weight: 700; color: #334155; padding: 6px 12px; border-radius: 8px;">
-                        <span id="cat-mgr-toggle-text"><i class="fa-solid fa-chevron-down"></i> Mostrar Panel</span>
-                    </button>
+                    <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
+                        <button type="button" class="btn btn-sm" style="background: #ecfeff; border: 1px solid #67e8f9; font-weight: 700; color: #0e7490; padding: 6px 12px; border-radius: 8px; cursor: pointer;" onclick="event.stopPropagation(); openConsolidarCategoriasModal();" title="Detectar y unificar categorías y subcategorías redundantes con vista previa">
+                            <i class="fa-solid fa-broom"></i> Consolidar Rubros
+                        </button>
+                        <button class="btn btn-sm" style="background: #f1f5f9; border: 1px solid #cbd5e1; font-weight: 700; color: #334155; padding: 6px 12px; border-radius: 8px;">
+                            <span id="cat-mgr-toggle-text"><i class="fa-solid fa-chevron-down"></i> Mostrar Panel</span>
+                        </button>
+                    </div>
                 </div>
 
                 <!-- Contenido colapsable del gestor -->
@@ -2535,6 +2920,38 @@
                 <button type="button" onclick="closeModalFiscalWiki()" style="background: #2563eb; color: #ffffff; border: none; border-radius: 8px; padding: 0.55rem 1.25rem; font-weight: 700; cursor: pointer;">
                     Entendido
                 </button>
+            </div>
+        </div>
+    </div>
+
+    <!-- Modal: Consolidar Categorías & Subcategorías Redundantes -->
+    <div id="modal-consolidar-categorias" class="auth-overlay" style="display: none; z-index: 10040;">
+        <div class="auth-card" style="max-width: 820px; width: 95vw; max-height: 90vh; display: flex; flex-direction: column; text-align: left; padding: 0; overflow: hidden; background: #ffffff; color: #0f172a; border: 1px solid #cbd5e1;">
+            <div style="display: flex; justify-content: space-between; align-items: center; gap: 10px; padding: 1.05rem 1.35rem; background: linear-gradient(135deg, #f8fafc 0%, #ecfeff 100%); border-bottom: 1px solid #e2e8f0;">
+                <div style="display: flex; align-items: center; gap: 10px;">
+                    <div style="width: 36px; height: 36px; border-radius: 9px; background: #0e7490; color: #ffffff; display: flex; align-items: center; justify-content: center; font-size: 1rem;">
+                        <i class="fa-solid fa-broom"></i>
+                    </div>
+                    <div>
+                        <h3 style="margin: 0; font-size: 1.06rem; font-weight: 800; color: #0f172a;">Consolidar Categorías &amp; Subcategorías Redundantes</h3>
+                        <p style="margin: 2px 0 0; font-size: 0.78rem; color: #475569; font-weight: 600;">Unifica rubros repetidos y sinónimos en SQLite + Firebase conservando la granularidad en subcategorías.</p>
+                    </div>
+                </div>
+                <button type="button" onclick="closeConsolidarCategoriasModal()" style="background: #ffffff; border: 1px solid #cbd5e1; border-radius: 8px; width: 32px; height: 32px; cursor: pointer; color: #475569; font-size: 1.1rem;">&times;</button>
+            </div>
+            <div id="consolidar-cat-body" style="padding: 1.2rem 1.35rem; overflow-y: auto; flex: 1; background: #ffffff; color: #0f172a;">
+                <div style="text-align: center; padding: 2rem; color: #475569; font-weight: 600;">
+                    <i class="fa-solid fa-spinner fa-spin"></i> Analizando categorías y proveedores...
+                </div>
+            </div>
+            <div id="consolidar-cat-footer" style="display: flex; justify-content: space-between; align-items: center; gap: 10px; padding: 0.9rem 1.35rem; background: #f8fafc; border-top: 1px solid #e2e8f0; flex-wrap: wrap;">
+                <span id="consolidar-cat-status" style="font-size: 0.78rem; color: #475569; font-weight: 600;"></span>
+                <div style="display: flex; gap: 8px;">
+                    <button type="button" class="btn btn-sm" onclick="closeConsolidarCategoriasModal()" style="background: #ffffff; color: #334155; border: 1px solid #cbd5e1; font-weight: 700; border-radius: 8px; padding: 0.5rem 1rem; cursor: pointer;">Cancelar</button>
+                    <button type="button" id="btn-confirm-consolidar-cat" class="btn btn-sm" onclick="confirmConsolidarCategorias()" style="background: #059669; color: #ffffff; border: none; font-weight: 700; border-radius: 8px; padding: 0.5rem 1.1rem; cursor: pointer;" disabled>
+                        <i class="fa-solid fa-check-double"></i> Confirmar y Consolidar
+                    </button>
+                </div>
             </div>
         </div>
     </div>
