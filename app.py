@@ -1281,7 +1281,7 @@ def api_cuentas_por_pagar():
         FROM arca_compras_csv c {arca_where_sql}
     """, arca_params)
     tot_pag = cursor.fetchone()[0] or 0
-    cursor.execute(f"SELECT SUM(c.imp_total) FROM arca_compras_csv c {arca_where_sql} AND c.estado != 'Pagado' AND NOT {SQL_IS_NC_C}", arca_params)
+    cursor.execute(f"SELECT SUM(c.imp_total) FROM arca_compras_csv c {arca_where_sql} AND c.estado NOT IN ('Pagado', 'Anulada', 'Descartada') AND NOT {SQL_IS_NC_C}", arca_params)
     pendiente = cursor.fetchone()[0] or 0
 
     # 2. Agrupar por Proveedor (Razón Social) para desglose interactivo acumulado
@@ -1299,6 +1299,8 @@ def api_cuentas_por_pagar():
     })
 
     for r in raw_rows:
+        if r.get('estado') == 'Anulada':
+            continue
         prov = r.get('proveedor_nombre') or 'Desconocido'
         g = grouped[prov]
         g['proveedor_nombre'] = prov
@@ -1491,9 +1493,9 @@ def api_dashboard_empresa():
     egreso_arca = cursor.fetchone()[0] or 0
     
     if filter_arca:
-        cursor.execute(f"SELECT SUM(imp_total) FROM arca_compras_csv WHERE mes = ? AND estado NOT IN ('Pagado', 'Descartada') AND NOT {SQL_IS_NC}", (mes,))
+        cursor.execute(f"SELECT SUM(imp_total) FROM arca_compras_csv WHERE mes = ? AND estado NOT IN ('Pagado', 'Anulada', 'Descartada') AND NOT {SQL_IS_NC}", (mes,))
     else:
-        cursor.execute(f"SELECT SUM(imp_total) FROM arca_compras_csv WHERE estado NOT IN ('Pagado', 'Descartada') AND NOT {SQL_IS_NC}")
+        cursor.execute(f"SELECT SUM(imp_total) FROM arca_compras_csv WHERE estado NOT IN ('Pagado', 'Anulada', 'Descartada') AND NOT {SQL_IS_NC}")
     pendiente_proveedores = cursor.fetchone()[0] or 0
     
     cursor.execute(f"SELECT SUM(monto_retirado) FROM caja_chica_movimientos {filter_caja}", param_caja)
@@ -1824,9 +1826,18 @@ def _import_arca_csv_to_db(csv_folder, origen='Refrescar CSV'):
     except Exception as ex_bf:
         print(f"[ARCA CSV] Aviso enriqueciendo detalle fiscal: {ex_bf}", flush=True)
 
+    # Auto-cancelar anulaciones 1:1 (Factura + NC mismo proveedor, mismo mes y mismo importe)
+    anulaciones_detectadas = 0
+    try:
+        ac_res = db_manager.auto_cancelar_anulaciones_arca()
+        anulaciones_detectadas = int(ac_res.get("anulaciones", 0) or 0)
+    except Exception as ex_ac:
+        print(f"[ARCA CSV] Aviso auto-cancelación: {ex_ac}", flush=True)
+
     return {
         "nuevas_importadas": total_nuevos,
         "retroactivas_nuevas": retroactivas_nuevas,
+        "anulaciones_detectadas": anulaciones_detectadas,
         "snapshot_id": snapshot["id"]
     }
 
@@ -2046,6 +2057,31 @@ def api_arca_restaurar_nc(item_id):
         except Exception as e_sync:
             print(f"[Sync] Error sync tras restaurar_nc local: {e_sync}")
     return jsonify(result), status_code
+
+
+@app.route('/api/arca_compras/<int:item_id>/deshacer_anulacion', methods=['POST'])
+def api_arca_deshacer_anulacion(item_id):
+    result = db_manager.deshacer_anulacion_arca(item_id)
+    status_code = result.pop('status_code', 200)
+    if result.get('success'):
+        try:
+            firebase_sync.sync_cycle()
+        except Exception as e_sync:
+            print(f"[Sync] Error sync tras deshacer_anulacion local: {e_sync}")
+    return jsonify(result), status_code
+
+
+@app.route('/api/arca_compras/auto_cancelar_anulaciones', methods=['POST'])
+def api_arca_auto_cancelar_anulaciones():
+    data = request.json or {}
+    mes = str(data.get('mes', '') or '').strip() or None
+    result = db_manager.auto_cancelar_anulaciones_arca(mes=mes)
+    if result.get('success') and result.get('anulaciones', 0) > 0:
+        try:
+            firebase_sync.sync_cycle()
+        except Exception as e_sync:
+            print(f"[Sync] Error sync tras auto_cancelar_anulaciones local: {e_sync}")
+    return jsonify(result)
 
 
 @app.route('/api/arca_compras/<int:item_id>/marcar_recibida', methods=['POST'])
@@ -2535,6 +2571,11 @@ def api_arca_import_excel():
     finally:
         conn.close()
 
+    try:
+        db_manager.auto_cancelar_anulaciones_arca()
+    except Exception as ex_ac:
+        print(f"[Import Excel Local] Aviso auto-cancelación: {ex_ac}")
+
     msg_parts = []
     if actualizados > 0:
         msg_parts.append(f"{actualizados} comprobantes actualizados")
@@ -2578,13 +2619,13 @@ def api_test_marcar_mes_pagado():
             cursor.execute(f'''
                 UPDATE arca_compras_csv 
                 SET estado = 'Pagado', metodo_pago = ?, categoria_pago = ?, fecha_pago = ?, fecha_acreditacion = ?, updated_at=?, sync_status=0
-                WHERE mes = ? AND estado != 'Pagado' AND NOT {db_manager.SQL_IS_NC}{extra_where}
+                WHERE mes = ? AND estado NOT IN ('Pagado', 'Anulada', 'Descartada') AND NOT {db_manager.SQL_IS_NC}{extra_where}
             ''', [metodo_pago, categoria_pago, fecha_pago, fecha_acreditacion, now_iso, mes] + suc_params)
         else:
             cursor.execute(f'''
                 UPDATE arca_compras_csv 
                 SET estado = 'Pagado', metodo_pago = ?, fecha_pago = ?, fecha_acreditacion = ?, updated_at=?, sync_status=0
-                WHERE mes = ? AND estado != 'Pagado' AND NOT {db_manager.SQL_IS_NC}{extra_where}
+                WHERE mes = ? AND estado NOT IN ('Pagado', 'Anulada', 'Descartada') AND NOT {db_manager.SQL_IS_NC}{extra_where}
             ''', [metodo_pago, fecha_pago, fecha_acreditacion, now_iso, mes] + suc_params)
         actualizados = cursor.rowcount
         conn.commit()
@@ -2739,7 +2780,7 @@ def api_dashboard_stats():
                    WHEN NOT {SQL_IS_NC_C} AND c.estado = 'Pagado' THEN (c.imp_total - COALESCE(c.nc_monto_aplicado, 0))
                    WHEN {SQL_IS_NC_C} AND c.estado = 'Pagado' THEN -c.imp_total
                    ELSE 0 END) as total_pagado,
-               SUM(CASE WHEN NOT {SQL_IS_NC_C} AND c.estado != 'Pagado' THEN c.imp_total ELSE 0 END) as total_pendiente
+               SUM(CASE WHEN NOT {SQL_IS_NC_C} AND c.estado NOT IN ('Pagado', 'Anulada', 'Descartada') THEN c.imp_total ELSE 0 END) as total_pendiente
         FROM arca_compras_csv c
         WHERE {" AND ".join(evol_where)}
         GROUP BY c.mes
@@ -2782,9 +2823,11 @@ def api_dashboard_stats():
         if estado_filtro == 'Pagado':
             where_clauses.append("c.estado = 'Pagado'")
         elif estado_filtro == 'Pendiente':
-            where_clauses.append(f"(NOT {SQL_IS_NC_C} AND c.estado != 'Pagado')")
+            where_clauses.append(f"(NOT {SQL_IS_NC_C} AND c.estado NOT IN ('Pagado', 'Anulada', 'Descartada'))")
         elif estado_filtro == 'Aplicada':
             where_clauses.append(f"({SQL_IS_NC_C} AND c.estado IN ('Aplicada', 'Parcial'))")
+        elif estado_filtro == 'Anulada':
+            where_clauses.append("c.estado = 'Anulada'")
 
     where_sql = "WHERE " + " AND ".join(where_clauses)
 
@@ -2931,7 +2974,7 @@ def api_dashboard_stats():
                    WHEN {SQL_IS_NC_C} AND c.estado = 'Pagado' THEN -c.imp_total
                    ELSE 0 END) as total_pagado,
                SUM(CASE WHEN NOT {SQL_IS_NC_C} AND c.estado = 'Pagado' THEN COALESCE(c.nc_monto_aplicado, 0) ELSE 0 END) as pagados_con_nc,
-               SUM(CASE WHEN NOT {SQL_IS_NC_C} AND c.estado != 'Pagado' THEN c.imp_total ELSE 0 END) as total_pendiente,
+               SUM(CASE WHEN NOT {SQL_IS_NC_C} AND c.estado NOT IN ('Pagado', 'Anulada', 'Descartada') THEN c.imp_total ELSE 0 END) as total_pendiente,
                COUNT(c.id) as total_comprobantes,
                COUNT(DISTINCT c.denominacion_emisor) as total_proveedores
         FROM arca_compras_csv c

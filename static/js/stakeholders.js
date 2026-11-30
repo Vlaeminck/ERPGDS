@@ -526,10 +526,11 @@ function renderArcaCloudTable() {
 
     if (filterVal === 'recibida') filtered = filtered.filter(c => c.factura_recibida);
     if (filterVal === 'no_recibida') filtered = filtered.filter(c => !c.factura_recibida);
-    if (filterVal === 'pendiente') filtered = filtered.filter(c => !checkIsNC(c) && c.estado !== 'Pagado');
+    if (filterVal === 'pendiente') filtered = filtered.filter(c => !checkIsNC(c) && c.estado !== 'Pagado' && c.estado !== 'Anulada' && c.estado !== 'Descartada');
     if (filterVal === 'pagado') filtered = filtered.filter(c => !checkIsNC(c) && c.estado === 'Pagado');
+    if (filterVal === 'anulada') filtered = filtered.filter(c => c.estado === 'Anulada');
     if (filterVal === 'nc') filtered = filtered.filter(c => checkIsNC(c));
-    if (filterVal === 'nc_disponible') filtered = filtered.filter(c => checkIsNC(c) && c.estado !== 'Descartada' && Number(c.saldo_disponible || 0) > 0.009);
+    if (filterVal === 'nc_disponible') filtered = filtered.filter(c => checkIsNC(c) && c.estado !== 'Descartada' && c.estado !== 'Anulada' && Number(c.saldo_disponible || 0) > 0.009);
     if (filterVal === 'nc_aplicada') filtered = filtered.filter(c => checkIsNC(c) && (c.estado === 'Aplicada' || c.estado === 'Parcial' || c.estado === 'Pagado'));
     if (filterVal === 'nc_descartada') filtered = filtered.filter(c => checkIsNC(c) && c.estado === 'Descartada');
     if (filterVal === 'retroactiva') filtered = filtered.filter(c => c.es_retroactiva == 1);
@@ -607,7 +608,21 @@ function renderArcaCloudTable() {
                 ? apps.map(a => `FC ${a.comprobante || a.factura_id} (${formatCurrency(a.monto)})`).join(' | ')
                 : '';
 
-            if (ncEstado === 'Descartada') {
+            if (ncEstado === 'Anulada') {
+                const refComp = (c.anulacion_ref && c.anulacion_ref.comprobante) ? `FC ${c.anulacion_ref.comprobante}` : (c.motivo_descarte || 'Factura anulada');
+                const anTitle = `Auto-cancelación 1:1 · Anula ${refComp} (no entra en stock NC)`;
+                estadoBadge = `<span style="color: #64748b; font-weight: 800; font-size: 0.8rem;" title="${escapeHtml(anTitle)}"><i class="fa-solid fa-ban"></i> Anulada</span>`;
+                accionColContent = `
+                    <div style="display: flex; align-items: center; justify-content: center; gap: 6px;" title="${escapeHtml(anTitle)}">
+                        <span class="badge" style="background: #f1f5f9; color: #475569; border: 1px solid #cbd5e1; font-weight: 700; font-size: 0.72rem; padding: 3px 8px; border-radius: 6px;">
+                            ⊘ Anula ${escapeHtml(refComp)}
+                        </span>
+                        <button type="button" class="btn btn-sm" style="font-size: 0.72rem; padding: 3px 7px; background: #f8fafc; border: 1px solid #cbd5e1; color: #334155; cursor: pointer;" onclick="deshacerAnulacionCloud(${c.id})" title="Deshacer anulación (devuelve factura a Pendiente y NC al stock)">
+                            <i class="fa-solid fa-rotate-left"></i>
+                        </button>
+                    </div>
+                `;
+            } else if (ncEstado === 'Descartada') {
                 const motDesc = String(c.motivo_descarte || 'Fuera de registro contable').trim();
                 estadoBadge = `<span style="color: #64748b; font-weight: 700; font-size: 0.8rem;" title="${escapeHtml(motDesc)}"><i class="fa-solid fa-ban"></i> Descartada</span>`;
                 accionColContent = `
@@ -662,6 +677,21 @@ function renderArcaCloudTable() {
                 `;
             }
         } else {
+            if (c.estado === 'Anulada') {
+                const refNc = (c.anulacion_ref && c.anulacion_ref.comprobante) ? `NC ${c.anulacion_ref.comprobante}` : (c.motivo_descarte || 'NC del mismo importe');
+                const anTitle = `Factura anulada automáticamente por ${refNc} dentro del mismo mes ($ 0 a pagar)`;
+                estadoBadge = `<span style="color: #64748b; font-weight: 800; font-size: 0.8rem;" title="${escapeHtml(anTitle)}"><i class="fa-solid fa-ban"></i> Anulada</span>`;
+                accionColContent = `
+                    <div style="display: flex; align-items: center; justify-content: center; gap: 6px;" title="${escapeHtml(anTitle)}">
+                        <span class="badge" style="background: #f1f5f9; color: #475569; border: 1px solid #cbd5e1; font-weight: 700; font-size: 0.72rem; padding: 3px 8px; border-radius: 6px;">
+                            ⊘ c/ ${escapeHtml(refNc)}
+                        </span>
+                        <button type="button" class="btn btn-sm" style="font-size: 0.72rem; padding: 3px 7px; background: #f8fafc; border: 1px solid #cbd5e1; color: #334155; cursor: pointer;" onclick="deshacerAnulacionCloud(${c.id})" title="Deshacer anulación (devuelve factura a Pendiente y NC al stock)">
+                            <i class="fa-solid fa-rotate-left"></i>
+                        </button>
+                    </div>
+                `;
+            } else {
             estadoBadge = c.estado === 'Pagado'
                 ? `<span style="color: #059669; font-weight: 700; font-size: 0.8rem;"><i class="fa-solid fa-check"></i> Pagado</span>`
                 : `<span style="color: #d97706; font-weight: 600; font-size: 0.8rem;"><i class="fa-solid fa-clock"></i> Pendiente</span>`;
@@ -733,20 +763,23 @@ function renderArcaCloudTable() {
                     </div>
                 `;
             }
+            }
         }
 
         const supplierHtml = formatSupplierCell(c.denominacion_emisor);
         const catBadge = getCategoryBadge(c.categoria_pago);
         const esDescartada = esNC && c.estado === 'Descartada';
-        const rowBg = esDescartada
-            ? 'background: #f8fafc; opacity: 0.75;'
+        const esAnulada = c.estado === 'Anulada';
+        const esTachada = esDescartada || esAnulada;
+        const rowBg = esTachada
+            ? 'background: #f8fafc; opacity: 0.78;'
             : (esNC
                 ? (c.estado === 'Aplicada' ? 'background: rgba(13, 148, 136, 0.04);' : 'background: rgba(239, 68, 68, 0.04);')
                 : (c.estado === 'Pagado' ? 'background: rgba(5, 150, 105, 0.03);' : ''));
-        const ivaStyle = esDescartada
+        const ivaStyle = esTachada
             ? 'text-align: right; color: #94a3b8; font-weight: 600; text-decoration: line-through;'
             : `text-align: right; color: ${esNC ? '#dc2626' : '#d97706'}; font-weight: 600;`;
-        const totalStyle = esDescartada
+        const totalStyle = esTachada
             ? 'text-align: right; font-weight: 800; font-size: 0.9rem; color: #94a3b8; text-decoration: line-through;'
             : `text-align: right; font-weight: 800; font-size: 0.9rem; color: ${esNC ? '#dc2626' : '#0f172a'};`;
 
@@ -777,6 +810,10 @@ async function openModalPagarArca(id, denomFallback = '', totalFallback = 0) {
 
     if (comp && checkIsNC(comp)) {
         showToast('Las Notas de Crédito no se pagan: se usan como stock al pagar facturas del mismo proveedor.', 'info');
+        return;
+    }
+    if (comp && comp.estado === 'Anulada') {
+        showToast('Esta factura fue anulada automáticamente por una NC del mismo importe. Si corresponde pagarla, primero deshacé la anulación.', 'info');
         return;
     }
 
@@ -1211,7 +1248,7 @@ function openModalPagarMes() {
         return;
     }
 
-    const pendientes = arcaData.filter(c => !checkIsNC(c) && c.estado !== 'Pagado');
+    const pendientes = arcaData.filter(c => !checkIsNC(c) && c.estado !== 'Pagado' && c.estado !== 'Anulada' && c.estado !== 'Descartada');
     const totalPendiente = pendientes.reduce((acc, c) => acc + (c.imp_total || 0), 0);
 
     if (pendientes.length === 0) {
@@ -2284,6 +2321,22 @@ async function despagarArcaCloud(id) {
         }
     } catch (e) {
         showToast('Error al desmarcar pago', 'error');
+    }
+}
+
+async function deshacerAnulacionCloud(id) {
+    if (!confirm('¿Deshacer la anulación automática de este par (Factura ↔ NC)? La factura volverá a Pendiente y la NC al stock disponible.')) return;
+    try {
+        const res = await fetch(`/api/arca_compras/${id}/deshacer_anulacion`, { method: 'POST' });
+        const data = await res.json();
+        if (data.success) {
+            showToast(data.message || 'Anulación deshecha', 'info');
+            fetchAllData();
+        } else {
+            showToast(data.message || 'No se pudo deshacer la anulación', 'error');
+        }
+    } catch (e) {
+        showToast('Error al deshacer anulación', 'error');
     }
 }
 

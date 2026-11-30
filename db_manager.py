@@ -533,6 +533,13 @@ def init_db(seed_samples=False):
     except Exception as e:
         print(f"[db_manager] Error en cleanup_and_repair: {e}")
 
+    try:
+        auto_res = auto_cancelar_anulaciones_arca()
+        if auto_res and auto_res.get("anulaciones", 0) > 0:
+            print(f"[db_manager] Auto-cancelación 1:1 detectó {auto_res['anulaciones']} par(es) FC <-> NC en estado 'Anulada'.")
+    except Exception as e:
+        print(f"[db_manager] Error en auto_cancelar_anulaciones_arca: {e}")
+
     if seed_samples:
         seed_initial_data()
 
@@ -2051,12 +2058,12 @@ def parse_pagos_detalle(row):
 
 
 def get_nc_saldo_disponible(row):
-    """Retorna el saldo disponible de una Nota de Crédito (0 si no es NC o ya está Aplicada/Pagado/Descartada)."""
+    """Retorna el saldo disponible de una Nota de Crédito (0 si no es NC o ya está Aplicada/Pagado/Descartada/Anulada)."""
     tipo = row.get('tipo_comprobante') if isinstance(row, dict) else row['tipo_comprobante']
     if not is_nc_comprobante(tipo):
         return 0.0
     estado = str((row.get('estado') if isinstance(row, dict) else row['estado']) or 'Pendiente').strip()
-    if estado in ('Aplicada', 'Pagado', 'Descartada'):
+    if estado in ('Aplicada', 'Pagado', 'Descartada', 'Anulada'):
         return 0.0
     imp = float((row.get('imp_total') if isinstance(row, dict) else row['imp_total']) or 0)
     aplicado = float((row.get('monto_aplicado') if isinstance(row, dict) else (row['monto_aplicado'] if 'monto_aplicado' in row.keys() else 0)) or 0)
@@ -2070,7 +2077,7 @@ def get_available_ncs_for_provider(conn, nro_doc_emisor, denominacion_emisor='',
     o denominación), ordenadas FIFO (fecha_emision ASC, id ASC).
     - Si `mes` es un período específico ('YYYY-MM'), devuelve solo las NC de ese mes.
     - Si `mes` es None, '' o 'all', devuelve las NC disponibles de todos los meses.
-    Excluye estrictamente las NC Aplicadas, Pagadas (históricas) o Descartadas.
+    Excluye estrictamente las NC Aplicadas, Pagadas (históricas), Descartadas o Anuladas.
     Retorna (total_disponible, lista_de_ncs).
     """
     target_key = get_provider_key(nro_doc_emisor, denominacion_emisor)
@@ -2080,7 +2087,7 @@ def get_available_ncs_for_provider(conn, nro_doc_emisor, denominacion_emisor='',
     cursor.execute(f'''
         SELECT * FROM arca_compras_csv
         WHERE {SQL_IS_NC}
-          AND estado NOT IN ('Aplicada', 'Pagado', 'Descartada')
+          AND estado NOT IN ('Aplicada', 'Pagado', 'Descartada', 'Anulada')
         ORDER BY fecha_emision ASC, id ASC
     ''')
     ncs = []
@@ -2176,7 +2183,7 @@ def get_pending_invoices_for_provider(conn, nro_doc_emisor, denominacion_emisor=
     cursor = conn.cursor()
     where_clauses = [
         f"NOT {SQL_IS_NC_C}",
-        "COALESCE(c.estado, 'Pendiente') NOT IN ('Pagado', 'Descartada')",
+        "COALESCE(c.estado, 'Pendiente') NOT IN ('Pagado', 'Descartada', 'Anulada')",
         "COALESCE(c.imp_total, 0) > 0.009"
     ]
     params = []
@@ -2262,7 +2269,7 @@ def get_all_providers_nc_stock(conn):
                nro_doc_emisor, denominacion_emisor, imp_total, monto_aplicado, estado
         FROM arca_compras_csv
         WHERE {SQL_IS_NC}
-          AND estado NOT IN ('Aplicada', 'Pagado', 'Descartada')
+          AND estado NOT IN ('Aplicada', 'Pagado', 'Descartada', 'Anulada')
         ORDER BY fecha_emision ASC, id ASC
     ''')
     stock_map = {}
@@ -2350,13 +2357,16 @@ def enrich_and_summarize_arca_rows(conn, rows, mes=None, sucursal=None):
             saldo = get_nc_saldo_disponible(r)
             r['monto_aplicado'] = aplicado
             r['saldo_disponible'] = saldo
-            r['nc_aplicaciones_facturas'] = parse_pagos_detalle(r)
+            parsed_nc_det = parse_pagos_detalle(r)
+            r['nc_aplicaciones_facturas'] = parsed_nc_det
+            r['anulacion_ref'] = parsed_nc_det[0] if (r.get('estado') == 'Anulada' and parsed_nc_det) else None
             r['pagos_detalle'] = []
             r['nc_monto_aplicado'] = 0.0
             r['proveedor_nc_stock'] = stock_map.get(pkey, {}).get('total_disponible', 0.0)
         else:
             pagos_det = parse_pagos_detalle(r)
             r['pagos_detalle'] = pagos_det
+            r['anulacion_ref'] = pagos_det[0] if (r.get('estado') == 'Anulada' and pagos_det) else None
             # Fecha de acreditación para pagos con Cheque
             cheque_dates = [
                 str(p.get('fecha_acreditacion') or '').strip()
@@ -2417,10 +2427,12 @@ def enrich_and_summarize_arca_rows(conn, rows, mes=None, sucursal=None):
     total_iva_nc = sum(float(r.get('total_iva') or 0) for r in active_rows if r['is_nc'])
     total_iva_neto = total_iva_bruto - total_iva_nc
 
-    # Facturas reales (NO incluir Notas de Crédito como "facturas por pagar")
+    # Facturas reales (NO incluir Notas de Crédito ni facturas Anuladas como "facturas por pagar")
     facturas_pagadas = [r for r in active_rows if not r['is_nc'] and r.get('estado') == 'Pagado']
-    facturas_pendientes = [r for r in active_rows if not r['is_nc'] and r.get('estado') != 'Pagado']
+    facturas_anuladas = [r for r in active_rows if not r['is_nc'] and r.get('estado') == 'Anulada']
+    facturas_pendientes = [r for r in active_rows if not r['is_nc'] and r.get('estado') not in ('Pagado', 'Anulada')]
     ncs_periodo = [r for r in active_rows if r['is_nc']]
+    ncs_anuladas = [r for r in ncs_periodo if r.get('estado') == 'Anulada']
     ncs_legacy_pagadas = [r for r in ncs_periodo if r.get('estado') == 'Pagado']
 
     pagados_count = len(facturas_pagadas)
@@ -2564,6 +2576,9 @@ def enrich_and_summarize_arca_rows(conn, rows, mes=None, sucursal=None):
             "nc_disponibles_total": round(pendientes_nc_periodo, 2),
             "nc_descartadas": nc_descartadas_count,
             "nc_descartadas_total": nc_descartadas_total,
+            "anuladas_facturas": len(facturas_anuladas),
+            "anuladas_ncs": len(ncs_anuladas),
+            "anuladas_total": round(sum(float(r.get('imp_total') or 0) for r in facturas_anuladas), 2),
             "nc_stock_global_total": nc_stock_global_total,
             "nc_stock_global_count": nc_stock_global_count,
             "cheques_pendientes_acreditacion_count": cheques_pend_count,
@@ -2615,6 +2630,8 @@ def registrar_pago_arca(item_id, pagos_input=None, metodo_pago='', categoria_pag
 
         if inv.get('estado') == 'Pagado':
             return {"success": False, "status_code": 400, "message": "Esta factura ya está marcada como Pagada. Si desea modificar el pago, primero deshágalo."}
+        if inv.get('estado') == 'Anulada':
+            return {"success": False, "status_code": 400, "message": "Esta factura figura como Anulada por una Nota de Crédito del mismo importe. Si corresponde pagarla, primero deshacé la anulación."}
 
         imp_total = round(float(inv.get('imp_total') or 0), 2)
         if imp_total <= 0:
@@ -2926,7 +2943,7 @@ def liquidar_proveedor_arca(
         for inv in fetched_rows:
             if is_nc_comprobante(inv.get('tipo_comprobante')):
                 return {"success": False, "status_code": 400, "message": "No se pueden seleccionar Notas de Crédito como facturas a pagar en la liquidación."}
-            if inv.get('estado') in ('Pagado', 'Descartada'):
+            if inv.get('estado') in ('Pagado', 'Descartada', 'Anulada'):
                 comp_lbl = format_comprobante_label(inv.get('punto_venta'), inv.get('nro_comprobante')) or str(inv['id'])
                 return {"success": False, "status_code": 400, "message": f"La factura FC {comp_lbl} ya está marcada como {inv.get('estado')}."}
             if round(float(inv.get('imp_total') or 0), 2) <= 0.009:
@@ -3387,6 +3404,10 @@ def desmarcar_pago_arca(item_id):
         item = dict(row)
         is_nc = is_nc_comprobante(item.get('tipo_comprobante'))
 
+        if str(item.get('estado') or '').strip() == 'Anulada':
+            conn.close()
+            return deshacer_anulacion_arca(item_id)
+
         if is_nc:
             estado = str(item.get('estado') or 'Pendiente').strip()
             if estado in ('Aplicada', 'Parcial') and float(item.get('monto_aplicado') or 0) > 0:
@@ -3536,6 +3557,12 @@ def descartar_nc_arca(item_id, motivo=''):
             return {"success": False, "status_code": 400, "message": "Solo se pueden descartar comprobantes de tipo Nota de Crédito."}
 
         estado = str(item.get('estado') or 'Pendiente').strip()
+        if estado == 'Anulada':
+            return {
+                "success": False,
+                "status_code": 400,
+                "message": "Esta Nota de Crédito está en estado Anulada (emparejada automáticamente con una factura del mismo importe). Si deseás descartarla, primero deshacé la anulación."
+            }
         if estado in ('Aplicada', 'Parcial') and float(item.get('monto_aplicado') or 0) > 0:
             hist = parse_pagos_detalle(item)
             refs = ", ".join([f"FC {h.get('comprobante') or h.get('factura_id')}" for h in hist]) if hist else "una factura pagada"
@@ -3619,6 +3646,299 @@ def restaurar_nc_arca(item_id):
         except Exception:
             pass
         return {"success": False, "status_code": 500, "message": f"Error al restaurar la Nota de Crédito: {str(e)}"}
+    finally:
+        conn.close()
+
+
+def auto_cancelar_anulaciones_arca(conn=None, mes=None):
+    """
+    Detecta y auto-cancela anulaciones 1:1 DENTRO DEL MISMO MES:
+      - Si un mismo proveedor (CUIT normalizado o denominación) tiene dentro del mismo mes
+        una Factura en estado 'Pendiente' y una Nota de Crédito en estado 'Pendiente'
+        por el mismo importe exacto (tolerancia <= $0,01) y con fecha(NC) >= fecha(FC),
+        ambas pasan automáticamente a estado 'Anulada' vinculadas entre sí.
+      - Efecto:
+        * La factura deja de sumar como Pendiente de Pago y Cuentas por Pagar.
+        * La NC NO entra al stock de NC disponible.
+        * No suma en Total Pagado ni en métodos de pago (no hubo salida de dinero).
+        * En Libro IVA / DDJJ ambas siguen presentes cancelándose a $0 neto.
+      - Respeta filas deshechas manualmente (`motivo_descarte = 'NO_AUTO_ANULAR'`) para
+        nunca volver a auto-anular un par que el usuario separó explícitamente.
+    """
+    import json as _json
+    import re as _re
+    import datetime as _dt
+
+    own_conn = conn is None
+    if own_conn:
+        conn = get_connection()
+    cursor = conn.cursor()
+    now_iso = _dt.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+
+    try:
+        where_clauses = [
+            "COALESCE(estado, 'Pendiente') = 'Pendiente'",
+            "COALESCE(imp_total, 0) > 0.009",
+            "COALESCE(monto_aplicado, 0) <= 0.009",
+            "COALESCE(nc_monto_aplicado, 0) <= 0.009",
+            "COALESCE(motivo_descarte, '') != 'NO_AUTO_ANULAR'"
+        ]
+        params = []
+        mes_clean = str(mes or '').strip()
+        if mes_clean and mes_clean != 'all':
+            where_clauses.append("mes = ?")
+            params.append(mes_clean)
+
+        cursor.execute(f'''
+            SELECT * FROM arca_compras_csv
+            WHERE {" AND ".join(where_clauses)}
+            ORDER BY fecha_emision ASC, id ASC
+        ''', params)
+        candidates = [dict(r) for r in cursor.fetchall()]
+        if not candidates:
+            return {"success": True, "anulaciones": 0, "pares": []}
+
+        # Agrupar estrictamente por (provider_key, mes YYYY-MM)
+        buckets = {}
+        for r in candidates:
+            eff_mes = str(r.get('mes') or '').strip() or str(r.get('fecha_emision') or '').strip()[:7]
+            if not eff_mes or len(eff_mes) != 7 or '-' not in eff_mes:
+                continue
+            pkey = get_provider_key(r.get('nro_doc_emisor'), r.get('denominacion_emisor'))
+            buckets.setdefault((pkey, eff_mes), {"fcs": [], "ncs": []})
+            if is_nc_comprobante(r.get('tipo_comprobante')):
+                buckets[(pkey, eff_mes)]["ncs"].append(r)
+            else:
+                buckets[(pkey, eff_mes)]["fcs"].append(r)
+
+        matched_pairs = []
+        for (pkey, eff_mes), grp in buckets.items():
+            fcs = grp["fcs"]
+            ncs = grp["ncs"]
+            if not fcs or not ncs:
+                continue
+            used_fc_ids = set()
+            for nc in ncs:
+                nc_imp = round(float(nc.get('imp_total') or 0), 2)
+                nc_fecha = str(nc.get('fecha_emision') or '').strip()[:10]
+                # Buscar facturas pendientes del mismo mes/proveedor con mismo importe y fecha(FC) <= fecha(NC)
+                # Priorizar misma fecha exacta (distancia 0) y luego la más cercana previa en el mismo mes
+                eligible_fcs = []
+                for fc in fcs:
+                    if fc['id'] in used_fc_ids:
+                        continue
+                    fc_imp = round(float(fc.get('imp_total') or 0), 2)
+                    if abs(fc_imp - nc_imp) > 0.01:
+                        continue
+                    fc_fecha = str(fc.get('fecha_emision') or '').strip()[:10]
+                    if fc_fecha and nc_fecha and fc_fecha > nc_fecha:
+                        continue
+                    eligible_fcs.append((fc_fecha, fc['id'], fc))
+                if not eligible_fcs:
+                    continue
+                # Ordenar para elegir la factura más cercana a la fecha de la NC (mismo día primero)
+                eligible_fcs.sort(key=lambda t: (t[0], t[1]), reverse=True)
+                _, _, best_fc = eligible_fcs[0]
+                used_fc_ids.add(best_fc['id'])
+                matched_pairs.append((best_fc, nc))
+
+        if not matched_pairs:
+            return {"success": True, "anulaciones": 0, "pares": []}
+
+        # Precargar cuentas por pagar pendientes para reflejar anulación si coincide PV-Nro
+        cp_by_pv_nro = {}
+        cursor.execute("SELECT id, factura_numero, estado FROM proveedores_cuentas_pagar WHERE COALESCE(estado, 'Pendiente') != 'Pagado'")
+        for cp_row in cursor.fetchall():
+            match = _re.search(r'(\d+)\s*-\s*(\d+)', str(cp_row['factura_numero'] or ''))
+            if match:
+                cp_by_pv_nro.setdefault((int(match.group(1)), int(match.group(2))), []).append(cp_row['id'])
+
+        pares_resumen = []
+        for fc, nc in matched_pairs:
+            fc_comp = format_comprobante_label(fc.get('punto_venta'), fc.get('nro_comprobante')) or str(fc['id'])
+            nc_comp = format_comprobante_label(nc.get('punto_venta'), nc.get('nro_comprobante')) or str(nc['id'])
+            imp_val = round(float(fc.get('imp_total') or 0), 2)
+
+            fc_det = [{
+                "tipo": "Anulacion",
+                "metodo": "Anulada",
+                "monto": imp_val,
+                "nc_id": nc['id'],
+                "nc_uuid": nc.get('uuid') or '',
+                "comprobante": nc_comp,
+                "fecha": nc.get('fecha_emision') or ''
+            }]
+            nc_det = [{
+                "tipo": "Anulacion",
+                "metodo": "Anulada",
+                "monto": imp_val,
+                "factura_id": fc['id'],
+                "factura_uuid": fc.get('uuid') or '',
+                "comprobante": fc_comp,
+                "fecha": fc.get('fecha_emision') or ''
+            }]
+
+            cursor.execute('''
+                UPDATE arca_compras_csv
+                SET estado = 'Anulada',
+                    metodo_pago = 'Anulada',
+                    categoria_pago = '',
+                    fecha_pago = '',
+                    fecha_acreditacion = '',
+                    nc_monto_aplicado = 0,
+                    pagos_detalle_json = ?,
+                    motivo_descarte = ?,
+                    updated_at = ?,
+                    sync_status = 0
+                WHERE id = ?
+            ''', (_json.dumps(fc_det, ensure_ascii=False), f"Anulada por NC {nc_comp}", now_iso, fc['id']))
+
+            cursor.execute('''
+                UPDATE arca_compras_csv
+                SET estado = 'Anulada',
+                    metodo_pago = 'Anulada',
+                    categoria_pago = '',
+                    fecha_pago = '',
+                    fecha_acreditacion = '',
+                    monto_aplicado = 0,
+                    pagos_detalle_json = ?,
+                    motivo_descarte = ?,
+                    updated_at = ?,
+                    sync_status = 0
+                WHERE id = ?
+            ''', (_json.dumps(nc_det, ensure_ascii=False), f"Anula FC {fc_comp}", now_iso, nc['id']))
+
+            # Sincronizar proveedores_cuentas_pagar si existe el mismo PV-Nro pendiente
+            pv_str = str(fc.get('punto_venta') or '').strip()
+            nro_str = str(fc.get('nro_comprobante') or '').strip()
+            pv = int(pv_str) if pv_str.isdigit() else 0
+            nro = int(nro_str) if nro_str.isdigit() else 0
+            if pv > 0 and nro > 0 and (pv, nro) in cp_by_pv_nro:
+                for cp_id in cp_by_pv_nro[(pv, nro)]:
+                    cursor.execute('''
+                        UPDATE proveedores_cuentas_pagar
+                        SET estado = 'Anulada', monto_pagado = 0, medio_pago = 'Anulada',
+                            fecha_pago = '', updated_at = ?, sync_status = 0
+                        WHERE id = ?
+                    ''', (now_iso, cp_id))
+
+            pares_resumen.append({
+                "proveedor": fc.get('denominacion_emisor') or '',
+                "mes": fc.get('mes') or '',
+                "monto": imp_val,
+                "factura_id": fc['id'],
+                "factura_comprobante": fc_comp,
+                "nc_id": nc['id'],
+                "nc_comprobante": nc_comp
+            })
+
+        if own_conn:
+            conn.commit()
+        return {"success": True, "anulaciones": len(pares_resumen), "pares": pares_resumen}
+    except Exception as e:
+        if own_conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        return {"success": False, "anulaciones": 0, "pares": [], "message": str(e)}
+    finally:
+        if own_conn:
+            conn.close()
+
+
+def deshacer_anulacion_arca(item_id):
+    """
+    Revierte la auto-anulación de un par (Factura <-> NC) en estado 'Anulada', devolviendo
+    ambos comprobantes a estado 'Pendiente' (y la NC al Stock NC) y marcándolos con
+    `NO_AUTO_ANULAR` para respetar la decisión manual del usuario en futuros barridos.
+    """
+    import re as _re
+    import datetime as _dt
+
+    now_iso = _dt.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+    conn = get_connection()
+    cursor = conn.cursor()
+    try:
+        cursor.execute("SELECT * FROM arca_compras_csv WHERE id = ?", (item_id,))
+        row = cursor.fetchone()
+        if not row:
+            return {"success": False, "status_code": 404, "message": "Comprobante no encontrado."}
+        item = dict(row)
+        if str(item.get('estado') or '').strip() != 'Anulada':
+            return {"success": False, "status_code": 400, "message": "Este comprobante no está en estado Anulada."}
+
+        is_nc = is_nc_comprobante(item.get('tipo_comprobante'))
+        det_list = parse_pagos_detalle(item)
+        partner_row = None
+        if det_list and isinstance(det_list[0], dict):
+            ref = det_list[0]
+            partner_uuid = ref.get('factura_uuid') if is_nc else ref.get('nc_uuid')
+            partner_id = ref.get('factura_id') if is_nc else ref.get('nc_id')
+            if partner_uuid:
+                cursor.execute("SELECT * FROM arca_compras_csv WHERE uuid = ?", (partner_uuid,))
+                partner_row = cursor.fetchone()
+            if not partner_row and partner_id:
+                cursor.execute("SELECT * FROM arca_compras_csv WHERE id = ?", (partner_id,))
+                partner_row = cursor.fetchone()
+
+        ids_to_restore = [item['id']]
+        fc_for_cp = None if is_nc else item
+        if partner_row:
+            p_dict = dict(partner_row)
+            if str(p_dict.get('estado') or '').strip() == 'Anulada':
+                ids_to_restore.append(p_dict['id'])
+            if is_nc and not is_nc_comprobante(p_dict.get('tipo_comprobante')):
+                fc_for_cp = p_dict
+
+        for rid in ids_to_restore:
+            cursor.execute('''
+                UPDATE arca_compras_csv
+                SET estado = 'Pendiente',
+                    metodo_pago = '',
+                    categoria_pago = '',
+                    fecha_pago = '',
+                    fecha_acreditacion = '',
+                    monto_aplicado = 0,
+                    nc_monto_aplicado = 0,
+                    pagos_detalle_json = '',
+                    motivo_descarte = 'NO_AUTO_ANULAR',
+                    updated_at = ?,
+                    sync_status = 0
+                WHERE id = ?
+            ''', (now_iso, rid))
+
+        # Restaurar cuenta por pagar vinculada si había quedado 'Anulada'
+        if fc_for_cp:
+            pv_str = str(fc_for_cp.get('punto_venta') or '').strip()
+            nro_str = str(fc_for_cp.get('nro_comprobante') or '').strip()
+            pv = int(pv_str) if pv_str.isdigit() else 0
+            nro = int(nro_str) if nro_str.isdigit() else 0
+            if pv > 0 and nro > 0:
+                cursor.execute("SELECT id, factura_numero FROM proveedores_cuentas_pagar WHERE estado = 'Anulada'")
+                for cp_row in cursor.fetchall():
+                    match = _re.search(r'(\d+)\s*-\s*(\d+)', str(cp_row['factura_numero'] or ''))
+                    if match and int(match.group(1)) == pv and int(match.group(2)) == nro:
+                        cursor.execute('''
+                            UPDATE proveedores_cuentas_pagar
+                            SET estado = 'Pendiente', monto_pagado = 0, medio_pago = '',
+                                fecha_pago = '', updated_at = ?, sync_status = 0
+                            WHERE id = ?
+                        ''', (now_iso, cp_row['id']))
+
+        conn.commit()
+        return {
+            "success": True,
+            "status_code": 200,
+            "restaurados": len(ids_to_restore),
+            "message": "Anulación deshecha: la factura volvió a Pendiente y la NC al stock disponible."
+        }
+    except Exception as e:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        return {"success": False, "status_code": 500, "message": f"Error al deshacer la anulación: {str(e)}"}
     finally:
         conn.close()
 

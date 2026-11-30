@@ -698,6 +698,12 @@ def ingest_arca_fiscal_rows(parsed_rows, insert_missing=True, mark_sync=True):
     finally:
         conn.close()
 
+    if insertados > 0:
+        try:
+            db_manager.auto_cancelar_anulaciones_arca()
+        except Exception as ex_ac:
+            print(f"[FiscalEngine] Aviso auto-cancelación tras import ARCA: {ex_ac}", flush=True)
+
     return {
         "actualizados": actualizados,
         "insertados": insertados,

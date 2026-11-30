@@ -3694,10 +3694,11 @@ document.addEventListener('DOMContentLoaded', () => {
         let filtered = [...arcaData];
         if (filterVal === 'recibida') filtered = filtered.filter(c => c.factura_recibida);
         if (filterVal === 'no_recibida') filtered = filtered.filter(c => !c.factura_recibida);
-        if (filterVal === 'pendiente') filtered = filtered.filter(c => !checkIsNC(c) && c.estado !== 'Pagado');
+        if (filterVal === 'pendiente') filtered = filtered.filter(c => !checkIsNC(c) && c.estado !== 'Pagado' && c.estado !== 'Anulada' && c.estado !== 'Descartada');
         if (filterVal === 'pagado') filtered = filtered.filter(c => !checkIsNC(c) && c.estado === 'Pagado');
+        if (filterVal === 'anulada') filtered = filtered.filter(c => c.estado === 'Anulada');
         if (filterVal === 'nc') filtered = filtered.filter(c => checkIsNC(c));
-        if (filterVal === 'nc_disponible') filtered = filtered.filter(c => checkIsNC(c) && c.estado !== 'Descartada' && Number(c.saldo_disponible || 0) > 0.009);
+        if (filterVal === 'nc_disponible') filtered = filtered.filter(c => checkIsNC(c) && c.estado !== 'Descartada' && c.estado !== 'Anulada' && Number(c.saldo_disponible || 0) > 0.009);
         if (filterVal === 'nc_aplicada') filtered = filtered.filter(c => checkIsNC(c) && (c.estado === 'Aplicada' || c.estado === 'Parcial' || c.estado === 'Pagado'));
         if (filterVal === 'nc_descartada') filtered = filtered.filter(c => checkIsNC(c) && c.estado === 'Descartada');
         if (filterVal === 'retroactiva') filtered = filtered.filter(c => c.es_retroactiva == 1);
@@ -3745,7 +3746,20 @@ document.addEventListener('DOMContentLoaded', () => {
                     ? apps.map(a => `FC ${a.comprobante || a.factura_id} (${formatCurrency(a.monto)})`).join(' | ')
                     : '';
 
-                if (ncEstado === 'Descartada') {
+                if (ncEstado === 'Anulada') {
+                    const refComp = (c.anulacion_ref && c.anulacion_ref.comprobante) ? `FC ${c.anulacion_ref.comprobante}` : (c.motivo_descarte || 'Factura anulada');
+                    estadoBadge = `<span style="color: #64748b; font-weight: 800; font-size: 0.8rem;" title="Anula ${escapeHtml(refComp)}"><i class="fa-solid fa-ban"></i> Anulada</span>`;
+                    metodoColContent = `
+                        <div style="display: flex; align-items: center; justify-content: center; gap: 6px;">
+                            <span class="badge" style="background: #f1f5f9; color: #475569; border: 1px solid #cbd5e1; font-weight: 700; font-size: 0.72rem; padding: 3px 8px; border-radius: 6px;">
+                                ⊘ Anula ${escapeHtml(refComp)}
+                            </span>
+                            <button type="button" class="btn btn-secondary btn-sm" style="font-size: 0.72rem; padding: 3px 7px;" onclick="deshacerAnulacionLocal(${c.id})" title="Deshacer anulación">
+                                <i class="fa-solid fa-rotate-left"></i>
+                            </button>
+                        </div>
+                    `;
+                } else if (ncEstado === 'Descartada') {
                     const motDesc = String(c.motivo_descarte || 'Fuera de registro contable').trim();
                     estadoBadge = `<span style="color: #64748b; font-weight: 700; font-size: 0.8rem;" title="${escapeHtml(motDesc)}"><i class="fa-solid fa-ban"></i> Descartada</span>`;
                     metodoColContent = `
@@ -3797,6 +3811,20 @@ document.addEventListener('DOMContentLoaded', () => {
                     `;
                 }
             } else {
+                if (c.estado === 'Anulada') {
+                    const refNc = (c.anulacion_ref && c.anulacion_ref.comprobante) ? `NC ${c.anulacion_ref.comprobante}` : (c.motivo_descarte || 'NC del mismo importe');
+                    estadoBadge = `<span style="color: #64748b; font-weight: 800; font-size: 0.8rem;" title="Anulada por ${escapeHtml(refNc)}"><i class="fa-solid fa-ban"></i> Anulada</span>`;
+                    metodoColContent = `
+                        <div style="display: flex; align-items: center; justify-content: center; gap: 6px;">
+                            <span class="badge" style="background: #f1f5f9; color: #475569; border: 1px solid #cbd5e1; font-weight: 700; font-size: 0.72rem; padding: 3px 8px; border-radius: 6px;">
+                                ⊘ c/ ${escapeHtml(refNc)}
+                            </span>
+                            <button type="button" class="btn btn-secondary btn-sm" style="font-size: 0.72rem; padding: 3px 7px;" onclick="deshacerAnulacionLocal(${c.id})" title="Deshacer anulación">
+                                <i class="fa-solid fa-rotate-left"></i>
+                            </button>
+                        </div>
+                    `;
+                } else {
                 estadoBadge = c.estado === 'Pagado'
                     ? `<span style="color: #047857; font-weight: 700; font-size: 0.8rem;"><i class="fa-solid fa-check"></i> Pagado</span>
                        <br><small style="color: var(--text-secondary); font-size: 0.7rem;">${escapeHtml(c.metodo_pago || '')}</small>`
@@ -3845,19 +3873,22 @@ document.addEventListener('DOMContentLoaded', () => {
                         </div>
                     `;
                 }
+                }
             }
 
             const ncTag = esNC ? ` <span class="badge" style="background: rgba(239, 68, 68, 0.18); color: #ef4444; border: 1px solid rgba(239, 68, 68, 0.4); font-weight:700; font-size:0.68rem; padding: 2px 5px;" title="${escapeHtml(c.tipo_comprobante || 'Nota de Crédito')}"><i class="fa-solid fa-file-invoice-dollar"></i> NC</span>` : '';
             const retroTag = esRetro ? ` <span class="badge" style="background: rgba(245, 158, 11, 0.18); color: #d97706; border: 1px solid rgba(245, 158, 11, 0.4); font-weight:700; font-size:0.68rem; padding: 2px 5px; cursor: help;" title="Factura Retroactiva: Comprobante cuya fecha de emisión es anterior a la fecha máxima previamente sincronizada para este proveedor en el mes (inserción de factura atrasada)."><i class="fa-solid fa-clock-rotate-left"></i> Retroactiva</span>` : '';
 
             const esDescartada = esNC && c.estado === 'Descartada';
-            const rowBg = esDescartada
-                ? 'background: #f8fafc; opacity: 0.75;'
+            const esAnulada = c.estado === 'Anulada';
+            const esTachada = esDescartada || esAnulada;
+            const rowBg = esTachada
+                ? 'background: #f8fafc; opacity: 0.78;'
                 : (esNC 
                     ? (c.estado === 'Aplicada' ? 'background: rgba(13, 148, 136, 0.05);' : 'background: rgba(239, 68, 68, 0.06);')
                     : (c.estado === 'Pagado' ? 'background: rgba(52,211,153,0.04);' : (c.factura_recibida ? 'background: rgba(59,130,246,0.05);' : '')));
 
-            const amountStyle = esDescartada
+            const amountStyle = esTachada
                 ? 'text-align: right; font-size: 0.88rem; font-weight: 700; color: #94a3b8; text-decoration: line-through;'
                 : (esNC 
                     ? 'text-align: right; font-size: 0.88rem; font-weight: 700; color: #ef4444;' 
@@ -3871,7 +3902,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 <tr style="${rowBg}" ${invAttr}>
                     <td style="font-family: monospace; font-size: 0.82rem;" ${invAttr}>${escapeHtml(c.fecha_emision || '-')}${retroTag}</td>
                     <td title="${supplierTitle}"><strong>${shortDenom}</strong>${ncTag}</td>
-                    <td style="text-align: right; color: ${esDescartada ? '#94a3b8; text-decoration: line-through' : (esNC ? '#ef4444' : '#f59e0b')};" ${invAttr}>${formatCurrency(c.total_iva)}</td>
+                    <td style="text-align: right; color: ${esTachada ? '#94a3b8; text-decoration: line-through' : (esNC ? '#ef4444' : '#f59e0b')};" ${invAttr}>${formatCurrency(c.total_iva)}</td>
                     <td style="${amountStyle}" ${invAttr}>${formatCurrency(c.imp_total)}</td>
                     <td style="text-align: center;">${recibida}</td>
                     <td style="text-align: center;">${estadoBadge}</td>
@@ -3889,6 +3920,10 @@ document.addEventListener('DOMContentLoaded', () => {
         if (!comp) return;
         if (checkIsNC(comp)) {
             showToast('Las Notas de Crédito se acumulan como stock y se usan al pagar facturas del mismo proveedor.', 'info');
+            return;
+        }
+        if (comp.estado === 'Anulada') {
+            showToast('Esta factura fue anulada automáticamente por una NC del mismo importe. Si corresponde pagarla, primero deshacé la anulación.', 'info');
             return;
         }
         const round2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
@@ -4178,6 +4213,20 @@ document.addEventListener('DOMContentLoaded', () => {
                 fetchArcaCompras();
             } else {
                 showToast(data.message || 'No se pudo deshacer el pago', 'error');
+            }
+        } catch (e) { showToast('Error', 'error'); }
+    };
+
+    window.deshacerAnulacionLocal = async function (id) {
+        if (!confirm('¿Deshacer la anulación automática de este par (Factura ↔ NC)? La factura volverá a Pendiente y la NC al stock disponible.')) return;
+        try {
+            const res = await fetch(`/api/arca_compras/${id}/deshacer_anulacion`, { method: 'POST' });
+            const data = await res.json();
+            if (data.success) {
+                showToast(data.message || 'Anulación deshecha');
+                fetchArcaCompras();
+            } else {
+                showToast(data.message || 'No se pudo deshacer la anulación', 'error');
             }
         } catch (e) { showToast('Error', 'error'); }
     };
