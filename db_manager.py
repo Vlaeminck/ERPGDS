@@ -1,5 +1,6 @@
 import sqlite3
 import os
+import json
 import config
 
 DB_PATH = os.path.join(config.REGISTROS_FOLDER, "control_interno.db")
@@ -1001,9 +1002,10 @@ def build_pnr_sucursal_filter_sql(sucursal, table_alias='pnr'):
     )
     return clause, [suc, suc]
 
-def update_supplier_meta(nombre_or_id, alias=None, categoria=None, subcategoria=None, allow_reset_categoria=False, sucursal=None, allow_reset_sucursal=False):
+def update_supplier_meta(nombre_or_id, alias=None, categoria=None, subcategoria=None, allow_reset_categoria=False, sucursal=None, allow_reset_sucursal=False, cuit=None, detalles_merge=None):
     """
-    Actualiza atómicamente el alias (nombre de fantasía), categoría, subcategoría y sucursal de un proveedor.
+    Actualiza atómicamente el alias (nombre de fantasía), categoría, subcategoría, sucursal,
+    CUIT (si faltaba) y metadatos JSON (como la ficha ARCA/AFIP en detalles) de un proveedor.
     Reglas de persistencia estrictas:
     - NUNCA degrada una categoría real asignada a 'General' o vacío salvo que allow_reset_categoria=True explícitamente.
     - NUNCA borra una sucursal asignada salvo que allow_reset_sucursal=True explícitamente.
@@ -1028,15 +1030,34 @@ def update_supplier_meta(nombre_or_id, alias=None, categoria=None, subcategoria=
 
         prov_keys = prov.keys()
         current_alias = (prov['alias'] or '').strip()
+        current_cuit = (prov['cuit'] or '').strip()
         current_cat = (prov['categoria'] or '').strip() or 'General'
         current_subcat = (prov['subcategoria'] or '').strip()
         current_cat_ts = (prov['categoria_updated_at'] or '') if 'categoria_updated_at' in prov_keys else ''
         current_suc = normalize_sucursal(prov['sucursal']) if 'sucursal' in prov_keys else ''
         current_suc_ts = (prov['sucursal_updated_at'] or '') if 'sucursal_updated_at' in prov_keys else ''
+        current_det_raw = (prov['detalles'] or '{}') if 'detalles' in prov_keys else '{}'
         prov_name = prov['nombre']
 
         final_alias = str(alias).strip() if alias is not None else current_alias
         final_subcat = str(subcategoria).strip() if subcategoria is not None else current_subcat
+
+        # Completar CUIT solo si estaba vacío (nunca sobrescribir un CUIT ya cargado)
+        req_cuit = str(cuit).strip() if cuit is not None else ''
+        final_cuit = current_cuit if current_cuit else req_cuit
+
+        # Fusionar metadatos JSON en detalles preservando claves existentes (ej. invoice_regex)
+        try:
+            det_dict = json.loads(current_det_raw) if current_det_raw else {}
+            if not isinstance(det_dict, dict):
+                det_dict = {}
+        except Exception:
+            det_dict = {}
+
+        if isinstance(detalles_merge, dict) and detalles_merge:
+            for k, v in detalles_merge.items():
+                det_dict[k] = v
+        final_det_str = json.dumps(det_dict, ensure_ascii=False)
 
         # Determinar categoría final con protección contra degradación accidental a 'General'
         if categoria is None:
@@ -1089,19 +1110,20 @@ def update_supplier_meta(nombre_or_id, alias=None, categoria=None, subcategoria=
 
         cursor.execute('''
             UPDATE proveedores 
-            SET alias = ?, categoria = ?, subcategoria = ?, sucursal = ?,
+            SET alias = ?, cuit = ?, categoria = ?, subcategoria = ?, sucursal = ?, detalles = ?,
                 uuid = ?, updated_at = ?, categoria_updated_at = ?, sucursal_updated_at = ?, sync_status = 0
             WHERE id = ?
-        ''', (final_alias, final_cat, final_subcat, final_suc, det_uuid, now_iso, final_cat_ts, final_suc_ts, prov['id']))
+        ''', (final_alias, final_cuit, final_cat, final_subcat, final_suc, final_det_str, det_uuid, now_iso, final_cat_ts, final_suc_ts, prov['id']))
         conn.commit()
         return {
             "id": prov['id'],
             "nombre": prov_name,
-            "cuit": prov['cuit'] or '',
+            "cuit": final_cuit,
             "alias": final_alias,
             "categoria": final_cat,
             "subcategoria": final_subcat,
             "sucursal": final_suc,
+            "arca_info": det_dict.get('arca_clasificacion'),
             "uuid": det_uuid,
             "updated_at": now_iso,
             "categoria_updated_at": final_cat_ts,
@@ -1132,7 +1154,7 @@ def get_all_unique_suppliers():
     cursor = conn.cursor()
     try:
         cursor.execute("""
-            SELECT id, nombre, cuit, categoria, subcategoria, sucursal, alias, uuid, updated_at, categoria_updated_at, sucursal_updated_at
+            SELECT id, nombre, cuit, categoria, subcategoria, sucursal, alias, detalles, uuid, updated_at, categoria_updated_at, sucursal_updated_at
             FROM proveedores
             WHERE is_deleted = 0
             ORDER BY
@@ -1152,6 +1174,16 @@ def get_all_unique_suppliers():
                 if is_generic_category(rd.get('categoria')):
                     rd['categoria'] = 'General'
                 rd['sucursal'] = normalize_sucursal(rd.get('sucursal'))
+                raw_det = rd.pop('detalles', None)
+                arca_info = None
+                if raw_det:
+                    try:
+                        det_obj = json.loads(raw_det)
+                        if isinstance(det_obj, dict) and isinstance(det_obj.get('arca_clasificacion'), dict):
+                            arca_info = det_obj['arca_clasificacion']
+                    except Exception:
+                        pass
+                rd['arca_info'] = arca_info
                 rows.append(rd)
         rows.sort(key=lambda x: (x.get('nombre') or '').lower())
         return rows
@@ -1282,6 +1314,23 @@ def save_category(nombre, padre_id=None, icono='fa-tag', color='#3b82f6', padre_
                 (nombre.strip().lower(), p_id, p_nom_clean.lower(), det_uuid)
             )
         existing = cursor.fetchone()
+        if not existing:
+            # Chequeo adicional insensible a tildes para evitar duplicados (ej. Fumigación vs Fumigacion)
+            target_norm = _strip_accents_lower(nombre)
+            if p_id is None:
+                cursor.execute("SELECT * FROM categorias_gastos WHERE padre_id IS NULL")
+                for cand_row in cursor.fetchall():
+                    if _strip_accents_lower(cand_row['nombre']) == target_norm:
+                        existing = cand_row
+                        break
+            else:
+                p_norm = _strip_accents_lower(p_nom_clean)
+                cursor.execute("SELECT * FROM categorias_gastos WHERE padre_id IS NOT NULL")
+                for cand_row in cursor.fetchall():
+                    same_parent = (cand_row['padre_id'] == p_id) or (p_norm and _strip_accents_lower(cand_row['padre_nombre']) == p_norm)
+                    if same_parent and _strip_accents_lower(cand_row['nombre']) == target_norm:
+                        existing = cand_row
+                        break
         if existing:
             res = dict(existing)
             if p_id is not None and p_nom_clean and (res.get('padre_nombre') != p_nom_clean or res.get('padre_id') != p_id):

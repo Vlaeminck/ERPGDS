@@ -1466,15 +1466,21 @@
                 </header>
 
                 <div class="glass-card full-height-card">
-                    <div class="table-toolbar">
+                    <div class="table-toolbar" style="flex-wrap: wrap; gap: 0.65rem;">
                         <div class="search-box">
                             <i class="fa-solid fa-search"></i>
                             <input type="text" id="search-suppliers"
-                                placeholder="Filtrar proveedores por nombre o CUIT...">
+                                placeholder="Filtrar proveedores por nombre, CUIT o rubro...">
                         </div>
-                        <div class="toolbar-actions">
+                        <div class="toolbar-actions" style="display: flex; align-items: center; gap: 0.5rem; flex-wrap: wrap;">
+                            <select id="filter-suppliers-cat" class="form-control" style="min-width: 170px; padding: 0.42rem 0.65rem; border-radius: 8px; border: 1px solid #cbd5e1; font-weight: 700; font-size: 0.83rem; color: var(--text-primary); background: #ffffff;" title="Filtrar por categoría">
+                                <option value="all">Categoría: Todas</option>
+                            </select>
                             <span id="supplier-count" class="badge">0 proveedores</span>
-                            <button id="btn-refresh-suppliers" class="btn btn-secondary btn-icon">
+                            <button id="btn-local-auto-cat-batch" type="button" class="btn-auto-cat-global" title="Auto Categoría: investigar CUIT, actividad ARCA/AFIP y rubro comercial en lote con IA">
+                                <i class="fa-solid fa-wand-magic-sparkles"></i> Auto Categoría
+                            </button>
+                            <button id="btn-refresh-suppliers" class="btn btn-secondary btn-icon" title="Actualizar lista">
                                 <i class="fa-solid fa-rotate-right"></i>
                             </button>
                         </div>
@@ -1484,9 +1490,11 @@
                         <table class="modern-table">
                             <thead>
                                 <tr>
-                                    <th>Nombre del Proveedor</th>
-                                    <th>Palabras Clave (Keywords)</th>
-                                    <th>Regex de Factura</th>
+                                    <th style="min-width: 220px;">Nombre del Proveedor & CUIT</th>
+                                    <th style="min-width: 175px;">Categoría (Rubro)</th>
+                                    <th style="min-width: 155px;">Subcategoría</th>
+                                    <th>Palabras Clave & Regex</th>
+                                    <th style="text-align: center; width: 105px;">Acción</th>
                                 </tr>
                             </thead>
                             <tbody id="suppliers-table-body">
@@ -1989,7 +1997,8 @@
 
     <!-- Chart.js: cargado de forma diferida, no bloquea el render -->
     <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.0/dist/chart.umd.min.js" defer></script>
-    <!-- main.js cargado con defer: no bloquea el render -->
+    <!-- auto_categoria.js y main.js cargados con defer: no bloquean el render -->
+    <script src="/static/js/auto_categoria.js" defer></script>
     <script src="/static/js/main.js" defer></script>
 
     <!-- Caja Chica Modal -->

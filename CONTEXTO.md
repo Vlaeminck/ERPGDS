@@ -104,6 +104,7 @@ ERPGDS/
 ├── app_cloud.py               # Servidor Flask optimizado para Cloud / Portal Stakeholders
 ├── db_manager.py              # Administrador de SQLite (Esquema de 16 tablas, conexión WAL y migraciones)
 ├── fiscal_engine.py           # Motor impositivo argentino (Parser ARCA, IVA 0%-27%, NC -1, OCR, Reglas CUIT, DDJJ Excel)
+├── supplier_autocat.py        # Motor de Auto Categoría de proveedores (Gemini 4 Hydrogen + Google Search ARCA/AFIP CLAE)
 ├── firebase_sync.py           # Motor de sincronización bidireccional en tiempo real con Firestore
 ├── processor.py               # Motor OCR, parsing de facturas, OCR Gemini y organización
 ├── arca_bot.py                # Bot Selenium para automatización del portal ARCA (AFIP)
@@ -119,8 +120,10 @@ ERPGDS/
 │   └── stakeholders.html      # Portal Web para Stakeholders (Compras, Cuentas, Rubros, Dashboard)
 ├── static/
 │   ├── css/style.css          # Sistema de diseño, temas de color, botones transparentes y estilos Impeccable Light
-│   ├── js/main.js             # Lógica cliente del ERP Desktop
-│   └── js/stakeholders.js     # Lógica cliente del Portal Stakeholders, copiado rápido y gestor de rubros
+│   └── js/
+│       ├── auto_categoria.js  # Modal compartido de Auto Categoría ARCA/AFIP (individual y por lote con vista previa editable)
+│       ├── main.js            # Lógica cliente del ERP Desktop
+│       └── stakeholders.js    # Lógica cliente del Portal Stakeholders, copiado rápido y gestor de rubros
 ├── Facturas_A_Procesar/        # Entrada de comprobantes pendientes
 ├── Facturas_Procesadas/       # Organización: YYYY/Mes/Proveedor/archivo.pdf
 ├── Facturas_No_Reconocidas/   # Archivos sin proveedor reconocido o con error
@@ -183,11 +186,14 @@ La base de datos contiene **16 tablas relacionales**:
 - `POST /api/categorias`: Crea una categoría principal o subcategoría y sincroniza con Firestore.
 - `DELETE /api/categorias/<id>`: Elimina una categoría/subcategoría en SQLite y en Firestore.
 
-### 🏢 Proveedores & Nombres de Fantasía (Alias)
-- `GET /api/suppliers`: Lista única de proveedores y metadatos.
+### 🏢 Proveedores & Nombres de Fantasía (Alias) & Auto Categoría IA
+- `GET /api/suppliers`: Lista única de proveedores y metadatos (incluyendo ficha `arca_info` guardada en `detalles`).
 - `GET /api/proveedores/alias`: Lista completa de proveedores para la grilla de alias y rubros.
 - `POST /api/proveedores/alias`: Actualiza nombre de fantasía (alias), categoría y subcategoría de un proveedor.
 - `POST /api/proveedores/<id>/categoria`: Actualiza exclusivamente categoría y subcategoría.
+- `GET /api/proveedores/auto_categoria/status`: Estado de configuración de Gemini API (`gemini-4-hydrogen`) y conteos de proveedores pendientes.
+- `POST /api/proveedores/<id>/auto_categoria`: Investiga CUIT, rubro principal y subrubros ARCA/AFIP (código CLAE) + rubro comercial mediante Gemini 4 Hydrogen con Google Search Grounding (devuelve vista previa editable sin escribir en BD).
+- `POST /api/proveedores/auto_categoria/aplicar`: Crea automáticamente categorías/subcategorías nuevas aprobadas en `categorias_gastos`, persiste los rubros y la ficha ARCA en `proveedores.detalles` y sincroniza con Firestore.
 
 ### 📊 Dashboard & Métricas Cloud
 - `GET /api/dashboard/stats?mes=YYYY-MM`: Retorna métricas de compras (excluyendo NC en estado `Descartada`), evolución mensual, distribución por métodos de pago (con soporte de pagos múltiples y `Nota de Crédito`), conteo de `notas_credito`, top proveedores, mapa de calor y desglose por rubro para Stakeholders.

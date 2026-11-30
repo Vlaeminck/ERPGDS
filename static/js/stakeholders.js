@@ -3563,6 +3563,41 @@ async function deleteCategory(id, name) {
 
 const dirtyAliasIds = new Set();
 const supplierSaveQueues = new Map();
+let lastFilteredProveedoresList = [];
+let autoCategoriaInitialized = false;
+
+function ensureStakeholdersAutoCategoria() {
+    if (autoCategoriaInitialized || !window.AutoCategoriaUI) return;
+    window.AutoCategoriaUI.init({
+        getSuppliers: () => allProveedoresList || [],
+        getFilteredSuppliers: () => (lastFilteredProveedoresList && lastFilteredProveedoresList.length > 0 ? lastFilteredProveedoresList : (allProveedoresList || [])),
+        getCategoriesTree: () => categoriesTree || [],
+        showToast: (msg, type) => showToast(msg, type || 'info'),
+        onApplied: async () => {
+            await loadCategories();
+            await loadProveedoresAlias(true);
+            renderArcaCloudTable();
+            fetchCuentasPagarCloud();
+            fetchDashboardStats();
+        }
+    });
+    autoCategoriaInitialized = true;
+}
+
+function openAutoCategoriaSingle(provId) {
+    ensureStakeholdersAutoCategoria();
+    if (window.AutoCategoriaUI) window.AutoCategoriaUI.openSingle(provId);
+}
+
+function openAutoCategoriaBatch() {
+    ensureStakeholdersAutoCategoria();
+    if (window.AutoCategoriaUI) window.AutoCategoriaUI.openBatch();
+}
+
+function openAutoCategoriaInfo(provId) {
+    ensureStakeholdersAutoCategoria();
+    if (window.AutoCategoriaUI) window.AutoCategoriaUI.openSavedInfo(provId);
+}
 
 function getSucursalSelectStyle(sucVal) {
     const s = String(sucVal || '').trim();
@@ -3759,6 +3794,7 @@ function filterAliasTable(search) {
         return true;
     });
 
+    lastFilteredProveedoresList = filtered;
     const badge = document.getElementById('alias-count-badge');
     if (badge) {
         badge.textContent = hasActiveFilter
@@ -3841,10 +3877,17 @@ function renderAliasTable(list) {
         const isCategorized = currentCat.toLowerCase() !== 'general';
         const catSelectBorder = isCategorized ? '#93c5fd' : '#cbd5e1';
         const catSelectBg = isCategorized ? '#f8fbff' : '#ffffff';
+        const arcaInfo = p.arca_info || null;
+        const arcaChip = arcaInfo
+            ? `<div><button type="button" class="ac-clae-chip" onclick="openAutoCategoriaInfo(${pId})" title="${escapeHtml(arcaInfo.rubro_principal_arca || arcaInfo.rubro_comercial || 'Ver ficha ARCA/AFIP guardada')}"><i class="fa-solid fa-landmark"></i> ${arcaInfo.codigo_actividad_principal ? 'CLAE ' + escapeHtml(arcaInfo.codigo_actividad_principal) : 'Ficha ARCA'}</button></div>`
+            : '';
 
         return `
             <tr data-prov-id="${pId}">
-                <td style="font-weight: 700; color: #0f172a;" title="${safeNombre}">${truncateText(p.nombre || '', 32)}</td>
+                <td style="font-weight: 700; color: #0f172a;" title="${safeNombre}">
+                    <div>${truncateText(p.nombre || '', 32)}</div>
+                    ${arcaChip}
+                </td>
                 <td>
                     <select id="${sucSelectId}" class="form-control" style="font-size: 0.82rem; font-weight: 700; color: ${sucStyle.color}; background: ${sucStyle.bg}; padding: 0.25rem 0.5rem; border-radius: 6px; border: 1px solid ${sucStyle.border}; width: 100%; min-width: 125px;" onchange="onSucursalSelectChange(${pId})">
                         <option value="" ${!currentSuc ? 'selected' : ''}>-- Sin asignar --</option>
@@ -3866,10 +3909,15 @@ function renderAliasTable(list) {
                 <td>
                     <input type="text" id="${inputId}" class="form-control" placeholder="Ej: PEPE CONGELADOS" value="${currentAlias}" style="width: 100%; padding: 0.35rem 0.6rem; font-size: 0.85rem; font-weight: 700; color: #0f172a; border-radius: 6px; border: 1px solid #cbd5e1;" oninput="markAliasRowDirty(${pId})" onkeydown="if(event.key==='Enter'){ event.preventDefault(); saveProveedorAlias(${pId}); }">
                 </td>
-                <td style="text-align: center;">
-                    <button id="${btnId}" class="btn btn-sm" style="background: var(--primary-accent); color: #ffffff; border: none; font-weight: 700; border-radius: 6px; padding: 5px 12px; cursor: pointer;" onclick="saveProveedorAlias(${pId})">
-                        <i class="fa-solid fa-floppy-disk"></i> Guardar
-                    </button>
+                <td style="text-align: center; white-space: nowrap;">
+                    <div style="display: inline-flex; align-items: center; gap: 5px; justify-content: center;">
+                        <button type="button" class="btn-auto-cat-row" onclick="openAutoCategoriaSingle(${pId})" title="Auto Categoría: investigar CUIT, rubro ARCA/AFIP y rubro comercial con IA">
+                            <i class="fa-solid fa-wand-magic-sparkles"></i> Auto
+                        </button>
+                        <button id="${btnId}" class="btn btn-sm" style="background: var(--primary-accent); color: #ffffff; border: none; font-weight: 700; border-radius: 6px; padding: 5px 10px; cursor: pointer;" onclick="saveProveedorAlias(${pId})">
+                            <i class="fa-solid fa-floppy-disk"></i> Guardar
+                        </button>
+                    </div>
                 </td>
             </tr>
         `;

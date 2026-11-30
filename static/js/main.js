@@ -549,13 +549,130 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     let allSuppliers = [];
+    let filteredSuppliers = [];
+    let localAutoCatInitialized = false;
+    const filterSuppliersCat = document.getElementById('filter-suppliers-cat');
+    const btnLocalAutoCatBatch = document.getElementById('btn-local-auto-cat-batch');
+
+    function ensureLocalAutoCategoria() {
+        if (localAutoCatInitialized || !window.AutoCategoriaUI) return;
+        window.AutoCategoriaUI.init({
+            getSuppliers: () => allSuppliers || [],
+            getFilteredSuppliers: () => (filteredSuppliers && filteredSuppliers.length > 0 ? filteredSuppliers : (allSuppliers || [])),
+            getCategoriesTree: () => localCategoriesTree || [],
+            showToast: (msg, type) => showToast(msg, type || 'info'),
+            onApplied: async () => {
+                await loadLocalCategories();
+                await fetchSuppliers();
+            }
+        });
+        localAutoCatInitialized = true;
+    }
+
+    function populateLocalSupplierCatFilter() {
+        if (!filterSuppliersCat) return;
+        const prev = filterSuppliersCat.value || 'all';
+        let html = '<option value="all">Categoría: Todas</option><option value="__sin_cat__">Sin categoría (General)</option>';
+        const seen = new Set(['general']);
+        (localCategoriesTree || []).forEach(c => {
+            const nom = (c.nombre || '').trim();
+            if (nom && !seen.has(nom.toLowerCase())) {
+                seen.add(nom.toLowerCase());
+                html += `<option value="${escapeHtml(nom)}" ${prev.toLowerCase() === nom.toLowerCase() ? 'selected' : ''}>${escapeHtml(nom)}</option>`;
+            }
+        });
+        filterSuppliersCat.innerHTML = html;
+        if (prev === '__sin_cat__') filterSuppliersCat.value = '__sin_cat__';
+    }
+
+    function buildLocalSubcatOptionsHtml(catName, selectedSub = '') {
+        let html = '<option value="">-- Ninguna --</option>';
+        const seen = new Set();
+        const catLow = String(catName || '').trim().toLowerCase();
+        const selClean = String(selectedSub || '').trim();
+        const matched = (localCategoriesTree || []).find(c => (c.nombre || '').trim().toLowerCase() === catLow);
+        if (matched && Array.isArray(matched.subcategorias)) {
+            matched.subcategorias.forEach(s => {
+                const nom = (s.nombre || '').trim();
+                if (nom && !seen.has(nom.toLowerCase())) {
+                    seen.add(nom.toLowerCase());
+                    const sel = nom.toLowerCase() === selClean.toLowerCase() ? 'selected' : '';
+                    html += `<option value="${escapeHtml(nom)}" ${sel}>${escapeHtml(nom)}</option>`;
+                }
+            });
+        }
+        if (selClean && !seen.has(selClean.toLowerCase())) {
+            html += `<option value="${escapeHtml(selClean)}" selected>${escapeHtml(selClean)}</option>`;
+        }
+        return html;
+    }
+
+    async function saveLocalSupplierCategory(provId, newCat, newSubcat, allowResetCat) {
+        const sup = (allSuppliers || []).find(s => Number(s.id) === Number(provId));
+        if (!sup) return;
+        try {
+            const res = await fetch('/api/proveedores/alias', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    id: Number(provId),
+                    nombre: sup.nombre || sup.name,
+                    categoria: newCat,
+                    subcategoria: newSubcat,
+                    allow_reset_categoria: Boolean(allowResetCat)
+                })
+            });
+            const data = await res.json();
+            if (data.success && data.proveedor) {
+                sup.categoria = data.proveedor.categoria || 'General';
+                sup.category = sup.categoria;
+                sup.subcategoria = data.proveedor.subcategoria || '';
+                showToast(`Rubro guardado: ${sup.categoria}${sup.subcategoria ? ' › ' + sup.subcategoria : ''}`, 'success');
+            } else {
+                showToast(data.message || 'Error al guardar rubro', 'error');
+            }
+        } catch (err) {
+            console.error('Error guardando categoría local:', err);
+            showToast('Error de conexión al guardar rubro', 'error');
+        }
+    }
+
+    function applyLocalSuppliersFilter() {
+        const query = (searchInput?.value || '').toLowerCase().trim();
+        const catVal = filterSuppliersCat ? filterSuppliersCat.value : 'all';
+        filteredSuppliers = (allSuppliers || []).filter(sup => {
+            const sCat = (sup.categoria || sup.category || 'General').trim();
+            const sSub = (sup.subcategoria || '').trim();
+            if (catVal === '__sin_cat__') {
+                if (sCat.toLowerCase() !== 'general' && sCat !== '') return false;
+            } else if (catVal && catVal !== 'all') {
+                if (sCat.toLowerCase() !== catVal.toLowerCase()) return false;
+            }
+            if (query) {
+                const match = (sup.name || '').toLowerCase().includes(query) ||
+                    (sup.cuit || '').toLowerCase().includes(query) ||
+                    (sup.alias || '').toLowerCase().includes(query) ||
+                    sCat.toLowerCase().includes(query) ||
+                    sSub.toLowerCase().includes(query) ||
+                    (sup.keywords || []).some(k => String(k).toLowerCase().includes(query));
+                if (!match) return false;
+            }
+            return true;
+        });
+        renderSuppliers(filteredSuppliers);
+    }
 
     async function fetchSuppliers() {
         try {
+            if (!localCategoriesTree || localCategoriesTree.length === 0) {
+                await loadLocalCategories();
+            }
             const res = await fetch('/api/suppliers');
             allSuppliers = await res.json();
-            renderSuppliers(allSuppliers);
+            populateLocalSupplierCatFilter();
+            applyLocalSuppliersFilter();
             fetchSupplierStats();
+            ensureLocalAutoCategoria();
         } catch (error) {
             console.error("Error fetching suppliers:", error);
             showToast("Error al cargar proveedores", "error");
@@ -627,55 +744,144 @@ document.addEventListener('DOMContentLoaded', () => {
     function renderSuppliers(suppliersList) {
         suppliersTableBody.innerHTML = '';
 
-        supplierCount.textContent = `${suppliersList.length} proveedores`;
+        supplierCount.textContent = `${suppliersList.length} de ${allSuppliers.length} proveedores`;
+        const tableWrap = document.querySelector('#tab-suppliers .table-container');
 
         if (suppliersList.length === 0) {
             noResultsMsg.style.display = 'flex';
-            document.querySelector('.table-container').style.display = 'none';
+            if (tableWrap) tableWrap.style.display = 'none';
             return;
         }
 
         noResultsMsg.style.display = 'none';
-        document.querySelector('.table-container').style.display = 'block';
+        if (tableWrap) tableWrap.style.display = 'block';
 
         suppliersList.forEach(sup => {
             const tr = document.createElement('tr');
+            const pId = Number(sup.id);
+            const currentCat = (sup.categoria || sup.category || 'General').trim() || 'General';
+            const currentSub = (sup.subcategoria || '').trim();
 
-            // Name
+            // 1. Name, Alias, CUIT & CLAE badge
             const tdName = document.createElement('td');
-            tdName.innerHTML = `<strong>${sup.name}</strong>`;
+            const arcaInfo = sup.arca_info || null;
+            const aliasHtml = sup.alias ? `<span style="font-size: 0.74rem; color: #0369a1; font-weight: 700; margin-left: 6px;">(${escapeHtml(sup.alias)})</span>` : '';
+            const cuitHtml = sup.cuit ? `<div style="font-family: monospace; font-size: 0.76rem; color: var(--text-secondary); margin-top: 2px;">CUIT: ${escapeHtml(sup.cuit)}</div>` : '';
+            const claeBtnHtml = arcaInfo
+                ? `<div><button type="button" class="ac-clae-chip" data-arca-prov-id="${pId}" title="${escapeHtml(arcaInfo.rubro_principal_arca || arcaInfo.rubro_comercial || 'Ver ficha ARCA/AFIP guardada')}"><i class="fa-solid fa-landmark"></i> ${arcaInfo.codigo_actividad_principal ? 'CLAE ' + escapeHtml(arcaInfo.codigo_actividad_principal) : 'Ficha ARCA'}</button></div>`
+                : '';
+            tdName.innerHTML = `<strong style="color: var(--text-primary);">${escapeHtml(sup.name)}</strong>${aliasHtml}${cuitHtml}${claeBtnHtml}`;
+            const claeBtn = tdName.querySelector('[data-arca-prov-id]');
+            if (claeBtn) {
+                claeBtn.addEventListener('click', () => {
+                    ensureLocalAutoCategoria();
+                    if (window.AutoCategoriaUI) window.AutoCategoriaUI.openSavedInfo(pId);
+                });
+            }
 
-            // Keywords
+            // 2. Categoría select
+            const tdCat = document.createElement('td');
+            let catOpts = '';
+            const seenCats = new Set();
+            (localCategoriesTree || []).forEach(c => {
+                const nom = (c.nombre || '').trim();
+                if (nom && !seenCats.has(nom.toLowerCase())) {
+                    seenCats.add(nom.toLowerCase());
+                    const sel = nom.toLowerCase() === currentCat.toLowerCase() ? 'selected' : '';
+                    catOpts += `<option value="${escapeHtml(nom)}" ${sel}>${escapeHtml(nom)}</option>`;
+                }
+            });
+            if (!seenCats.has('general')) {
+                catOpts += `<option value="General" ${currentCat.toLowerCase() === 'general' ? 'selected' : ''}>General</option>`;
+                seenCats.add('general');
+            }
+            if (currentCat && !seenCats.has(currentCat.toLowerCase())) {
+                catOpts += `<option value="${escapeHtml(currentCat)}" selected>${escapeHtml(currentCat)}</option>`;
+            }
+            const isCategorized = currentCat.toLowerCase() !== 'general';
+            const catSelect = document.createElement('select');
+            catSelect.className = 'form-control';
+            catSelect.style.cssText = `font-size: 0.81rem; font-weight: 700; color: var(--text-primary); background: ${isCategorized ? '#f8fbff' : '#ffffff'}; padding: 0.25rem 0.45rem; border-radius: 6px; border: 1px solid ${isCategorized ? '#93c5fd' : '#cbd5e1'}; width: 100%; min-width: 145px;`;
+            catSelect.innerHTML = catOpts;
+            tdCat.appendChild(catSelect);
+
+            // 3. Subcategoría select
+            const tdSub = document.createElement('td');
+            const subSelect = document.createElement('select');
+            subSelect.className = 'form-control';
+            subSelect.style.cssText = 'font-size: 0.81rem; font-weight: 600; color: var(--text-primary); background: #ffffff; padding: 0.25rem 0.45rem; border-radius: 6px; border: 1px solid #cbd5e1; width: 100%; min-width: 130px;';
+            subSelect.innerHTML = buildLocalSubcatOptionsHtml(currentCat, currentSub);
+            tdSub.appendChild(subSelect);
+
+            catSelect.addEventListener('change', () => {
+                const chosenCat = catSelect.value.trim() || 'General';
+                const prevCat = (sup.categoria || sup.category || 'General').trim();
+                subSelect.innerHTML = buildLocalSubcatOptionsHtml(chosenCat, '');
+                const isCat = chosenCat.toLowerCase() !== 'general';
+                catSelect.style.borderColor = isCat ? '#93c5fd' : '#cbd5e1';
+                catSelect.style.background = isCat ? '#f8fbff' : '#ffffff';
+                const allowReset = chosenCat.toLowerCase() === 'general' && prevCat.toLowerCase() !== 'general';
+                saveLocalSupplierCategory(pId, chosenCat, '', allowReset);
+            });
+
+            subSelect.addEventListener('change', () => {
+                const chosenCat = catSelect.value.trim() || 'General';
+                const chosenSub = subSelect.value.trim();
+                saveLocalSupplierCategory(pId, chosenCat, chosenSub, false);
+            });
+
+            // 4. Keywords & compact regex
             const tdKw = document.createElement('td');
             let kwHtml = '';
-            sup.keywords.forEach(kw => {
-                kwHtml += `<span class="kw-tag">${kw}</span>`;
+            (sup.keywords || []).slice(0, 6).forEach(kw => {
+                kwHtml += `<span class="kw-tag">${escapeHtml(kw)}</span>`;
             });
+            if ((sup.keywords || []).length > 6) {
+                kwHtml += `<span class="kw-tag">+${sup.keywords.length - 6}</span>`;
+            }
+            if (sup.regex) {
+                kwHtml += `<div style="margin-top: 4px;"><span class="code-snippet" style="font-size: 0.72rem;" title="Regex de Factura">${escapeHtml(sup.regex)}</span></div>`;
+            }
             tdKw.innerHTML = kwHtml;
 
-            // Regex
-            const tdRegex = document.createElement('td');
-            tdRegex.innerHTML = `<span class="code-snippet">${sup.regex}</span>`;
+            // 5. Action: Auto Categoría individual
+            const tdAction = document.createElement('td');
+            tdAction.style.textAlign = 'center';
+            const autoBtn = document.createElement('button');
+            autoBtn.type = 'button';
+            autoBtn.className = 'btn-auto-cat-row';
+            autoBtn.title = 'Auto Categoría: investigar CUIT, rubro ARCA/AFIP y rubro comercial con IA';
+            autoBtn.innerHTML = '<i class="fa-solid fa-wand-magic-sparkles"></i> Auto';
+            autoBtn.addEventListener('click', () => {
+                ensureLocalAutoCategoria();
+                if (window.AutoCategoriaUI) window.AutoCategoriaUI.openSingle(pId);
+            });
+            tdAction.appendChild(autoBtn);
 
             tr.appendChild(tdName);
+            tr.appendChild(tdCat);
+            tr.appendChild(tdSub);
             tr.appendChild(tdKw);
-            tr.appendChild(tdRegex);
+            tr.appendChild(tdAction);
             suppliersTableBody.appendChild(tr);
         });
     }
 
-    searchInput.addEventListener('input', (e) => {
-        const query = e.target.value.toLowerCase();
-        const filtered = allSuppliers.filter(sup => {
-            return sup.name.toLowerCase().includes(query) ||
-                sup.keywords.some(k => k.toLowerCase().includes(query));
+    searchInput.addEventListener('input', applyLocalSuppliersFilter);
+    if (filterSuppliersCat) {
+        filterSuppliersCat.addEventListener('change', applyLocalSuppliersFilter);
+    }
+    if (btnLocalAutoCatBatch) {
+        btnLocalAutoCatBatch.addEventListener('click', () => {
+            ensureLocalAutoCategoria();
+            if (window.AutoCategoriaUI) window.AutoCategoriaUI.openBatch();
         });
-        renderSuppliers(filtered);
-    });
+    }
 
     btnRefreshSuppliers.addEventListener('click', () => {
         searchInput.value = '';
-        fetchSuppliers();
+        if (filterSuppliersCat) filterSuppliersCat.value = 'all';
+        loadLocalCategories().then(() => fetchSuppliers());
         showToast("Lista actualizada");
     });
 

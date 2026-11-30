@@ -1755,6 +1755,10 @@
                         <button id="btn-alias-clear-filters" type="button" class="btn btn-sm" onclick="resetAliasFilters()" style="display: none; background: #f1f5f9; color: #334155; border: 1px solid #cbd5e1; font-weight: 700; border-radius: 8px; padding: 0.48rem 0.75rem; font-size: 0.82rem; cursor: pointer;" title="Limpiar filtros de proveedores">
                             <i class="fa-solid fa-rotate-left"></i> Limpiar
                         </button>
+
+                        <button id="btn-auto-cat-batch" type="button" class="btn-auto-cat-global" onclick="openAutoCategoriaBatch()" title="Investigar CUIT, actividad ARCA/AFIP y rubro comercial en lote con IA">
+                            <i class="fa-solid fa-wand-magic-sparkles"></i> Auto Categoría
+                        </button>
                     </div>
                 </div>
 
@@ -1768,7 +1772,7 @@
                                 <th style="min-width: 200px;">Categoría (Rubro)</th>
                                 <th style="min-width: 170px;">Subcategoría</th>
                                 <th style="min-width: 200px;">Nombre de Fantasía (Alias)</th>
-                                <th style="text-align: center; width: 110px;">Acción</th>
+                                <th style="text-align: center; width: 175px; white-space: nowrap;">Acción</th>
                             </tr>
                         </thead>
                         <tbody id="tbl-alias-body">
@@ -2536,6 +2540,7 @@
     </div>
 
     <!-- Scripts -->
+    <script src="/static/js/auto_categoria.js"></script>
     <script src="/static/js/stakeholders.js"></script>
 </body>
 

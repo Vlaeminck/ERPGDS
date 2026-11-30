@@ -21,6 +21,7 @@ load_dotenv()
 
 import db_manager
 import firebase_sync
+import supplier_autocat
 
 try:
     db_manager.init_db()
@@ -1326,6 +1327,46 @@ def api_proveedores_alias():
     else:
         rows = db_manager.get_all_unique_suppliers()
         return jsonify({"proveedores": rows})
+
+
+@app.route('/api/proveedores/auto_categoria/status', methods=['GET'])
+def api_proveedores_auto_categoria_status():
+    return jsonify(supplier_autocat.get_autocat_status())
+
+
+@app.route('/api/proveedores/<int:prov_id>/auto_categoria', methods=['POST'])
+def api_proveedores_auto_categoria(prov_id):
+    res = supplier_autocat.analyze_supplier(prov_id)
+    status_code = res.pop('status_code', 200 if res.get('success') else 400)
+    return jsonify(res), status_code
+
+
+@app.route('/api/proveedores/auto_categoria/aplicar', methods=['POST'])
+def api_proveedores_auto_categoria_aplicar():
+    data = request.json or {}
+    items = data.get('items') or []
+    res = supplier_autocat.apply_auto_categories(items)
+    if not res.get('success'):
+        return jsonify(res), 400
+    try:
+        firebase_sync.sync_cycle()
+    except Exception as e_sync:
+        print(f"[Sync] Error sync tras aplicar auto categoría: {e_sync}")
+    return jsonify(res)
+
+
+@app.route('/api/settings/api_key', methods=['POST'])
+@login_required
+def api_cloud_save_gemini_key():
+    data = request.json or {}
+    api_key = str(data.get('api_key', '')).strip()
+    if not api_key or len(api_key) < 15:
+        return jsonify({"success": False, "message": "Ingresá una API Key de Gemini válida"}), 400
+    try:
+        db_manager.set_config('gemini_api_key', api_key)
+        return jsonify({"success": True, "message": "API Key de Gemini guardada correctamente"})
+    except Exception as e:
+        return jsonify({"success": False, "message": f"Error al guardar la API Key: {e}"}), 500
 
 
 @app.route('/api/dashboard/stats', methods=['GET'])
