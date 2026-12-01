@@ -93,6 +93,9 @@ def _build_prompt(supplier_dict, categories_tree):
     cuit = normalize_cuit(supplier_dict.get("cuit") or "") or str(supplier_dict.get("cuit") or "").strip()
     alias = str(supplier_dict.get("alias") or "").strip()
     cats_ref = _build_categories_reference(categories_tree)
+    canonical_roots_csv = ", ".join(
+        r for r in category_normalizer.get_canonical_roots_list() if r.lower() not in ("general", "socios")
+    )
 
     extra_ctx_lines = [f"- Razón Social / Empresa: {nombre}"]
     if cuit:
@@ -109,16 +112,27 @@ Identificá el CUIT, el rubro principal y los subrubros (con código de activida
 Datos disponibles del proveedor en nuestro ERP:
 {extra_ctx}
 
-Categorías y subcategorías canónicas existentes actualmente en el ERP:
+Lista CERRADA de Categorías Raíz Atómicas válidas (1 sola palabra, sin "&"):
+{canonical_roots_csv}
+
+Árbol actual de categorías y subcategorías en el ERP:
 {cats_ref}
 
-Instrucciones obligatorias de investigación y clasificación (Modo Híbrido Inteligente):
+Instrucciones obligatorias de investigación y clasificación (Taxonomía Atómica Estricta):
 1. PRIMERO realizá búsquedas web en Google para verificar los registros públicos de ARCA / AFIP de Argentina (padrón de actividades CLAE F.883, CUIT Online, Boletín Oficial, sitio comercial oficial) usando el CUIT y la Razón Social de este proveedor.
-2. REGLA ESTRICTA ANTI-DUPLICADOS en "categoria_sugerida":
-   - PRIORIZÁ SIEMPRE elegir una categoría principal YA EXISTENTE de la lista superior (con su ortografía exacta) siempre que el rubro del proveedor encaje allí.
-   - PROHIBIDO inventar variaciones redundantes, sinónimos o permutaciones con "&" de categorías existentes (ej.: NO crees "Librería" si existe "Librería & Oficina", NO crees "Tecnología & Electrónica" o "Audio & Electrónica" si existe "Tecnología & Sistemas", NO crees "Equipamiento Gastronómico" o "Equipamiento & Bazar" si existe "Equipamiento & Maquinaria", NO crees "Farmacia & Salud" si existe "Salud & Farmacia", NO crees "Electricidad & Iluminación" si existe "Construcción & Ferretería"). Colocá esa especificidad en "subcategoria_sugerida".
-   - Solo proponé una categoría principal nueva si el rubro comercial es completamente ajeno a TODAS las categorías principales listadas. No uses "General" salvo que sea imposible identificar a qué se dedica.
-3. En "subcategoria_sugerida", reutilizá una subcategoría existente de esa categoría padre si coincide (evitando duplicados por singular/plural o tildes, ej. usar "Estaciones de Servicio" y no "Estación De Servicio"), o proponé una subcategoría nueva concisa y útil (1 a 3 palabras en Title Case). Evitá copiar textos largos literales del CLAE.
+2. REGLA ESTRICTA DE TAXONOMÍA ATÓMICA en "categoria_sugerida":
+   - DEBE ser SIEMPRE una categoría raíz atómica de 1 sola palabra elegida de la lista cerrada superior (ortografía exacta).
+   - TOTALMENTE PROHIBIDO usar "&", "," o "/" en "categoria_sugerida" ni crear variantes compuestas o prefijadas.
+   - Ejemplos obligatorios:
+     * Imprenta, gráfica, cartelería, medios, publicidad o eventos → categoria: "Marketing", subcategoria: "Imprenta & Gráfica" / "Cartelería & Publicidad" / "Medios & Suscripciones" / "Eventos & Producción".
+     * Ropa, uniformes, calzado, EPP o textiles → categoria: "Indumentaria", subcategoria: "Uniformes & Ropa de Trabajo" / "Calzado & Marroquinería" / "EPP" / "Textiles & Mercería".
+     * Equipos gastronómicos, maquinaria, bazar, vajilla o mobiliario comercial → categoria: "Equipamiento", subcategoria: "Gastronómico" / "Bazar & Vajilla" / "Mobiliario & Parrillas" / "Refrigeración Comercial".
+     * Electrodomésticos o decoración del hogar → categoria: "Hogar", subcategoria: "Electrodomésticos" / "Decoración".
+     * Ferretería, electricidad, iluminación, pinturería, maderas o sanitarios → categoria: "Construcción", subcategoria: "Ferretería & Herramientas" / "Electricidad & Iluminación" / "Pinturería" / "Sanitarios & Gas".
+     * Software, hardware, audio, electrónica, telefonía o telecomunicaciones → categoria: "Tecnología", subcategoria: "Software & Sistemas" / "Hardware & Informática" / "Electrónica & Audio" / "Telecomunicaciones".
+     * Perfumería, belleza o cuidado personal → categoria: "Cosmética", subcategoria: "Perfumería" / "Productos Capilares" / "Cuidado Personal".
+   - No uses "General" salvo que sea imposible identificar a qué se dedica la empresa.
+3. En "subcategoria_sugerida", reutilizá una subcategoría existente de esa categoría padre si coincide (evitando duplicados por singular/plural o tildes), o proponé una subcategoría concisa y útil (1 a 3 palabras en Title Case). Evitá copiar textos largos literales del CLAE.
 4. En "confianza":
    - "alta": encontraste el registro fiscal ARCA/AFIP (CUIT y actividad) o la empresa es inequívocamente conocida en Argentina.
    - "media": inferencia sólida por razón social/alias/referencias comerciales parciales sin confirmación completa de código CLAE.
@@ -134,7 +148,7 @@ Luego de completar la búsqueda web, escribí primero UNA sola oración breve re
     {{"codigo": "463129", "descripcion": "Descripción de actividad secundaria o subrubro ARCA"}}
   ],
   "rubro_comercial": "Clasificación clara según su rubro comercial real en el mercado argentino (1-2 frases)",
-  "categoria_sugerida": "Categoría principal concisa para el ERP",
+  "categoria_sugerida": "Categoría raíz atómica de 1 palabra (ej. Marketing)",
   "subcategoria_sugerida": "Subcategoría concisa para el ERP",
   "confianza": "alta",
   "justificacion": "Explicación breve (1-2 líneas) vinculando la actividad ARCA/comercial con la categoría sugerida"

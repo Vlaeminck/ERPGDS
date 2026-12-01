@@ -105,7 +105,7 @@ ERPGDS/
 ├── db_manager.py              # Administrador de SQLite (Esquema de 16 tablas, conexión WAL y migraciones)
 ├── fiscal_engine.py           # Motor impositivo argentino (Parser ARCA, IVA 0%-27%, NC -1, OCR, Reglas CUIT, DDJJ Excel)
 ├── supplier_autocat.py        # Motor de Auto Categoría de proveedores (Gemini 4 Hydrogen + Google Search ARCA/AFIP CLAE)
-├── category_normalizer.py     # Filtro Normalizador Híbrido (4 capas) y consolidador de categorías/subcategorías redundantes + depuración Firestore
+├── category_normalizer.py     # Filtro Normalizador Híbrido v2 (Taxonomía Atómica de 1 concepto + capa anti-compuestos + tombstones Firestore + auto-migración)
 ├── firebase_sync.py           # Motor de sincronización bidireccional en tiempo real con Firestore
 ├── processor.py               # Motor OCR, parsing de facturas, OCR Gemini y organización
 ├── arca_bot.py                # Bot Selenium para automatización del portal ARCA (AFIP)
@@ -165,7 +165,7 @@ La base de datos contiene **16 tablas relacionales**:
 12. **`retiros_recaudacion`**:
     - `id`, `fecha`, `monto`, `medio_pago` ('Efectivo', 'MercadoPago', 'Banco'), `motivo`, `responsable`, `comentario`, `origen`, `uuid`, `updated_at`, `sync_status`.
 13. **`categorias_gastos`**:
-    - `id`, `nombre` (TEXT NOT NULL), `padre_id` (INTEGER, para subcategorías), `padre_nombre` (TEXT, referencia portable entre entornos), `icono`, `color`, `uuid` (UNIQUE), `updated_at`, `sync_status`.
+    - `id`, `nombre` (TEXT NOT NULL), `padre_id` (INTEGER, para subcategorías), `padre_nombre` (TEXT, referencia portable entre entornos), `icono`, `color`, `uuid` (UNIQUE), `updated_at`, `sync_status`, `is_deleted` (tombstone propagado vía Firestore para borrados y consolidaciones).
 14. **`pagos_no_registrados`**:
     - `id`, `fecha`, `proveedor`, `monto`, `motivo`, `categoria`, `subcategoria`, `sucursal` (`'Pinamar'`, `'Leloir'` o `''`), `metodo_pago`, `uuid` (UNIQUE), `updated_at`, `sync_status`. Gastos directos o pagos a proveedores en negro / fuera de ARCA que suman al costo total del período.
 15. **`configuraciones`**:
@@ -183,11 +183,11 @@ La base de datos contiene **16 tablas relacionales**:
 - `POST /api/auth/logout`: Cierre de sesión.
 
 ### 🏷️ Categorías & Rubros (`app.py` & `app_cloud.py`)
-- `GET /api/categorias`: Retorna el árbol (`tree`) y lista plana (`flat`) de categorías y subcategorías.
-- `POST /api/categorias`: Crea una categoría principal o subcategoría y sincroniza con Firestore.
-- `DELETE /api/categorias/<id>`: Elimina una categoría/subcategoría en SQLite y en Firestore.
+- `GET /api/categorias`: Retorna el árbol (`tree`) y lista plana (`flat`) de categorías raíz atómicas activas (`is_deleted = 0`) y sus subcategorías.
+- `POST /api/categorias`: Crea una categoría o subcategoría pasando por el normalizador atómico (`category_normalizer.normalize_category_pair`) para evitar rubros compuestos/duplicados, y sincroniza con Firestore.
+- `DELETE /api/categorias/<id>`: Elimina una categoría/subcategoría en SQLite y propaga un tombstone (`is_deleted = 1`) en Firestore + `categories_pruned_at` en `sync_metadata/global_state`.
 - `GET /api/categorias/consolidar/preview`: Vista previa (solo lectura) de categorías y subcategorías redundantes detectadas y proveedores a reasignar.
-- `POST /api/categorias/consolidar/aplicar`: Consolida rubros redundantes en SQLite (`proveedores`, `pagos_no_registrados`, `categorias_gastos`), elimina documentos obsoletos en Firestore y ejecuta `sync_cycle()`.
+- `POST /api/categorias/consolidar/aplicar`: Consolida rubros redundantes hacia la Taxonomía Atómica v2 (`v2_atomic_roots`) en SQLite (`proveedores`, `pagos_no_registrados`, `categorias_gastos`), escribe tombstones en Firestore y dispara `sync_cycle()`. Al arrancar, `app.py` y `app_cloud.py` ejecutan `ensure_taxonomy_migrated()` de forma idempotente.
 
 ### 🏢 Proveedores & Nombres de Fantasía (Alias) & Auto Categoría IA
 - `GET /api/suppliers`: Lista única de proveedores y metadatos (incluyendo ficha `arca_info` guardada en `detalles`).

@@ -412,7 +412,8 @@ def init_db(seed_samples=False):
         color TEXT DEFAULT '#3b82f6',
         uuid TEXT UNIQUE,
         updated_at TEXT,
-        sync_status INTEGER DEFAULT 0
+        sync_status INTEGER DEFAULT 0,
+        is_deleted INTEGER DEFAULT 0
     )
     ''')
     try:
@@ -420,7 +421,11 @@ def init_db(seed_samples=False):
     except Exception:
         pass
     try:
-        cursor.execute("SELECT COUNT(*) FROM categorias_gastos")
+        cursor.execute("ALTER TABLE categorias_gastos ADD COLUMN is_deleted INTEGER DEFAULT 0")
+    except Exception:
+        pass
+    try:
+        cursor.execute("SELECT COUNT(*) FROM categorias_gastos WHERE COALESCE(is_deleted, 0) = 0")
         if cursor.fetchone()[0] == 0:
             import datetime as dt_mod
             now_iso = dt_mod.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
@@ -428,19 +433,19 @@ def init_db(seed_samples=False):
                 ("Carnes", None, "fa-drumstick-bite", "#ef4444"),
                 ("Verdulería", None, "fa-carrot", "#10b981"),
                 ("Limpieza", None, "fa-pump-soap", "#06b6d4"),
-                ("Papelería & Descartables", None, "fa-box-open", "#8b5cf6"),
+                ("Descartables", None, "fa-box-open", "#8b5cf6"),
                 ("Bebidas", None, "fa-wine-bottle", "#ec4899"),
-                ("Lácteos & Quesos", None, "fa-cheese", "#f59e0b"),
-                ("Panadería & Harinas", None, "fa-bread-slice", "#d97706"),
-                ("Servicios & Mantenimiento", None, "fa-wrench", "#6366f1"),
-                ("Impuestos & Tasas", None, "fa-landmark", "#64748b"),
+                ("Lácteos", None, "fa-cheese", "#f59e0b"),
+                ("Panadería", None, "fa-bread-slice", "#d97706"),
+                ("Servicios", None, "fa-wrench", "#6366f1"),
+                ("Impuestos", None, "fa-landmark", "#64748b"),
                 ("General", None, "fa-tags", "#94a3b8")
             ]
             for cat_nom, p_id, icon, clr in default_cats:
                 det_uuid = get_deterministic_category_uuid(cat_nom, None)
                 cursor.execute('''
-                    INSERT OR IGNORE INTO categorias_gastos (nombre, padre_id, padre_nombre, icono, color, uuid, updated_at, sync_status)
-                    VALUES (?, ?, '', ?, ?, ?, ?, 0)
+                    INSERT OR IGNORE INTO categorias_gastos (nombre, padre_id, padre_nombre, icono, color, uuid, updated_at, sync_status, is_deleted)
+                    VALUES (?, ?, '', ?, ?, ?, ?, 0, 0)
                 ''', (cat_nom, p_id, icon, clr, det_uuid, now_iso))
     except Exception as e:
         print(f"[db_manager] Error inicializando categorias_gastos: {e}")
@@ -835,30 +840,30 @@ SUBCAT_PARENT_MAP = {
     'alcohol': 'Bebidas',
     'gaseosa': 'Bebidas',
     'azucar': 'Almacén',
-    'mantenimiento': 'Servicios & Mantenimiento',
-    'operativo': 'Servicios & Mantenimiento',
-    'lavadero': 'Servicios & Mantenimiento',
-    'seguros': 'Servicios & Mantenimiento',
-    'fumigacion': 'Servicios & Mantenimiento',
-    'leche': 'Lácteos & Quesos',
-    'quesos': 'Lácteos & Quesos',
-    'helado': 'Lácteos & Quesos',
+    'mantenimiento': 'Servicios',
+    'operativo': 'Servicios',
+    'lavadero': 'Servicios',
+    'seguros': 'Servicios',
+    'fumigacion': 'Servicios',
+    'leche': 'Lácteos',
+    'quesos': 'Lácteos',
+    'helado': 'Lácteos',
 }
 
 LEGACY_PADRE_ID_MAP = {
     1: 'Carnes',
     2: 'Verdulería',
     3: 'Limpieza',
-    4: 'Papelería & Descartables',
+    4: 'Descartables',
     5: 'Bebidas',
-    6: 'Lácteos & Quesos',
-    7: 'Panadería & Harinas',
-    8: 'Servicios & Mantenimiento',
-    9: 'Impuestos & Tasas',
+    6: 'Lácteos',
+    7: 'Panadería',
+    8: 'Servicios',
+    9: 'Impuestos',
     10: 'General',
-    30: 'Lácteos & Quesos',
+    30: 'Lácteos',
     32: 'Carnes',
-    36: 'Servicios & Mantenimiento',
+    36: 'Servicios',
     37: 'Bebidas',
     43: 'Almacén',
 }
@@ -879,7 +884,7 @@ def normalize_category_name(cursor, raw_cat):
         return 'General'
     try:
         cursor.execute(
-            "SELECT nombre FROM categorias_gastos WHERE padre_id IS NULL AND LOWER(TRIM(nombre)) = ? LIMIT 1",
+            "SELECT nombre FROM categorias_gastos WHERE padre_id IS NULL AND COALESCE(is_deleted, 0) = 0 AND LOWER(TRIM(nombre)) = ? LIMIT 1",
             (cleaned.lower(),)
         )
         row = cursor.fetchone()
@@ -902,8 +907,9 @@ def infer_parent_category(cursor, subcategoria):
         cursor.execute("""
             SELECT COALESCE(NULLIF(TRIM(s.padre_nombre), ''), p.nombre) as padre_resuelto
             FROM categorias_gastos s
-            LEFT JOIN categorias_gastos p ON s.padre_id = p.id
-            WHERE LOWER(TRIM(s.nombre)) = ?
+            LEFT JOIN categorias_gastos p ON s.padre_id = p.id AND COALESCE(p.is_deleted, 0) = 0
+            WHERE COALESCE(s.is_deleted, 0) = 0
+              AND LOWER(TRIM(s.nombre)) = ?
               AND (s.padre_id IS NOT NULL OR (s.padre_nombre IS NOT NULL AND TRIM(s.padre_nombre) != ''))
             ORDER BY CASE WHEN NULLIF(TRIM(s.padre_nombre), '') IS NOT NULL THEN 0 ELSE 1 END
             LIMIT 1
@@ -1191,11 +1197,11 @@ def get_all_unique_suppliers():
         conn.close()
 
 def get_categories_tree():
-    """Retorna las categorías principales con sus subcategorías anidadas sin duplicados."""
+    """Retorna las categorías principales activas con sus subcategorías anidadas sin duplicados."""
     conn = get_connection()
     cursor = conn.cursor()
     try:
-        cursor.execute("SELECT * FROM categorias_gastos ORDER BY nombre COLLATE NOCASE ASC")
+        cursor.execute("SELECT * FROM categorias_gastos WHERE COALESCE(is_deleted, 0) = 0 ORDER BY nombre COLLATE NOCASE ASC")
         all_rows = [dict(r) for r in cursor.fetchall()]
     finally:
         conn.close()
@@ -1264,11 +1270,11 @@ def get_categories_tree():
     return tree
 
 def get_categories_flat():
-    """Retorna lista plana de todas las categorías y subcategorías sin duplicados."""
+    """Retorna lista plana de todas las categorías y subcategorías activas sin duplicados."""
     conn = get_connection()
     cursor = conn.cursor()
     try:
-        cursor.execute("SELECT * FROM categorias_gastos ORDER BY nombre COLLATE NOCASE ASC")
+        cursor.execute("SELECT * FROM categorias_gastos WHERE COALESCE(is_deleted, 0) = 0 ORDER BY nombre COLLATE NOCASE ASC")
         rows = [dict(r) for r in cursor.fetchall()]
     finally:
         conn.close()
@@ -1283,7 +1289,7 @@ def get_categories_flat():
     return unique_rows
 
 def save_category(nombre, padre_id=None, icono='fa-tag', color='#3b82f6', padre_nombre=None):
-    """Crea una nueva categoría o subcategoría evitando duplicados y guardando padre_nombre portable."""
+    """Crea o reactiva una categoría o subcategoría evitando duplicados y guardando padre_nombre portable."""
     import datetime as dt_mod
     conn = get_connection()
     cursor = conn.cursor()
@@ -1293,12 +1299,15 @@ def save_category(nombre, padre_id=None, icono='fa-tag', color='#3b82f6', padre_
         p_nom_clean = str(padre_nombre or '').strip()
 
         if p_id is not None and not p_nom_clean:
-            cursor.execute("SELECT nombre FROM categorias_gastos WHERE id = ?", (p_id,))
+            cursor.execute("SELECT nombre FROM categorias_gastos WHERE id = ? AND COALESCE(is_deleted, 0) = 0", (p_id,))
             p_row = cursor.fetchone()
             if p_row:
                 p_nom_clean = (p_row['nombre'] or '').strip()
         elif p_id is None and p_nom_clean:
-            cursor.execute("SELECT id, nombre FROM categorias_gastos WHERE LOWER(TRIM(nombre)) = ? AND padre_id IS NULL LIMIT 1", (p_nom_clean.lower(),))
+            cursor.execute(
+                "SELECT id, nombre FROM categorias_gastos WHERE LOWER(TRIM(nombre)) = ? AND padre_id IS NULL AND COALESCE(is_deleted, 0) = 0 LIMIT 1",
+                (p_nom_clean.lower(),)
+            )
             p_row = cursor.fetchone()
             if p_row:
                 p_id = p_row['id']
@@ -1307,7 +1316,10 @@ def save_category(nombre, padre_id=None, icono='fa-tag', color='#3b82f6', padre_
         det_uuid = get_deterministic_category_uuid(nombre, p_nom_clean or None)
 
         if p_id is None:
-            cursor.execute("SELECT * FROM categorias_gastos WHERE LOWER(TRIM(nombre)) = ? AND padre_id IS NULL", (nombre.strip().lower(),))
+            cursor.execute(
+                "SELECT * FROM categorias_gastos WHERE (LOWER(TRIM(nombre)) = ? AND padre_id IS NULL) OR uuid = ?",
+                (nombre.strip().lower(), det_uuid)
+            )
         else:
             cursor.execute(
                 "SELECT * FROM categorias_gastos WHERE (LOWER(TRIM(nombre)) = ? AND (padre_id = ? OR LOWER(TRIM(COALESCE(padre_nombre,''))) = ?)) OR uuid = ?",
@@ -1318,14 +1330,14 @@ def save_category(nombre, padre_id=None, icono='fa-tag', color='#3b82f6', padre_
             # Chequeo adicional insensible a tildes para evitar duplicados (ej. Fumigación vs Fumigacion)
             target_norm = _strip_accents_lower(nombre)
             if p_id is None:
-                cursor.execute("SELECT * FROM categorias_gastos WHERE padre_id IS NULL")
+                cursor.execute("SELECT * FROM categorias_gastos WHERE padre_id IS NULL AND COALESCE(is_deleted, 0) = 0")
                 for cand_row in cursor.fetchall():
                     if _strip_accents_lower(cand_row['nombre']) == target_norm:
                         existing = cand_row
                         break
             else:
                 p_norm = _strip_accents_lower(p_nom_clean)
-                cursor.execute("SELECT * FROM categorias_gastos WHERE padre_id IS NOT NULL")
+                cursor.execute("SELECT * FROM categorias_gastos WHERE padre_id IS NOT NULL AND COALESCE(is_deleted, 0) = 0")
                 for cand_row in cursor.fetchall():
                     same_parent = (cand_row['padre_id'] == p_id) or (p_norm and _strip_accents_lower(cand_row['padre_nombre']) == p_norm)
                     if same_parent and _strip_accents_lower(cand_row['nombre']) == target_norm:
@@ -1333,20 +1345,25 @@ def save_category(nombre, padre_id=None, icono='fa-tag', color='#3b82f6', padre_
                         break
         if existing:
             res = dict(existing)
-            if p_id is not None and p_nom_clean and (res.get('padre_nombre') != p_nom_clean or res.get('padre_id') != p_id):
+            was_deleted = bool(res.get('is_deleted'))
+            parent_changed = bool(p_id is not None and p_nom_clean and (res.get('padre_nombre') != p_nom_clean or res.get('padre_id') != p_id))
+            name_changed = (res.get('nombre') or '').strip() != nombre.strip()
+            if was_deleted or parent_changed or name_changed or res.get('uuid') != det_uuid:
                 cursor.execute(
-                    "UPDATE categorias_gastos SET padre_id = ?, padre_nombre = ?, uuid = ?, updated_at = ?, sync_status = 0 WHERE id = ?",
-                    (p_id, p_nom_clean, det_uuid, now_iso, res['id'])
+                    "UPDATE categorias_gastos SET nombre = ?, padre_id = ?, padre_nombre = ?, uuid = ?, is_deleted = 0, updated_at = ?, sync_status = 0 WHERE id = ?",
+                    (nombre.strip(), p_id, p_nom_clean, det_uuid, now_iso, res['id'])
                 )
                 conn.commit()
+                res['nombre'] = nombre.strip()
                 res['padre_id'] = p_id
                 res['padre_nombre'] = p_nom_clean
                 res['uuid'] = det_uuid
+                res['is_deleted'] = 0
             return res
 
         cursor.execute('''
-            INSERT INTO categorias_gastos (nombre, padre_id, padre_nombre, icono, color, uuid, updated_at, sync_status)
-            VALUES (?, ?, ?, ?, ?, ?, ?, 0)
+            INSERT INTO categorias_gastos (nombre, padre_id, padre_nombre, icono, color, uuid, updated_at, sync_status, is_deleted)
+            VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0)
         ''', (nombre.strip(), p_id, p_nom_clean, icono.strip() or 'fa-tag', color.strip() or '#3b82f6', det_uuid, now_iso))
         new_id = cursor.lastrowid
         conn.commit()
@@ -1355,33 +1372,59 @@ def save_category(nombre, padre_id=None, icono='fa-tag', color='#3b82f6', padre_
         conn.close()
 
 def delete_category(category_id):
-    """Elimina una categoría y sus subcategorías."""
+    """Elimina una categoría y sus subcategorías propagando tombstones (is_deleted = 1) en Firestore."""
+    import datetime as dt_mod
     conn = get_connection()
     cursor = conn.cursor()
     
-    uuids_to_delete = []
+    deleted_rows = []
     try:
-        cursor.execute("SELECT uuid FROM categorias_gastos WHERE id = ? OR padre_id = ?", (category_id, category_id))
-        uuids_to_delete = [r['uuid'] for r in cursor.fetchall() if r['uuid']]
-    except Exception:
-        pass
+        cursor.execute("SELECT uuid, nombre, padre_nombre FROM categorias_gastos WHERE id = ? OR padre_id = ?", (category_id, category_id))
+        deleted_rows = [dict(r) for r in cursor.fetchall() if r['uuid']]
+        cursor.execute("DELETE FROM categorias_gastos WHERE padre_id = ?", (category_id,))
+        cursor.execute("DELETE FROM categorias_gastos WHERE id = ?", (category_id,))
+        conn.commit()
+    finally:
+        conn.close()
 
-    cursor.execute("DELETE FROM categorias_gastos WHERE padre_id = ?", (category_id,))
-    cursor.execute("DELETE FROM categorias_gastos WHERE id = ?", (category_id,))
-    conn.commit()
-    conn.close()
-
-    if uuids_to_delete:
+    if deleted_rows:
         try:
             import firebase_sync
+            if not firebase_sync._firestore_db:
+                firebase_sync.init_firebase()
             if firebase_sync._firestore_db:
-                for u in uuids_to_delete:
-                    try:
-                        firebase_sync._firestore_db.collection('categorias_gastos').document(u).delete()
-                    except Exception:
-                        pass
+                now_iso = dt_mod.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+                batch = firebase_sync._firestore_db.batch()
+                for dr in deleted_rows:
+                    u = dr['uuid']
+                    batch.set(
+                        firebase_sync._firestore_db.collection('categorias_gastos').document(u),
+                        {
+                            'uuid': u,
+                            'nombre': dr.get('nombre') or '',
+                            'padre_nombre': dr.get('padre_nombre') or '',
+                            'is_deleted': 1,
+                            'updated_at': now_iso,
+                            'sync_status': 1,
+                        },
+                        merge=True,
+                    )
+                batch.commit()
+                try:
+                    firebase_sync._firestore_db.collection('sync_metadata').document('global_state').set(
+                        {
+                            'last_change': now_iso,
+                            'categories_pruned_at': now_iso,
+                            'sender_id': firebase_sync.CLIENT_INSTANCE_ID,
+                        },
+                        merge=True,
+                    )
+                    set_config('last_pulled_global_state', now_iso)
+                    set_config('last_categories_pruned_at', now_iso)
+                except Exception:
+                    pass
         except Exception as e:
-            print(f"[db_manager] Error borrando categorías de Firestore: {e}")
+            print(f"[db_manager] Error propagando borrado de categorías en Firestore: {e}")
 
     return True
 
@@ -1510,31 +1553,34 @@ def cleanup_and_repair_categories_and_suppliers():
         now_iso = dt_mod.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
 
         ALIAS_MAP = {
-            'edenor': ('Servicios & Mantenimiento', 'Mantenimiento'),
-            'papelera bayres': ('Papelería & Descartables', ''),
-            'bolsas de vacio': ('Papelería & Descartables', ''),
-            'don antonio "pan miga"': ('Panadería & Harinas', ''),
-            'sueño verde': ('Verdulería', ''),
-            'ruta verde': ('Verdulería', ''),
-            'ruta verde (mercado central)': ('Verdulería', ''),
-            'mozzaré': ('Lácteos & Quesos', ''),
-            'mozzarí': ('Lácteos & Quesos', ''),
-            'mozzari': ('Lácteos & Quesos', ''),
-            'maricre': ('Lácteos & Quesos', ''),
+            'edenor': ('Servicios', 'Mantenimiento'),
+            'papelera bayres': ('Descartables', 'Envases & Descartables'),
+            'bolsas de vacio': ('Descartables', 'Bolsas & Packaging'),
+            'don antonio "pan miga"': ('Panadería', 'Panificados'),
+            'sueño verde': ('Verdulería', 'Frutas & Verduras'),
+            'ruta verde': ('Verdulería', 'Frutas & Verduras'),
+            'ruta verde (mercado central)': ('Verdulería', 'Frutas & Verduras'),
+            'mozzaré': ('Lácteos', 'Quesos'),
+            'mozzarí': ('Lácteos', 'Quesos'),
+            'mozzari': ('Lácteos', 'Quesos'),
+            'maricre': ('Lácteos', 'Quesos'),
             'alcohol "el burro"': ('Bebidas', 'Alcohol'),
-            'hielo san martín': ('Almacén', ''),
-            'helado "latto"': ('Lácteos & Quesos', 'Helado'),
-            'ceamse': ('Impuestos & Tasas', ''),
-            'librería "el estudio"': ('Papelería & Descartables', ''),
-            'iluminación castelar': ('Servicios & Mantenimiento', 'Mantenimiento'),
-            'pedidosya': ('Servicios & Mantenimiento', 'Operativo'),
-            'boragoshop iluminacion': ('Servicios & Mantenimiento', 'Mantenimiento'),
-            'fase electricidad': ('Servicios & Mantenimiento', 'Mantenimiento'),
+            'hielo san martín': ('Congelados', 'Hielo'),
+            'helado "latto"': ('Lácteos', 'Helado'),
+            'ceamse': ('Servicios', 'Gestión de Residuos'),
+            'librería "el estudio"': ('Librería', 'Librería & Papelería'),
+            'iluminación castelar': ('Construcción', 'Electricidad & Iluminación'),
+            'pedidosya': ('Logística', 'Delivery & Envíos'),
+            'boragoshop iluminacion': ('Construcción', 'Electricidad & Iluminación'),
+            'fase electricidad': ('Construcción', 'Electricidad & Iluminación'),
             'carnes franco': ('Carnes', 'Vacuno'),
         }
 
+        # Limpiar cualquier fila marcada como borrada localmente
+        cursor.execute("DELETE FROM categorias_gastos WHERE COALESCE(is_deleted, 0) = 1")
+
         # 1. Deduplicar categorías principales de forma segura
-        cursor.execute("SELECT id, nombre, color, icono, uuid FROM categorias_gastos WHERE padre_id IS NULL AND COALESCE(TRIM(padre_nombre), '') = '' ORDER BY id ASC")
+        cursor.execute("SELECT id, nombre, color, icono, uuid FROM categorias_gastos WHERE padre_id IS NULL AND COALESCE(TRIM(padre_nombre), '') = '' AND COALESCE(is_deleted, 0) = 0 ORDER BY id ASC")
         main_rows = cursor.fetchall()
         canonical_main = {}       # {nombre_lower: id_canonico}
         canonical_main_names = {} # {nombre_lower: nombre_original}

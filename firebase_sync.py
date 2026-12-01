@@ -196,8 +196,11 @@ def _setup_realtime_listener():
                     return
 
                 remote_last = str(data.get('last_change') or '')
+                remote_pruned = str(data.get('categories_pruned_at') or '')
                 last_pulled = db_manager.get_config('last_pulled_global_state', '')
-                if remote_last and last_pulled and remote_last <= last_pulled:
+                local_pruned = db_manager.get_config('last_categories_pruned_at', '')
+                cats_need_prune = bool(remote_pruned and remote_pruned > local_pruned)
+                if remote_last and last_pulled and remote_last <= last_pulled and not cats_need_prune:
                     return
 
                 print(f"[FirebaseSync] Novedad remota detectada en tiempo real ({remote_last}). Ejecutando Pull delta...", flush=True)
@@ -308,7 +311,7 @@ def push_local_changes(_already_locked=False):
                     _firestore_db.collection('sync_metadata').document('global_state').set({
                         'last_change': now_iso,
                         'sender_id': CLIENT_INSTANCE_ID
-                    })
+                    }, merge=True)
                     # 2. Registrar en la BD local que ya estamos al día con este cambio
                     cursor.execute('''
                         INSERT INTO configuraciones (clave, valor) VALUES (?, ?)
@@ -344,7 +347,7 @@ def delete_document(table, doc_uuid):
             _firestore_db.collection('sync_metadata').document('global_state').set({
                 'last_change': now_iso,
                 'sender_id': CLIENT_INSTANCE_ID
-            })
+            }, merge=True)
             db_manager.set_config('last_pulled_global_state', now_iso)
         except Exception:
             pass
@@ -636,18 +639,42 @@ def _merge_categoria_from_remote(cursor, remote_data, rec_uuid, valid_cols):
     """
     Integra un documento remoto de 'categorias_gastos' resolviendo siempre el padre_id LOCAL
     a partir de padre_nombre (portable), SUBCAT_PARENT_MAP o LEGACY_PADRE_ID_MAP.
+    Si el documento remoto trae is_deleted == 1 (tombstone), elimina la fila local correspondiente.
     """
     nom = str(remote_data.get('nombre') or '').strip()
+    raw_pid = remote_data.get('padre_id')
+    raw_pnom = str(remote_data.get('padre_nombre') or '').strip()
+    is_sub = (raw_pid is not None) or bool(raw_pnom)
+
+    # Propagación real de borrados: si Firestore indica is_deleted = 1, eliminar de SQLite local
+    if int(remote_data.get('is_deleted') or 0) == 1:
+        deleted_any = False
+        if rec_uuid:
+            cursor.execute("DELETE FROM categorias_gastos WHERE uuid = ?", (rec_uuid,))
+            if cursor.rowcount > 0:
+                deleted_any = True
+        if nom:
+            if not is_sub:
+                cursor.execute(
+                    "DELETE FROM categorias_gastos WHERE LOWER(TRIM(nombre)) = ? AND padre_id IS NULL AND COALESCE(TRIM(padre_nombre), '') = ''",
+                    (nom.lower(),)
+                )
+            elif raw_pnom:
+                cursor.execute(
+                    "DELETE FROM categorias_gastos WHERE LOWER(TRIM(nombre)) = ? AND LOWER(TRIM(COALESCE(padre_nombre, ''))) = ?",
+                    (nom.lower(), raw_pnom.lower())
+                )
+            if cursor.rowcount > 0:
+                deleted_any = True
+        return deleted_any
+
     if not nom:
         return False
 
     now_iso = datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
     rem_updated = str(remote_data.get('updated_at') or '').strip()
-    raw_pid = remote_data.get('padre_id')
-    raw_pnom = str(remote_data.get('padre_nombre') or '').strip()
     icono = str(remote_data.get('icono') or 'fa-tag').strip()
     color = str(remote_data.get('color') or '#3b82f6').strip()
-    is_sub = (raw_pid is not None) or bool(raw_pnom)
 
     if not is_sub:
         det_uuid = db_manager.get_deterministic_category_uuid(nom, None)
@@ -658,17 +685,17 @@ def _merge_categoria_from_remote(cursor, remote_data, rec_uuid, valid_cols):
         loc = cursor.fetchone()
         if loc:
             loc_updated = str(loc['updated_at'] or '')
-            if (rem_updated and rem_updated > loc_updated) or loc['uuid'] != det_uuid:
+            if (rem_updated and rem_updated > loc_updated) or loc['uuid'] != det_uuid or int(loc['is_deleted'] or 0) != 0:
                 cursor.execute(
-                    "UPDATE categorias_gastos SET icono = ?, color = ?, uuid = ?, updated_at = ?, sync_status = 1 WHERE id = ?",
-                    (icono or loc['icono'], color or loc['color'], det_uuid, max(rem_updated, loc_updated) or now_iso, loc['id'])
+                    "UPDATE categorias_gastos SET nombre = ?, icono = ?, color = ?, uuid = ?, is_deleted = 0, updated_at = ?, sync_status = 1 WHERE id = ?",
+                    (nom, icono or loc['icono'], color or loc['color'], det_uuid, max(rem_updated, loc_updated) or now_iso, loc['id'])
                 )
                 return True
             return False
         try:
             cursor.execute('''
-                INSERT INTO categorias_gastos (nombre, padre_id, padre_nombre, icono, color, uuid, updated_at, sync_status)
-                VALUES (?, NULL, '', ?, ?, ?, ?, 1)
+                INSERT INTO categorias_gastos (nombre, padre_id, padre_nombre, icono, color, uuid, updated_at, sync_status, is_deleted)
+                VALUES (?, NULL, '', ?, ?, ?, ?, 1, 0)
             ''', (nom, icono, color, det_uuid, rem_updated or now_iso))
             return True
         except Exception:
@@ -680,7 +707,7 @@ def _merge_categoria_from_remote(cursor, remote_data, rec_uuid, valid_cols):
 
     # 1. Por padre_nombre explícito
     if raw_pnom:
-        cursor.execute("SELECT id, nombre FROM categorias_gastos WHERE padre_id IS NULL AND LOWER(TRIM(nombre)) = ? LIMIT 1", (raw_pnom.lower(),))
+        cursor.execute("SELECT id, nombre FROM categorias_gastos WHERE padre_id IS NULL AND COALESCE(is_deleted, 0) = 0 AND LOWER(TRIM(nombre)) = ? LIMIT 1", (raw_pnom.lower(),))
         pr = cursor.fetchone()
         if pr:
             resolved_pid = pr['id']
@@ -691,7 +718,7 @@ def _merge_categoria_from_remote(cursor, remote_data, rec_uuid, valid_cols):
         nom_norm = db_manager._strip_accents_lower(nom)
         mapped_p = db_manager.SUBCAT_PARENT_MAP.get(nom_norm)
         if mapped_p:
-            cursor.execute("SELECT id, nombre FROM categorias_gastos WHERE padre_id IS NULL AND LOWER(TRIM(nombre)) = ? LIMIT 1", (mapped_p.lower(),))
+            cursor.execute("SELECT id, nombre FROM categorias_gastos WHERE padre_id IS NULL AND COALESCE(is_deleted, 0) = 0 AND LOWER(TRIM(nombre)) = ? LIMIT 1", (mapped_p.lower(),))
             pr = cursor.fetchone()
             if pr:
                 resolved_pid = pr['id']
@@ -700,7 +727,7 @@ def _merge_categoria_from_remote(cursor, remote_data, rec_uuid, valid_cols):
     # 3. Por mapa legacy de padre_id
     if resolved_pid is None and raw_pid in db_manager.LEGACY_PADRE_ID_MAP:
         mapped_p = db_manager.LEGACY_PADRE_ID_MAP[raw_pid]
-        cursor.execute("SELECT id, nombre FROM categorias_gastos WHERE padre_id IS NULL AND LOWER(TRIM(nombre)) = ? LIMIT 1", (mapped_p.lower(),))
+        cursor.execute("SELECT id, nombre FROM categorias_gastos WHERE padre_id IS NULL AND COALESCE(is_deleted, 0) = 0 AND LOWER(TRIM(nombre)) = ? LIMIT 1", (mapped_p.lower(),))
         pr = cursor.fetchone()
         if pr:
             resolved_pid = pr['id']
@@ -708,7 +735,7 @@ def _merge_categoria_from_remote(cursor, remote_data, rec_uuid, valid_cols):
 
     # 4. Último recurso: si raw_pid existe localmente como categoría principal
     if resolved_pid is None and raw_pid is not None:
-        cursor.execute("SELECT id, nombre FROM categorias_gastos WHERE id = ? AND padre_id IS NULL LIMIT 1", (raw_pid,))
+        cursor.execute("SELECT id, nombre FROM categorias_gastos WHERE id = ? AND padre_id IS NULL AND COALESCE(is_deleted, 0) = 0 LIMIT 1", (raw_pid,))
         pr = cursor.fetchone()
         if pr:
             resolved_pid = pr['id']
@@ -724,26 +751,25 @@ def _merge_categoria_from_remote(cursor, remote_data, rec_uuid, valid_cols):
         SELECT * FROM categorias_gastos
         WHERE uuid = ?
            OR (LOWER(TRIM(nombre)) = ? AND (padre_id = ? OR (padre_nombre != '' AND LOWER(TRIM(padre_nombre)) = ?)))
-           OR (LOWER(TRIM(nombre)) = ? AND padre_id IS NOT NULL)
         LIMIT 1
-    """, (det_uuid, nom.lower(), resolved_pid, resolved_pnom.lower(), nom.lower()))
+    """, (det_uuid, nom.lower(), resolved_pid, resolved_pnom.lower()))
     loc = cursor.fetchone()
     if loc:
         loc_d = dict(loc)
         loc_pid = loc_d.get('padre_id')
         loc_pnom = (loc_d.get('padre_nombre') or '').strip()
-        # No degradar un padre_id local válido si el remoto no pudo resolverse
         final_pid = resolved_pid if resolved_pnom else (loc_pid if loc_pid is not None else resolved_pid)
         final_pnom = resolved_pnom or loc_pnom
         final_uuid = db_manager.get_deterministic_category_uuid(nom, final_pnom) if final_pnom else loc_d.get('uuid')
         changed = (
             final_pid != loc_pid or
             final_pnom != loc_pnom or
-            final_uuid != loc_d.get('uuid')
+            final_uuid != loc_d.get('uuid') or
+            int(loc_d.get('is_deleted') or 0) != 0
         )
         if changed:
             cursor.execute(
-                "UPDATE categorias_gastos SET padre_id = ?, padre_nombre = ?, uuid = ?, updated_at = ?, sync_status = 1 WHERE id = ?",
+                "UPDATE categorias_gastos SET padre_id = ?, padre_nombre = ?, uuid = ?, is_deleted = 0, updated_at = ?, sync_status = 1 WHERE id = ?",
                 (final_pid, final_pnom, final_uuid, max(rem_updated, str(loc_d.get('updated_at') or '')) or now_iso, loc_d['id'])
             )
             return True
@@ -751,8 +777,8 @@ def _merge_categoria_from_remote(cursor, remote_data, rec_uuid, valid_cols):
 
     try:
         cursor.execute('''
-            INSERT INTO categorias_gastos (nombre, padre_id, padre_nombre, icono, color, uuid, updated_at, sync_status)
-            VALUES (?, ?, ?, ?, ?, ?, ?, 1)
+            INSERT INTO categorias_gastos (nombre, padre_id, padre_nombre, icono, color, uuid, updated_at, sync_status, is_deleted)
+            VALUES (?, ?, ?, ?, ?, ?, ?, 1, 0)
         ''', (nom, resolved_pid, resolved_pnom, icono, color, det_uuid, rem_updated or now_iso))
         return True
     except Exception:
@@ -806,8 +832,8 @@ def cleanup_firestore_duplicates(_already_locked=False):
         try:
             now_iso = datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
 
-            # Subir las categorías canónicas limpias y borrar duplicados en Firestore
-            cursor.execute("SELECT * FROM categorias_gastos")
+            # Subir las categorías canónicas activas y marcar/borrar duplicados en Firestore
+            cursor.execute("SELECT * FROM categorias_gastos WHERE COALESCE(is_deleted, 0) = 0")
             local_cats = [dict(r) for r in cursor.fetchall()]
             canonical_cat_uuids = set()
             batch = _firestore_db.batch()
@@ -819,24 +845,30 @@ def cleanup_firestore_duplicates(_already_locked=False):
                 canonical_cat_uuids.add(u)
                 doc_data = {k: v for k, v in lc.items() if k != 'id'}
                 doc_data['sync_status'] = 1
+                doc_data['is_deleted'] = 0
                 batch.set(_firestore_db.collection('categorias_gastos').document(u), doc_data, merge=True)
                 ops += 1
                 if ops >= 350:
                     batch.commit()
                     batch = _firestore_db.batch()
                     ops = 0
-            for doc_id, _ in cat_items:
+            for doc_id, c_data in cat_items:
                 if doc_id not in canonical_cat_uuids:
-                    batch.delete(_firestore_db.collection('categorias_gastos').document(doc_id))
-                    cats_deleted += 1
-                    ops += 1
-                    if ops >= 350:
-                        batch.commit()
-                        batch = _firestore_db.batch()
-                        ops = 0
+                    if int(c_data.get('is_deleted') or 0) != 1:
+                        batch.set(
+                            _firestore_db.collection('categorias_gastos').document(doc_id),
+                            {'uuid': doc_id, 'is_deleted': 1, 'updated_at': now_iso, 'sync_status': 1},
+                            merge=True,
+                        )
+                        cats_deleted += 1
+                        ops += 1
+                        if ops >= 350:
+                            batch.commit()
+                            batch = _firestore_db.batch()
+                            ops = 0
             if ops > 0:
                 batch.commit()
-            cursor.execute("UPDATE categorias_gastos SET sync_status = 1")
+            cursor.execute("UPDATE categorias_gastos SET sync_status = 1 WHERE COALESCE(is_deleted, 0) = 0")
             conn.commit()
 
             # 2. Consolidar proveedores en Firestore (fusionar los duplicados con UUID viejo en el UUID determinista)
@@ -928,10 +960,13 @@ def cleanup_firestore_duplicates(_already_locked=False):
 
             cursor.execute("UPDATE proveedores SET sync_status = 1")
             if provs_deleted > 0 or cats_deleted > 0 or recovered_cats > 0:
-                _firestore_db.collection('sync_metadata').document('global_state').set({
+                meta_payload = {
                     'last_change': now_iso,
                     'sender_id': CLIENT_INSTANCE_ID
-                })
+                }
+                if cats_deleted > 0:
+                    meta_payload['categories_pruned_at'] = now_iso
+                _firestore_db.collection('sync_metadata').document('global_state').set(meta_payload, merge=True)
                 cursor.execute('''
                     INSERT INTO configuraciones (clave, valor) VALUES (?, ?)
                     ON CONFLICT(clave) DO UPDATE SET valor = excluded.valor
@@ -949,6 +984,59 @@ def cleanup_firestore_duplicates(_already_locked=False):
     finally:
         if not _already_locked:
             _sync_lock.release()
+
+
+def _prune_obsolete_local_categories(cursor, active_remote_items):
+    """
+    Elimina de SQLite local cualquier categoría ya sincronizada (sync_status = 1) que ya no exista
+    como documento activo (is_deleted != 1) en Firestore. Nunca toca filas pendientes locales (sync_status = 0).
+    """
+    if not active_remote_items:
+        return 0
+    active_uuids = set()
+    active_main_names = set()
+    active_sub_pairs = set()
+    for doc_id, r_data in active_remote_items:
+        if int(r_data.get('is_deleted') or 0) == 1:
+            continue
+        if doc_id:
+            active_uuids.add(doc_id)
+        nom = str(r_data.get('nombre') or '').strip()
+        pnom = str(r_data.get('padre_nombre') or '').strip()
+        is_sub = (r_data.get('padre_id') is not None) or bool(pnom)
+        if nom:
+            det_u = db_manager.get_deterministic_category_uuid(nom, pnom if is_sub else None)
+            active_uuids.add(det_u)
+            if not is_sub:
+                active_main_names.add(nom.lower())
+            elif pnom:
+                active_sub_pairs.add((pnom.lower(), nom.lower()))
+
+    if not active_uuids:
+        return 0
+
+    pruned = 0
+    cursor.execute("SELECT id, nombre, padre_id, padre_nombre, uuid, sync_status, is_deleted FROM categorias_gastos")
+    for loc in cursor.fetchall():
+        if int(loc['is_deleted'] or 0) == 1:
+            cursor.execute("DELETE FROM categorias_gastos WHERE id = ?", (loc['id'],))
+            pruned += 1
+            continue
+        if loc['sync_status'] == 0:
+            continue
+        u = loc['uuid'] or ''
+        nom_l = (loc['nombre'] or '').strip().lower()
+        pnom_l = (loc['padre_nombre'] or '').strip().lower()
+        is_sub = (loc['padre_id'] is not None) or bool(pnom_l)
+        in_remote = (
+            (u in active_uuids)
+            or (not is_sub and nom_l in active_main_names)
+            or (is_sub and pnom_l and (pnom_l, nom_l) in active_sub_pairs)
+        )
+        if not in_remote:
+            cursor.execute("DELETE FROM categorias_gastos WHERE id = ?", (loc['id'],))
+            pruned += 1
+    return pruned
 
 
 def reconcile_with_firestore(table=None, _already_locked=False):
@@ -993,13 +1081,20 @@ def reconcile_with_firestore(table=None, _already_locked=False):
 
                     if tbl == 'categorias_gastos':
                         items = [(doc.id, doc.to_dict() or {}) for doc in docs]
-                        items.sort(key=lambda x: (
+                        active_items = [it for it in items if int(it[1].get('is_deleted') or 0) != 1]
+                        deleted_items = [it for it in items if int(it[1].get('is_deleted') or 0) == 1]
+                        active_items.sort(key=lambda x: (
                             0 if (x[1].get('padre_id') is None and not x[1].get('padre_nombre')) else 1,
                             str(x[1].get('updated_at') or '')
                         ))
-                        for doc_id, r_data in items:
+                        for doc_id, r_data in active_items:
                             if _merge_categoria_from_remote(cursor, r_data, doc_id, valid_cols):
                                 total_reconciled += 1
+                        for doc_id, r_data in deleted_items:
+                            if _merge_categoria_from_remote(cursor, r_data, doc_id, valid_cols):
+                                total_reconciled += 1
+                        # Podar de SQLite cualquier categoría sincronizada ausente en Firestore activo
+                        total_reconciled += _prune_obsolete_local_categories(cursor, active_items)
                         conn.commit()
                         continue
 
@@ -1079,12 +1174,14 @@ def pull_remote_changes(force_full=False, known_remote_change=None, _already_loc
                 force_full = True
 
         remote_last_change = known_remote_change
+        remote_cats_pruned_at = ''
         if not force_full and not bypass_global_check and not remote_last_change:
             try:
                 g_doc = _firestore_db.collection('sync_metadata').document('global_state').get()
                 if g_doc.exists:
                     g_dict = g_doc.to_dict() or {}
                     remote_last_change = str(g_dict.get('last_change') or '')
+                    remote_cats_pruned_at = str(g_dict.get('categories_pruned_at') or '')
                     remote_sender = str(g_dict.get('sender_id') or '')
 
                     # Si el último cambio lo emitió esta misma instancia, no hay nada nuevo que traer
@@ -1092,17 +1189,21 @@ def pull_remote_changes(force_full=False, known_remote_change=None, _already_loc
                         return 0
 
                     last_pulled = db_manager.get_config('last_pulled_global_state', '')
-                    if remote_last_change and last_pulled and remote_last_change <= last_pulled:
+                    local_cats_pruned = db_manager.get_config('last_categories_pruned_at', '')
+                    cats_need_prune = bool(remote_cats_pruned_at and remote_cats_pruned_at > local_cats_pruned)
+                    if remote_last_change and last_pulled and remote_last_change <= last_pulled and not cats_need_prune:
                         # Nada cambió en Firestore desde nuestra última descarga. Consumo: 1 lectura sola.
                         return 0
             except Exception as e:
                 print(f"[FirebaseSync] Aviso comprobando global_state: {e}", flush=True)
-        elif bypass_global_check and not remote_last_change:
+        else:
             try:
                 g_doc = _firestore_db.collection('sync_metadata').document('global_state').get()
                 if g_doc.exists:
                     g_dict = g_doc.to_dict() or {}
-                    remote_last_change = str(g_dict.get('last_change') or '')
+                    if not remote_last_change:
+                        remote_last_change = str(g_dict.get('last_change') or '')
+                    remote_cats_pruned_at = str(g_dict.get('categories_pruned_at') or '')
             except Exception:
                 pass
 
@@ -1113,6 +1214,10 @@ def pull_remote_changes(force_full=False, known_remote_change=None, _already_loc
         current_pull_time = datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
 
         force_tables_set = set(force_tables or [])
+        local_cats_pruned = db_manager.get_config('last_categories_pruned_at', '')
+        should_prune_cats = bool(force_full or (remote_cats_pruned_at and remote_cats_pruned_at > local_cats_pruned))
+        if should_prune_cats:
+            force_tables_set.add('categorias_gastos')
 
         for table in SYNC_TABLES:
             try:
@@ -1158,11 +1263,13 @@ def pull_remote_changes(force_full=False, known_remote_change=None, _already_loc
 
                 if table == 'categorias_gastos':
                     doc_items = [(doc.id or (doc.to_dict() or {}).get('uuid'), doc.to_dict() or {}) for doc in docs]
-                    doc_items.sort(key=lambda x: (
+                    active_doc_items = [it for it in doc_items if int(it[1].get('is_deleted') or 0) != 1]
+                    deleted_doc_items = [it for it in doc_items if int(it[1].get('is_deleted') or 0) == 1]
+                    active_doc_items.sort(key=lambda x: (
                         0 if (x[1].get('padre_id') is None and not x[1].get('padre_nombre')) else 1,
                         str(x[1].get('updated_at') or '')
                     ))
-                    for rec_uuid, data in doc_items:
+                    for rec_uuid, data in active_doc_items:
                         if not rec_uuid:
                             continue
                         remote_updated = str(data.get('updated_at', ''))
@@ -1170,6 +1277,21 @@ def pull_remote_changes(force_full=False, known_remote_change=None, _already_loc
                             max_remote_seen = remote_updated
                         if _merge_categoria_from_remote(cursor, data, rec_uuid, valid_cols):
                             total_pulled += 1
+                    for rec_uuid, data in deleted_doc_items:
+                        if not rec_uuid:
+                            continue
+                        remote_updated = str(data.get('updated_at', ''))
+                        if remote_updated and remote_updated > max_remote_seen:
+                            max_remote_seen = remote_updated
+                        if _merge_categoria_from_remote(cursor, data, rec_uuid, valid_cols):
+                            total_pulled += 1
+                    if should_prune_cats and not last_ts:
+                        total_pulled += _prune_obsolete_local_categories(cursor, active_doc_items)
+                        if remote_cats_pruned_at:
+                            cursor.execute('''
+                                INSERT INTO configuraciones (clave, valor) VALUES ('last_categories_pruned_at', ?)
+                                ON CONFLICT(clave) DO UPDATE SET valor = excluded.valor
+                            ''', (remote_cats_pruned_at,))
                 elif table == 'proveedores':
                     doc_items = [(doc.id or (doc.to_dict() or {}).get('uuid'), doc.to_dict() or {}) for doc in docs]
                     doc_items.sort(key=lambda x: (

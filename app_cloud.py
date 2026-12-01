@@ -29,6 +29,12 @@ try:
 except Exception as e:
     print(f"[CloudApp] Error al inicializar base de datos: {e}")
 
+# Auto-migración idempotente de taxonomía atómica (limpia categorías zombis en volumen persistente antes del sync)
+try:
+    category_normalizer.ensure_taxonomy_migrated(sync_firebase=False)
+except Exception as e:
+    print(f"[CloudApp] Error en auto-migración de taxonomía: {e}")
+
 # Iniciar motor de sincronización con la nube (Intervalo: 15 segundos)
 try:
     firebase_sync.start_sync_engine(interval=15)
@@ -1237,9 +1243,35 @@ def api_categorias():
         if not nombre:
             return jsonify({"success": False, "message": "El nombre de la categoría es obligatorio"}), 400
 
-        res = db_manager.save_category(nombre, padre_id, icono, color)
+        existing_tree = db_manager.get_categories_tree()
+        has_parent = bool(padre_id and str(padre_id).isdigit() and int(padre_id) > 0)
+        msg = f"Categoría '{nombre}' creada exitosamente"
+
+        if not has_parent:
+            norm = category_normalizer.normalize_category_pair(nombre, "", existing_tree=existing_tree)
+            canon_cat = norm["categoria"]
+            derived_sub = norm["subcategoria"]
+            if derived_sub:
+                p_icon, p_color = category_normalizer.CANONICAL_ROOT_ICONS_COLORS.get(canon_cat, (icono, color))
+                parent_res = db_manager.save_category(canon_cat, None, p_icon, p_color)
+                res = db_manager.save_category(derived_sub, parent_res["id"], "fa-tag", "#64748b", padre_nombre=parent_res["nombre"])
+                msg = f"Normalizado como subcategoría '{derived_sub}' dentro de '{canon_cat}' (evita categorías duplicadas)."
+            else:
+                res = db_manager.save_category(canon_cat, None, icono, color)
+                if canon_cat.lower() != nombre.lower():
+                    msg = f"Categoría normalizada a raíz canónica '{canon_cat}'."
+        else:
+            parent_obj = next((c for c in existing_tree if c.get("id") == int(padre_id)), None)
+            if parent_obj:
+                norm = category_normalizer.normalize_category_pair(parent_obj["nombre"], nombre, existing_tree=existing_tree)
+                clean_sub = norm["subcategoria"] or nombre
+                res = db_manager.save_category(clean_sub, int(padre_id), icono, color, padre_nombre=parent_obj["nombre"])
+                msg = f"Subcategoría '{clean_sub}' creada exitosamente en '{parent_obj['nombre']}'"
+            else:
+                res = db_manager.save_category(nombre, padre_id, icono, color)
+
         firebase_sync.sync_cycle()
-        return jsonify({"success": True, "categoria": res, "message": f"Categoría '{nombre}' creada exitosamente"})
+        return jsonify({"success": True, "categoria": res, "message": msg})
     else:
         tree = db_manager.get_categories_tree()
         flat = db_manager.get_categories_flat()
@@ -1275,6 +1307,11 @@ def api_update_proveedor_categoria(prov_id):
     sucursal = data.get('sucursal') if 'sucursal' in data else None
     allow_reset_suc = bool(data.get('allow_reset_sucursal', False))
 
+    if categoria is not None and not db_manager.is_generic_category(categoria):
+        norm = category_normalizer.normalize_category_pair(categoria, subcategoria, existing_tree=db_manager.get_categories_tree())
+        categoria = norm["categoria"]
+        subcategoria = norm["subcategoria"]
+
     updated = db_manager.update_supplier_meta(
         prov_id,
         categoria=categoria,
@@ -1309,11 +1346,19 @@ def api_proveedores_alias():
         if not target_ref:
             return jsonify({"success": False, "message": "El identificador o nombre del proveedor es obligatorio"}), 400
 
+        clean_cat = str(categoria).strip() if categoria is not None else None
+        clean_sub = str(subcategoria).strip() if subcategoria is not None else None
+        if clean_cat is not None and not db_manager.is_generic_category(clean_cat):
+            norm = category_normalizer.normalize_category_pair(clean_cat, clean_sub or '', existing_tree=db_manager.get_categories_tree())
+            clean_cat = norm["categoria"]
+            if clean_sub is not None or norm["subcategoria"]:
+                clean_sub = norm["subcategoria"]
+
         updated = db_manager.update_supplier_meta(
             target_ref,
             alias=str(alias).strip() if alias is not None else None,
-            categoria=str(categoria).strip() if categoria is not None else None,
-            subcategoria=str(subcategoria).strip() if subcategoria is not None else None,
+            categoria=clean_cat,
+            subcategoria=clean_sub,
             allow_reset_categoria=allow_reset,
             sucursal=str(sucursal).strip() if sucursal is not None else None,
             allow_reset_sucursal=allow_reset_suc
@@ -1322,8 +1367,8 @@ def api_proveedores_alias():
             updated = db_manager.update_supplier_meta(
                 nombre,
                 alias=str(alias).strip() if alias is not None else None,
-                categoria=str(categoria).strip() if categoria is not None else None,
-                subcategoria=str(subcategoria).strip() if subcategoria is not None else None,
+                categoria=clean_cat,
+                subcategoria=clean_sub,
                 allow_reset_categoria=allow_reset,
                 sucursal=str(sucursal).strip() if sucursal is not None else None,
                 allow_reset_sucursal=allow_reset_suc
