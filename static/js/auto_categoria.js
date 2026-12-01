@@ -511,7 +511,7 @@
             document.head.appendChild(style);
         }
 
-        if (!document.getElementById('modal-auto-categoria')) {
+        if (document.body && !document.getElementById('modal-auto-categoria')) {
             const overlay = document.createElement('div');
             overlay.id = 'modal-auto-categoria';
             overlay.className = 'ac-overlay';
@@ -541,12 +541,15 @@
                 <datalist id="ac-subcat-datalist"></datalist>
             `;
             document.body.appendChild(overlay);
-            document.getElementById('ac-btn-close').addEventListener('click', () => {
-                if (state.batchRunning) {
-                    state.batchAborted = true;
-                }
-                closeModal();
-            });
+            const btnClose = document.getElementById('ac-btn-close');
+            if (btnClose) {
+                btnClose.addEventListener('click', () => {
+                    if (state.batchRunning) {
+                        state.batchAborted = true;
+                    }
+                    closeModal();
+                });
+            }
         }
     }
 
@@ -1511,6 +1514,14 @@
 
     function init(hooks) {
         state.hooks = Object.assign({}, state.hooks, hooks || {});
+        injectStylesAndDom();
+    }
+
+    // Inyectar estilos compartidos inmediatamente al cargar el script para que los botones
+    // (.btn-auto-cat-global, .btn-auto-cat-row, .ac-clae-chip) nunca se muestren sin estilo.
+    if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', injectStylesAndDom, { once: true });
+    } else {
         injectStylesAndDom();
     }
 

@@ -11,7 +11,7 @@
         href="https://fonts.googleapis.com/css2?family=Albert+Sans:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;600&display=swap"
         rel="stylesheet">
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/css/all.min.css">
-    <link rel="stylesheet" href="/static/css/style.css">
+    <link rel="stylesheet" href="/static/css/style.css?v=20261201">
     <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
     <style>
         :root {
@@ -2837,7 +2837,7 @@
 
                         <div style="width: 265px; max-width: 100%;">
                             <input type="text" id="input-search-alias" class="form-control"
-                                placeholder="🔍 Buscar razón social, alias, CUIT..." oninput="applyCurrentAliasFilter()"
+                                placeholder="🔍 Buscar razón social, alias, CUIT..." oninput="debounceAliasSearch()"
                                 style="width: 100%; padding: 0.48rem 0.75rem; border-radius: 8px; border: 1px solid #cbd5e1; font-weight: 600; font-size: 0.85rem; color: #0f172a;">
                         </div>
 
@@ -2856,7 +2856,7 @@
                     </div>
                 </div>
 
-                <div style="max-height: 540px; overflow-y: auto; border: 1px solid #e2e8f0; border-radius: 8px;">
+                <div id="alias-table-scroll-wrap" style="max-height: 540px; overflow-y: auto; border: 1px solid #e2e8f0; border-radius: 8px;">
                     <table class="data-table" style="width: 100%; border-collapse: collapse;">
                         <thead style="position: sticky; top: 0; background: #f8fafc; z-index: 5;">
                             <tr>
@@ -2877,6 +2877,9 @@
                             </tr>
                         </tbody>
                     </table>
+                </div>
+                <div id="alias-pagination-bar"
+                    style="display: none; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; margin-top: 0.75rem; padding: 0.55rem 0.85rem; background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px; font-size: 0.82rem; color: #334155;">
                 </div>
             </div>
         </section>
@@ -3970,8 +3973,8 @@
     </div>
 
     <!-- Scripts -->
-    <script src="/static/js/auto_categoria.js"></script>
-    <script src="/static/js/stakeholders.js"></script>
+    <script src="/static/js/auto_categoria.js?v=20261201"></script>
+    <script src="/static/js/stakeholders.js?v=20261201"></script>
 </body>
 
 </html>

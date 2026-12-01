@@ -5168,6 +5168,76 @@ const dirtyAliasIds = new Set();
                     applyCurrentAliasFilter();
                 }
 
+                const ALIAS_PAGE_SIZE = 50;
+                let aliasRenderedCount = 0;
+                let aliasCurrentRenderList = [];
+                let aliasTableNeedsRender = true;
+                let aliasLastDataSignature = '';
+                let aliasLastFetchedAt = 0;
+                let aliasSearchDebounceTimer = null;
+                let aliasScrollListenerBound = false;
+                let _aliasCatOptionsCache = { sig: '', baseHtml: '', catNamesLower: new Set(), subcatsMap: new Map() };
+
+                function isAliasTabVisible() {
+                    const tabEl = document.getElementById('tab-alias');
+                    return Boolean(tabEl && tabEl.style.display !== 'none');
+                }
+
+                function getAliasCategoryCache() {
+                    const tree = categoriesTree || [];
+                    const sig = tree.map(c => `${c.nombre || ''}:${(c.subcategorias || []).map(s => s.nombre || '').join(',')}`).join('|');
+                    if (_aliasCatOptionsCache.sig === sig && _aliasCatOptionsCache.baseHtml) {
+                        return _aliasCatOptionsCache;
+                    }
+                    let baseHtml = '';
+                    const catNamesLower = new Set();
+                    const subcatsMap = new Map();
+                    tree.forEach(c => {
+                        const cNom = (c.nombre || '').trim();
+                        const catLower = cNom.toLowerCase();
+                        if (catLower && !catNamesLower.has(catLower)) {
+                            catNamesLower.add(catLower);
+                            const escNom = escapeHtml(cNom);
+                            baseHtml += `<option value="${escNom}">${escNom}</option>`;
+                            const seenSub = new Set();
+                            const subArr = [];
+                            (c.subcategorias || []).forEach(s => {
+                                const sNom = (s.nombre || '').trim();
+                                const sLow = sNom.toLowerCase();
+                                if (sLow && !seenSub.has(sLow)) {
+                                    seenSub.add(sLow);
+                                    subArr.push(sNom);
+                                }
+                            });
+                            subcatsMap.set(catLower, subArr);
+                        }
+                    });
+                    if (!catNamesLower.has('general')) {
+                        catNamesLower.add('general');
+                        baseHtml += `<option value="General">General</option>`;
+                    }
+                    _aliasCatOptionsCache = { sig, baseHtml, catNamesLower, subcatsMap };
+                    return _aliasCatOptionsCache;
+                }
+
+                function computeAliasDataSignature(list) {
+                    const arr = list || [];
+                    const catSig = (categoriesTree || []).length + ':' + (categoriesTree || []).map(c => (c.nombre || '') + (c.subcategorias || []).length).join(',');
+                    let body = '';
+                    for (let i = 0; i < arr.length; i++) {
+                        const p = arr[i];
+                        body += `${p.id}|${p.categoria || ''}|${p.subcategoria || ''}|${p.alias || ''}|${p.sucursal || ''}|${p.arca_info ? (p.arca_info.codigo_actividad_principal || '1') : '0'};`;
+                    }
+                    return `${arr.length}#${catSig}#${body}`;
+                }
+
+                function debounceAliasSearch() {
+                    clearTimeout(aliasSearchDebounceTimer);
+                    aliasSearchDebounceTimer = setTimeout(() => {
+                        applyCurrentAliasFilter();
+                    }, 180);
+                }
+
                 function applyCurrentAliasFilter() {
                     const searchEl = document.getElementById('input-search-alias');
                     const term = searchEl ? searchEl.value : '';
@@ -5191,19 +5261,38 @@ const dirtyAliasIds = new Set();
                         const res = await fetch('/api/proveedores/alias');
                         const data = await res.json();
                         allProveedoresList = data.proveedores || [];
+                        aliasLastFetchedAt = Date.now();
                         allProveedoresList.forEach(p => {
                             if (p.alias) aliasMap[p.nombre] = p.alias;
                         });
                         populateAliasFilterCategories();
+
+                        const newSig = computeAliasDataSignature(allProveedoresList);
 
                         // Evitar pisar ediciones sin guardar o controles con foco activo en la tabla de proveedores
                         const activeEl = document.activeElement;
                         const tbody = document.getElementById('tbl-alias-body');
                         const isEditingTable = tbody && activeEl && tbody.contains(activeEl);
                         if (!forceRender && (dirtyAliasIds.size > 0 || supplierSaveQueues.size > 0 || isEditingTable)) {
+                            if (newSig !== aliasLastDataSignature) aliasTableNeedsRender = true;
                             return;
                         }
 
+                        // Diferir el renderizado DOM mientras la pestaña Proveedores & Alias esté oculta
+                        if (!forceRender && !isAliasTabVisible()) {
+                            aliasTableNeedsRender = true;
+                            const badge = document.getElementById('alias-count-badge');
+                            if (badge) badge.textContent = `${allProveedoresList.length} proveedores`;
+                            return;
+                        }
+
+                        // Si la pestaña está visible y los datos no cambiaron, evitar destruir/recrear DOM
+                        if (!forceRender && !aliasTableNeedsRender && newSig === aliasLastDataSignature) {
+                            return;
+                        }
+
+                        aliasLastDataSignature = newSig;
+                        aliasTableNeedsRender = false;
                         applyCurrentAliasFilter();
                     } catch (e) {
                         console.error("Error cargando alias de proveedores:", e);
@@ -5273,83 +5362,71 @@ const dirtyAliasIds = new Set();
 
                 function buildSubcategoryOptionsHtml(catName, selectedSubcat = '') {
                     let subcatOptions = `<option value="">-- Ninguna --</option>`;
-                    const seenSubcatNames = new Set();
                     const catClean = String(catName || '').trim().toLowerCase();
                     const selClean = String(selectedSubcat || '').trim();
+                    const selLower = selClean.toLowerCase();
 
-                    const matchedCat = (categoriesTree || []).find(c => (c.nombre || '').toLowerCase().trim() === catClean);
-                    if (matchedCat && matchedCat.subcategorias) {
-                        matchedCat.subcategorias.forEach(s => {
-                            const sNom = (s.nombre || '').trim();
-                            const subLower = sNom.toLowerCase();
-                            if (subLower && !seenSubcatNames.has(subLower)) {
-                                seenSubcatNames.add(subLower);
-                                const isSelSub = (subLower === selClean.toLowerCase()) ? 'selected' : '';
-                                subcatOptions += `<option value="${escapeHtml(sNom)}" ${isSelSub}>${escapeHtml(sNom)}</option>`;
-                            }
-                        });
+                    const cache = getAliasCategoryCache();
+                    const subArr = cache.subcatsMap.get(catClean) || [];
+                    let foundSelected = false;
+                    for (let i = 0; i < subArr.length; i++) {
+                        const sNom = subArr[i];
+                        const isSel = (sNom.toLowerCase() === selLower);
+                        if (isSel) foundSelected = true;
+                        const escSub = escapeHtml(sNom);
+                        subcatOptions += `<option value="${escSub}"${isSel ? ' selected' : ''}>${escSub}</option>`;
                     }
-                    if (selClean && !seenSubcatNames.has(selClean.toLowerCase())) {
-                        subcatOptions += `<option value="${escapeHtml(selClean)}" selected>${escapeHtml(selClean)}</option>`;
+                    if (selClean && !foundSelected) {
+                        const escSel = escapeHtml(selClean);
+                        subcatOptions += `<option value="${escSel}" selected>${escSel}</option>`;
                     }
                     return subcatOptions;
                 }
 
-                function renderAliasTable(list) {
-                    const tbody = document.getElementById('tbl-alias-body');
-                    if (!tbody) return;
+                function buildAliasRowHtml(p, idx, catCache) {
+                    const pId = Number(p.id || idx);
+                    const inputId = `alias-input-${pId}`;
+                    const btnId = `alias-btn-${pId}`;
+                    const sucSelectId = `suc-select-${pId}`;
+                    const catSelectId = `cat-select-${pId}`;
+                    const subcatSelectId = `subcat-select-${pId}`;
+                    const safeNombre = escapeHtml(p.nombre || '');
+                    const currentAlias = escapeHtml(p.alias || '');
+                    const currentSuc = (p.sucursal && String(p.sucursal).trim()) ? String(p.sucursal).trim() : '';
+                    const currentCat = (p.categoria && String(p.categoria).trim()) ? String(p.categoria).trim() : 'General';
+                    const currentSubcat = (p.subcategoria && String(p.subcategoria).trim()) ? String(p.subcategoria).trim() : '';
+                    const currentCatLower = currentCat.toLowerCase();
 
-                    if (!list || list.length === 0) {
-                        tbody.innerHTML = `<tr><td colspan="7" style="text-align:center; color: #64748b; padding: 2rem;">No se encontraron proveedores coincidentes con los filtros aplicados.</td></tr>`;
-                        return;
+                    const sucStyle = getSucursalSelectStyle(currentSuc);
+
+                    let catOptions = catCache.baseHtml;
+                    if (catCache.catNamesLower.has(currentCatLower)) {
+                        // Encontrar el valor exacto en baseHtml respetando capitalización canónica
+                        const escCat = escapeHtml(currentCat);
+                        const exactNeedle = `value="${escCat}"`;
+                        if (catOptions.includes(exactNeedle)) {
+                            catOptions = catOptions.replace(exactNeedle, `${exactNeedle} selected`);
+                        } else {
+                            // Coincidencia insensible a mayúsculas
+                            const matchedObj = (categoriesTree || []).find(c => (c.nombre || '').trim().toLowerCase() === currentCatLower);
+                            const realVal = matchedObj ? escapeHtml((matchedObj.nombre || '').trim()) : 'General';
+                            catOptions = catOptions.replace(`value="${realVal}"`, `value="${realVal}" selected`);
+                        }
+                    } else {
+                        const escCat = escapeHtml(currentCat);
+                        catOptions += `<option value="${escCat}" selected>${escCat}</option>`;
                     }
 
-                    tbody.innerHTML = list.map((p, idx) => {
-                        const pId = Number(p.id || idx);
-                        const inputId = `alias-input-${pId}`;
-                        const btnId = `alias-btn-${pId}`;
-                        const sucSelectId = `suc-select-${pId}`;
-                        const catSelectId = `cat-select-${pId}`;
-                        const subcatSelectId = `subcat-select-${pId}`;
-                        const safeNombre = escapeHtml(p.nombre || '');
-                        const currentAlias = escapeHtml(p.alias || '');
-                        const currentSuc = (p.sucursal && String(p.sucursal).trim()) ? String(p.sucursal).trim() : '';
-                        const currentCat = (p.categoria && String(p.categoria).trim()) ? String(p.categoria).trim() : 'General';
-                        const currentSubcat = (p.subcategoria && String(p.subcategoria).trim()) ? String(p.subcategoria).trim() : '';
+                    const subcatOptions = buildSubcategoryOptionsHtml(currentCat, currentSubcat);
+                    const isCategorized = currentCatLower !== 'general';
+                    const catSelectBorder = isCategorized ? '#93c5fd' : '#cbd5e1';
+                    const catSelectBg = isCategorized ? '#f8fbff' : '#ffffff';
+                    const arcaInfo = p.arca_info || null;
+                    const arcaChip = arcaInfo
+                        ? `<div><button type="button" class="ac-clae-chip" onclick="openAutoCategoriaInfo(${pId})" title="${escapeHtml(arcaInfo.rubro_principal_arca || arcaInfo.rubro_comercial || 'Ver ficha ARCA/AFIP guardada')}"><i class="fa-solid fa-landmark"></i> ${arcaInfo.codigo_actividad_principal ? 'CLAE ' + escapeHtml(arcaInfo.codigo_actividad_principal) : 'Ficha ARCA'}</button></div>`
+                        : '';
 
-                        const sucStyle = getSucursalSelectStyle(currentSuc);
-
-                        // Opciones de categoría principal únicas (siempre con 'General' como base explícita sin valor vacío ambiguo)
-                        let catOptions = '';
-                        const seenCatNames = new Set();
-                        (categoriesTree || []).forEach(c => {
-                            const cNom = (c.nombre || '').trim();
-                            const catLower = cNom.toLowerCase();
-                            if (catLower && !seenCatNames.has(catLower)) {
-                                seenCatNames.add(catLower);
-                                const isSel = (catLower === currentCat.toLowerCase()) ? 'selected' : '';
-                                catOptions += `<option value="${escapeHtml(cNom)}" ${isSel}>${escapeHtml(cNom)}</option>`;
-                            }
-                        });
-                        if (!seenCatNames.has('general')) {
-                            const isSelGen = (currentCat.toLowerCase() === 'general') ? 'selected' : '';
-                            catOptions += `<option value="General" ${isSelGen}>General</option>`;
-                            seenCatNames.add('general');
-                        }
-                        if (currentCat && !seenCatNames.has(currentCat.toLowerCase())) {
-                            catOptions += `<option value="${escapeHtml(currentCat)}" selected>${escapeHtml(currentCat)}</option>`;
-                        }
-
-                        const subcatOptions = buildSubcategoryOptionsHtml(currentCat, currentSubcat);
-                        const isCategorized = currentCat.toLowerCase() !== 'general';
-                        const catSelectBorder = isCategorized ? '#93c5fd' : '#cbd5e1';
-                        const catSelectBg = isCategorized ? '#f8fbff' : '#ffffff';
-                        const arcaInfo = p.arca_info || null;
-                        const arcaChip = arcaInfo
-                            ? `<div><button type="button" class="ac-clae-chip" onclick="openAutoCategoriaInfo(${pId})" title="${escapeHtml(arcaInfo.rubro_principal_arca || arcaInfo.rubro_comercial || 'Ver ficha ARCA/AFIP guardada')}"><i class="fa-solid fa-landmark"></i> ${arcaInfo.codigo_actividad_principal ? 'CLAE ' + escapeHtml(arcaInfo.codigo_actividad_principal) : 'Ficha ARCA'}</button></div>`
-                            : '';
-
-                        return `
+                    return `
             <tr data-prov-id="${pId}">
                 <td style="font-weight: 700; color: #0f172a;" title="${safeNombre}">
                     <div>${truncateText(p.nombre || '', 32)}</div>
@@ -5388,7 +5465,107 @@ const dirtyAliasIds = new Set();
                 </td>
             </tr>
         `;
-                    }).join('');
+                }
+
+                function updateAliasPaginationBar() {
+                    const bar = document.getElementById('alias-pagination-bar');
+                    if (!bar) return;
+                    const total = aliasCurrentRenderList.length;
+                    if (total === 0 || aliasRenderedCount >= total) {
+                        bar.style.display = 'none';
+                        bar.innerHTML = '';
+                        return;
+                    }
+                    const remaining = total - aliasRenderedCount;
+                    const nextBatch = Math.min(ALIAS_PAGE_SIZE, remaining);
+                    bar.style.display = 'flex';
+                    bar.innerHTML = `
+                        <span style="font-weight: 600; color: #334155;">
+                            Mostrando <strong>${aliasRenderedCount}</strong> de <strong>${total}</strong> proveedores <span style="color: #64748b;">(desplazate hacia abajo para cargar más automáticamente)</span>
+                        </span>
+                        <div style="display: inline-flex; gap: 6px; align-items: center;">
+                            <button type="button" class="btn btn-sm" onclick="loadMoreAliasRows(${ALIAS_PAGE_SIZE})"
+                                style="background: #ffffff; color: #1d4ed8; border: 1px solid #93c5fd; font-weight: 700; border-radius: 6px; padding: 4px 10px; cursor: pointer; font-size: 0.78rem;">
+                                <i class="fa-solid fa-angles-down"></i> Cargar ${nextBatch} más
+                            </button>
+                            <button type="button" class="btn btn-sm" onclick="showAllAliasRows()"
+                                style="background: #f1f5f9; color: #334155; border: 1px solid #cbd5e1; font-weight: 700; border-radius: 6px; padding: 4px 10px; cursor: pointer; font-size: 0.78rem;">
+                                Mostrar todos (${total})
+                            </button>
+                        </div>
+                    `;
+                }
+
+                function loadMoreAliasRows(batchSize = ALIAS_PAGE_SIZE) {
+                    const tbody = document.getElementById('tbl-alias-body');
+                    if (!tbody) return;
+                    const total = aliasCurrentRenderList.length;
+                    if (aliasRenderedCount >= total) return;
+
+                    const catCache = getAliasCategoryCache();
+                    const endIdx = Math.min(total, aliasRenderedCount + batchSize);
+                    const chunks = [];
+                    for (let i = aliasRenderedCount; i < endIdx; i++) {
+                        chunks.push(buildAliasRowHtml(aliasCurrentRenderList[i], i, catCache));
+                    }
+                    tbody.insertAdjacentHTML('beforeend', chunks.join(''));
+                    aliasRenderedCount = endIdx;
+                    updateAliasPaginationBar();
+                }
+
+                function showAllAliasRows() {
+                    const remaining = aliasCurrentRenderList.length - aliasRenderedCount;
+                    if (remaining <= 0) return;
+                    // Renderizar en bloques por frame para no congelar el hilo principal
+                    const step = () => {
+                        if (aliasRenderedCount >= aliasCurrentRenderList.length) return;
+                        loadMoreAliasRows(80);
+                        if (aliasRenderedCount < aliasCurrentRenderList.length) {
+                            requestAnimationFrame(step);
+                        }
+                    };
+                    requestAnimationFrame(step);
+                }
+
+                function bindAliasInfiniteScroll() {
+                    if (aliasScrollListenerBound) return;
+                    const wrap = document.getElementById('alias-table-scroll-wrap');
+                    if (!wrap) return;
+                    aliasScrollListenerBound = true;
+                    wrap.addEventListener('scroll', () => {
+                        if (aliasRenderedCount >= aliasCurrentRenderList.length) return;
+                        if (wrap.scrollTop + wrap.clientHeight >= wrap.scrollHeight - 180) {
+                            loadMoreAliasRows(ALIAS_PAGE_SIZE);
+                        }
+                    }, { passive: true });
+                }
+
+                function renderAliasTable(list) {
+                    const tbody = document.getElementById('tbl-alias-body');
+                    if (!tbody) return;
+
+                    aliasCurrentRenderList = Array.isArray(list) ? list : [];
+                    aliasRenderedCount = 0;
+
+                    if (aliasCurrentRenderList.length === 0) {
+                        tbody.innerHTML = `<tr><td colspan="7" style="text-align:center; color: #64748b; padding: 2rem;">No se encontraron proveedores coincidentes con los filtros aplicados.</td></tr>`;
+                        updateAliasPaginationBar();
+                        return;
+                    }
+
+                    const catCache = getAliasCategoryCache();
+                    const initialCount = Math.min(ALIAS_PAGE_SIZE, aliasCurrentRenderList.length);
+                    const chunks = [];
+                    for (let i = 0; i < initialCount; i++) {
+                        chunks.push(buildAliasRowHtml(aliasCurrentRenderList[i], i, catCache));
+                    }
+                    tbody.innerHTML = chunks.join('');
+                    aliasRenderedCount = initialCount;
+
+                    const wrap = document.getElementById('alias-table-scroll-wrap');
+                    if (wrap) wrap.scrollTop = 0;
+                    bindAliasInfiniteScroll();
+                    updateAliasPaginationBar();
                 }
 
                 function onSucursalSelectChange(provId) {
@@ -5622,7 +5799,20 @@ const dirtyAliasIds = new Set();
                     }
                     if (tabId === 'tab-alias') {
                         document.getElementById('btn-tab-alias').classList.add('active');
-                        loadProveedoresAlias();
+                        ensureStakeholdersAutoCategoria();
+                        if (allProveedoresList && allProveedoresList.length > 0) {
+                            if (aliasTableNeedsRender || aliasRenderedCount === 0) {
+                                aliasLastDataSignature = computeAliasDataSignature(allProveedoresList);
+                                aliasTableNeedsRender = false;
+                                applyCurrentAliasFilter();
+                            }
+                            // Refrescar en segundo plano solo si pasaron >20s (sin bloquear ni parpadear si nada cambió)
+                            if (Date.now() - aliasLastFetchedAt > 20000) {
+                                loadProveedoresAlias(false);
+                            }
+                        } else {
+                            loadProveedoresAlias(true);
+                        }
                     }
                 }
 
@@ -7311,6 +7501,9 @@ const dirtyAliasIds = new Set();
                 window.onSucursalSelectChange = onSucursalSelectChange;
                 window.onAliasFilterCategoryChange = onAliasFilterCategoryChange;
                 window.applyCurrentAliasFilter = applyCurrentAliasFilter;
+                window.debounceAliasSearch = debounceAliasSearch;
+                window.loadMoreAliasRows = loadMoreAliasRows;
+                window.showAllAliasRows = showAllAliasRows;
                 window.resetAliasFilters = resetAliasFilters;
                 window.openModalPagoNoRegistrado = openModalPagoNoRegistrado;
                 window.closeModalPagoNoRegistrado = closeModalPagoNoRegistrado;
