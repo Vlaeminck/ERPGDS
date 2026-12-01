@@ -3758,9 +3758,27 @@ function computeActiveRubroItemsFromExcelSelection() {
     return activeItems;
 }
 
+function getOrCreateRubroTooltipEl() {
+    let el = document.getElementById('rubro-chart-ext-tooltip');
+    if (!el && document.body) {
+        el = document.createElement('div');
+        el.id = 'rubro-chart-ext-tooltip';
+        el.className = 'rubro-ext-tooltip';
+        document.body.appendChild(el);
+        window.addEventListener('scroll', hideRubroExternalTooltip, { passive: true });
+    }
+    return el;
+}
+
+function hideRubroExternalTooltip() {
+    const el = document.getElementById('rubro-chart-ext-tooltip');
+    if (el) el.classList.remove('visible');
+}
+
 function renderRubroChartFromState() {
     const ctxRubro = document.getElementById('chart-rubro');
     if (!ctxRubro || typeof Chart === 'undefined' || !dashboardRawData) return;
+    hideRubroExternalTooltip();
     if (chartRubro) chartRubro.destroy();
 
     const rubrosAll = getNormalizedRubrosDetalle(dashboardRawData);
@@ -3847,7 +3865,7 @@ function renderRubroChartFromState() {
 
     const rubroCenterTextPlugin = {
         id: 'rubroCenterText',
-        afterDraw(chart) {
+        afterDatasetsDraw(chart) {
             const meta = chart.getDatasetMeta(0);
             if (!meta || !meta.data || meta.data.length === 0) return;
             const { x, y } = meta.data[0];
@@ -3898,6 +3916,106 @@ function renderRubroChartFromState() {
         }
     };
 
+    const rubroExternalTooltipHandler = (context) => {
+        const { chart, tooltip } = context;
+        const tooltipEl = getOrCreateRubroTooltipEl();
+        if (!tooltipEl) return;
+
+        if (!tooltip || tooltip.opacity === 0 || !tooltip.dataPoints || tooltip.dataPoints.length === 0) {
+            tooltipEl.classList.remove('visible');
+            return;
+        }
+
+        const idx = tooltip.dataPoints[0].dataIndex;
+        const sl = slices[idx];
+        if (!sl) {
+            tooltipEl.classList.remove('visible');
+            return;
+        }
+
+        const deltaHtml = buildDeltaBadgeHtml(sl.variacion_pct, sl.es_nuevo_mes, prevLabel);
+        const showGrand = Math.abs(sl.pct_visible - sl.pct_grand) >= 0.2;
+
+        let metaRows = '';
+        if (showGrand) {
+            metaRows += `<div class="rubro-ext-tt-meta">Peso sobre total general: <strong>${sl.pct_grand.toFixed(1)}%</strong></div>`;
+        }
+        if (sl.es_nuevo_mes) {
+            metaRows += `<div class="rubro-ext-tt-meta">vs ${escapeHtml(prevLabel || 'mes ant.')}: <strong style="color: #4338ca;">Nuevo en este período</strong></div>`;
+        } else if (sl.variacion_pct !== null && sl.variacion_pct !== undefined && prevLabel) {
+            const vNum = Number(sl.variacion_pct);
+            const vColor = vNum > 0.5 ? '#dc2626' : (vNum < -0.5 ? '#059669' : '#475569');
+            const vTxt = vNum > 0 ? `▲ +${vNum.toFixed(1)}%` : (vNum < 0 ? `▼ ${vNum.toFixed(1)}%` : '= 0%');
+            metaRows += `<div class="rubro-ext-tt-meta">vs ${escapeHtml(prevLabel)}: <strong style="color: ${vColor};">${vTxt}</strong></div>`;
+        }
+
+        let hintHtml = '';
+        if (sl.type === 'otros') {
+            if (sl.top_proveedor) {
+                metaRows += `<div class="rubro-ext-tt-meta">Incluye: <strong>${escapeHtml(sl.top_proveedor)}…</strong></div>`;
+            }
+            hintHtml = `<div class="rubro-ext-tt-hint"><i class="fa-solid fa-up-right-and-down-left-from-center"></i> Clic para expandir todos los rubros</div>`;
+        } else {
+            if (sl.comprobantes_count) {
+                metaRows += `<div class="rubro-ext-tt-meta">Facturas: <strong>${sl.comprobantes_count}</strong>${sl.proveedores_count ? ` · Proveedores: <strong>${sl.proveedores_count}</strong>` : ''}</div>`;
+            }
+            if (sl.top_proveedor) {
+                metaRows += `<div class="rubro-ext-tt-meta">Principal: <strong>${escapeHtml(sl.top_proveedor)}</strong></div>`;
+            }
+            if (sl.type === 'categoria') {
+                hintHtml = `<div class="rubro-ext-tt-hint"><i class="fa-solid fa-magnifying-glass-plus"></i> Clic para ver subcategorías de ${escapeHtml(sl.categoria)}</div>`;
+            } else if (sl.type === 'drill_sub' || sl.type === 'subcategoria') {
+                hintHtml = `<div class="rubro-ext-tt-hint"><i class="fa-solid fa-ranking-star"></i> Clic para ver proveedores en el Ranking</div>`;
+            }
+        }
+
+        tooltipEl.innerHTML = `
+            <div class="rubro-ext-tt-head">
+                <div class="rubro-ext-tt-title">
+                    <span class="rubro-ext-tt-dot" style="background: ${sl.color};"></span>
+                    <span>${escapeHtml(sl.label)}</span>
+                </div>
+                ${deltaHtml}
+            </div>
+            <div class="rubro-ext-tt-body">
+                <div class="rubro-ext-tt-kpi">
+                    <span class="rubro-ext-tt-amount">${formatCurrency(sl.total)}</span>
+                    <span class="rubro-ext-tt-pct">${sl.pct_visible.toFixed(1)}%</span>
+                </div>
+                ${metaRows}
+            </div>
+            ${hintHtml}
+        `;
+
+        // Posicionamiento inteligente en viewport sin pisar el anillo ni cortarse en bordes
+        const rect = chart.canvas.getBoundingClientRect();
+        const ttW = tooltipEl.offsetWidth || 274;
+        const ttH = tooltipEl.offsetHeight || 140;
+        const anchorX = rect.left + tooltip.caretX;
+        const anchorY = rect.top + tooltip.caretY;
+        const centerX = rect.left + rect.width / 2;
+
+        // Colocar hacia el lado exterior del arco (derecha si el arco está a la derecha, izquierda si está a la izquierda)
+        let left = (anchorX >= centerX) ? (anchorX + 18) : (anchorX - ttW - 18);
+        if (left + ttW > window.innerWidth - 12) {
+            left = anchorX - ttW - 18;
+        }
+        if (left < 12) {
+            left = Math.min(window.innerWidth - ttW - 12, anchorX + 18);
+        }
+        left = Math.max(12, Math.min(left, window.innerWidth - ttW - 12));
+
+        let top = anchorY - ttH / 2;
+        if (top < 12) top = 12;
+        if (top + ttH > window.innerHeight - 12) {
+            top = Math.max(12, window.innerHeight - ttH - 12);
+        }
+
+        tooltipEl.style.left = `${Math.round(left)}px`;
+        tooltipEl.style.top = `${Math.round(top)}px`;
+        tooltipEl.classList.add('visible');
+    };
+
     chartRubro = new Chart(ctxRubro, {
         type: 'doughnut',
         data: {
@@ -3915,6 +4033,7 @@ function renderRubroChartFromState() {
             maintainAspectRatio: false,
             cutout: '60%',
             onClick: (evt, elements) => {
+                hideRubroExternalTooltip();
                 if (!elements || elements.length === 0) return;
                 const sl = slices[elements[0].index];
                 if (sl) handleRubroSliceClick(sl);
@@ -3922,45 +4041,8 @@ function renderRubroChartFromState() {
             plugins: {
                 legend: { display: false },
                 tooltip: {
-                    callbacks: {
-                        title: function (ctxItems) {
-                            const sl = slices[ctxItems[0]?.dataIndex];
-                            return sl ? sl.label : '';
-                        },
-                        label: function (context) {
-                            const sl = slices[context.dataIndex];
-                            if (!sl) return formatCurrency(context.raw);
-                            const lines = [
-                                `Gasto: ${formatCurrency(sl.total)} (${sl.pct_visible.toFixed(1)}% del gráfico)`
-                            ];
-                            if (Math.abs(sl.pct_visible - sl.pct_grand) >= 0.2) {
-                                lines.push(`Peso sobre total general: ${sl.pct_grand.toFixed(1)}%`);
-                            }
-                            if (sl.es_nuevo_mes) {
-                                lines.push(`vs ${prevLabel || 'mes ant.'}: Nuevo en este período`);
-                            } else if (sl.variacion_pct !== null && sl.variacion_pct !== undefined) {
-                                const arrow = sl.variacion_pct > 0 ? '▲ +' : (sl.variacion_pct < 0 ? '▼ ' : '= ');
-                                lines.push(`vs ${prevLabel || 'mes ant.'}: ${arrow}${Number(sl.variacion_pct).toFixed(1)}%`);
-                            }
-                            if (sl.type === 'otros') {
-                                lines.push(`Incluye: ${sl.top_proveedor}…`);
-                                lines.push(`💡 Hacé clic para expandir todos los rubros`);
-                            } else {
-                                if (sl.comprobantes_count) {
-                                    lines.push(`Facturas: ${sl.comprobantes_count}${sl.proveedores_count ? ` · Provs: ${sl.proveedores_count}` : ''}`);
-                                }
-                                if (sl.top_proveedor) {
-                                    lines.push(`Principal: ${sl.top_proveedor}`);
-                                }
-                                if (sl.type === 'categoria') {
-                                    lines.push(`🔍 Clic para ver subcategorías de ${sl.categoria}`);
-                                } else if (sl.type === 'drill_sub') {
-                                    lines.push(`🔍 Clic para ver proveedores en el Ranking`);
-                                }
-                            }
-                            return lines;
-                        }
-                    }
+                    enabled: false,
+                    external: rubroExternalTooltipHandler
                 }
             }
         },
@@ -5032,6 +5114,200 @@ const dirtyAliasIds = new Set();
                 const supplierSaveQueues = new Map();
                 let lastFilteredProveedoresList = [];
                 let autoCategoriaInitialized = false;
+
+                // =====================================================
+                // EXPORTAR E IMPORTAR PROVEEDORES EN EXCEL (.xlsx/.csv)
+                // =====================================================
+                let pendingImportProveedoresFile = null;
+
+                function exportProveedoresExcel() {
+                    const suc = document.getElementById('alias-filter-sucursal')?.value || 'all';
+                    const cat = document.getElementById('alias-filter-cat')?.value || 'all';
+                    const sub = document.getElementById('alias-filter-subcat')?.value || 'all';
+                    const q = (document.getElementById('input-search-alias')?.value || '').trim();
+
+                    const params = new URLSearchParams();
+                    if (suc && suc !== 'all') params.append('sucursal', suc);
+                    if (cat && cat !== 'all') params.append('categoria', cat);
+                    if (sub && sub !== 'all') params.append('subcategoria', sub);
+                    if (q) params.append('q', q);
+
+                    const qs = params.toString() ? `?${params.toString()}` : '';
+                    const isFiltered = Boolean(qs);
+                    showToast(
+                        isFiltered
+                            ? 'Descargando Excel de proveedores (con filtros activos)...'
+                            : 'Descargando Excel completo de proveedores y catálogo de rubros...',
+                        'info'
+                    );
+                    window.location.href = `/api/proveedores/export_excel${qs}`;
+                }
+
+                function triggerImportProveedoresExcel() {
+                    const inp = document.getElementById('input-import-proveedores-excel');
+                    if (!inp) return;
+                    inp.value = '';
+                    inp.click();
+                }
+
+                function closeImportProveedoresModal() {
+                    const modal = document.getElementById('modal-import-proveedores');
+                    if (modal) modal.style.display = 'none';
+                    pendingImportProveedoresFile = null;
+                }
+
+                async function handleImportProveedoresFile(event) {
+                    const file = event?.target?.files?.[0];
+                    if (!file) return;
+                    pendingImportProveedoresFile = file;
+
+                    const modal = document.getElementById('modal-import-proveedores');
+                    const body = document.getElementById('import-prov-body');
+                    const statusEl = document.getElementById('import-prov-status');
+                    const subEl = document.getElementById('import-prov-subtitle');
+                    const btnConfirm = document.getElementById('btn-confirm-import-prov');
+
+                    if (modal) modal.style.display = 'flex';
+                    if (subEl) subEl.textContent = `Archivo seleccionado: ${file.name}`;
+                    if (statusEl) statusEl.textContent = 'Analizando filas y validando taxonomía...';
+                    if (btnConfirm) {
+                        btnConfirm.disabled = true;
+                        btnConfirm.innerHTML = `<i class="fa-solid fa-check-double"></i> Confirmar e Importar`;
+                    }
+                    if (body) {
+                        body.innerHTML = `<div style="text-align: center; padding: 2.2rem; color: #475569; font-weight: 600;"><i class="fa-solid fa-spinner fa-spin"></i> Analizando "${escapeHtml(file.name)}"...</div>`;
+                    }
+
+                    try {
+                        const fd = new FormData();
+                        fd.append('file', file);
+                        const res = await fetch('/api/proveedores/import_excel?dry_run=1', {
+                            method: 'POST',
+                            body: fd
+                        });
+                        const data = await res.json();
+                        if (!res.ok || !data.success) {
+                            if (body) {
+                                body.innerHTML = `<div style="background: #fef2f2; border: 1px solid #fecaca; color: #b91c1c; border-radius: 10px; padding: 1rem; font-weight: 700; font-size: 0.88rem;"><i class="fa-solid fa-triangle-exclamation"></i> ${escapeHtml(data.message || 'Error al analizar el archivo.')}</div>`;
+                            }
+                            if (statusEl) statusEl.textContent = 'No se pudo validar el archivo.';
+                            return;
+                        }
+
+                        const totalChanges = (data.a_actualizar || 0) + (data.nuevos || 0);
+                        const kpisHtml = `
+                            <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; margin-bottom: 1rem;">
+                                <div style="background: #eff6ff; border: 1px solid #bfdbfe; border-radius: 10px; padding: 0.7rem 0.9rem;">
+                                    <div style="font-size: 0.71rem; font-weight: 800; color: #1d4ed8; text-transform: uppercase;">A Actualizar</div>
+                                    <div style="font-size: 1.35rem; font-weight: 800; color: #0f172a;">${data.a_actualizar || 0}</div>
+                                </div>
+                                <div style="background: #ecfdf5; border: 1px solid #a7f3d0; border-radius: 10px; padding: 0.7rem 0.9rem;">
+                                    <div style="font-size: 0.71rem; font-weight: 800; color: #047857; text-transform: uppercase;">Proveedores Nuevos</div>
+                                    <div style="font-size: 1.35rem; font-weight: 800; color: #0f172a;">${data.nuevos || 0}</div>
+                                </div>
+                                <div style="background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 10px; padding: 0.7rem 0.9rem;">
+                                    <div style="font-size: 0.71rem; font-weight: 800; color: #475569; text-transform: uppercase;">Sin Cambios</div>
+                                    <div style="font-size: 1.35rem; font-weight: 800; color: #334155;">${data.sin_cambios || 0}</div>
+                                </div>
+                                <div style="background: #faf5ff; border: 1px solid #e9d5ff; border-radius: 10px; padding: 0.7rem 0.9rem;">
+                                    <div style="font-size: 0.71rem; font-weight: 800; color: #6d28d9; text-transform: uppercase;">Subrubros Nuevos</div>
+                                    <div style="font-size: 1.35rem; font-weight: 800; color: #0f172a;">${(data.subcategorias_a_crear || []).length}</div>
+                                </div>
+                            </div>
+                        `;
+
+                        let extrasHtml = '';
+                        if ((data.subcategorias_a_crear || []).length > 0) {
+                            extrasHtml += `<div style="background: #faf5ff; border: 1px solid #e9d5ff; color: #5b21b6; border-radius: 8px; padding: 0.65rem 0.85rem; margin-bottom: 0.8rem; font-size: 0.8rem; font-weight: 600;"><strong><i class="fa-solid fa-plus-circle"></i> Subcategorías que se crearán automáticamente:</strong> ${escapeHtml(data.subcategorias_a_crear.join(', '))}</div>`;
+                        }
+                        if ((data.normalizaciones || []).length > 0) {
+                            extrasHtml += `<div style="background: #eff6ff; border: 1px solid #bfdbfe; color: #1e3a8a; border-radius: 8px; padding: 0.65rem 0.85rem; margin-bottom: 0.8rem; font-size: 0.78rem; font-weight: 600;"><strong><i class="fa-solid fa-wand-magic-sparkles"></i> Normalizaciones automáticas (${data.normalizaciones_total}):</strong><br>${data.normalizaciones.slice(0, 8).map(n => `• ${escapeHtml(n)}`).join('<br>')}</div>`;
+                        }
+                        if ((data.advertencias || []).length > 0) {
+                            extrasHtml += `<div style="background: #fffbeb; border: 1px solid #fde68a; color: #92400e; border-radius: 8px; padding: 0.65rem 0.85rem; margin-bottom: 0.8rem; font-size: 0.78rem; font-weight: 600;"><strong><i class="fa-solid fa-circle-exclamation"></i> Avisos (${data.advertencias_total}):</strong><br>${data.advertencias.slice(0, 8).map(w => `• ${escapeHtml(w)}`).join('<br>')}</div>`;
+                        }
+
+                        let tableHtml = '';
+                        if (totalChanges === 0) {
+                            tableHtml = `<div style="text-align: center; padding: 1.6rem; background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 10px; color: #334155; font-weight: 700;">✅ Todos los proveedores del archivo ya coinciden con el ERP (${data.total_filas} filas revisadas). No hay cambios para aplicar.</div>`;
+                        } else {
+                            const rowsHtml = (data.cambios_muestra || []).map(ch => `
+                                <tr>
+                                    <td style="padding: 6px 8px; border-bottom: 1px solid #f1f5f9;">
+                                        <span style="display: inline-block; padding: 2px 7px; border-radius: 999px; font-size: 0.7rem; font-weight: 800; ${ch.tipo === 'nuevo' ? 'background: #dcfce7; color: #166534;' : 'background: #dbeafe; color: #1e40af;'}">${ch.tipo === 'nuevo' ? 'NUEVO' : 'EDITAR'}</span>
+                                    </td>
+                                    <td style="padding: 6px 8px; border-bottom: 1px solid #f1f5f9; font-weight: 700; color: #0f172a;">${escapeHtml(ch.nombre)}</td>
+                                    <td style="padding: 6px 8px; border-bottom: 1px solid #f1f5f9; font-size: 0.78rem; color: #334155;">${escapeHtml(ch.detalle)}</td>
+                                </tr>
+                            `).join('');
+                            tableHtml = `
+                                <div style="max-height: 290px; overflow-y: auto; border: 1px solid #e2e8f0; border-radius: 8px;">
+                                    <table style="width: 100%; border-collapse: collapse; font-size: 0.82rem;">
+                                        <thead style="position: sticky; top: 0; background: #f8fafc; z-index: 2;">
+                                            <tr>
+                                                <th style="text-align: left; padding: 7px 8px; border-bottom: 1px solid #e2e8f0; width: 78px;">Tipo</th>
+                                                <th style="text-align: left; padding: 7px 8px; border-bottom: 1px solid #e2e8f0; min-width: 180px;">Proveedor</th>
+                                                <th style="text-align: left; padding: 7px 8px; border-bottom: 1px solid #e2e8f0;">Cambios a Aplicar</th>
+                                            </tr>
+                                        </thead>
+                                        <tbody>${rowsHtml}</tbody>
+                                    </table>
+                                </div>
+                                ${totalChanges > (data.cambios_muestra || []).length ? `<div style="margin-top: 6px; font-size: 0.75rem; color: #64748b; font-weight: 600;">Mostrando los primeros ${(data.cambios_muestra || []).length} de ${totalChanges} cambios totales.</div>` : ''}
+                            `;
+                        }
+
+                        if (body) body.innerHTML = kpisHtml + extrasHtml + tableHtml;
+                        if (statusEl) {
+                            statusEl.textContent = totalChanges > 0
+                                ? `Listo para aplicar ${totalChanges} cambio(s) sobre ${data.total_filas} filas leídas.`
+                                : 'Sin cambios pendientes.';
+                        }
+                        if (btnConfirm) btnConfirm.disabled = (totalChanges === 0);
+                    } catch (err) {
+                        if (body) {
+                            body.innerHTML = `<div style="background: #fef2f2; border: 1px solid #fecaca; color: #b91c1c; border-radius: 10px; padding: 1rem; font-weight: 700;">Error de conexión analizando el archivo Excel.</div>`;
+                        }
+                        if (statusEl) statusEl.textContent = 'Error de conexión.';
+                    }
+                }
+
+                async function confirmImportProveedoresExcel() {
+                    if (!pendingImportProveedoresFile) return;
+                    const btnConfirm = document.getElementById('btn-confirm-import-prov');
+                    const statusEl = document.getElementById('import-prov-status');
+                    if (btnConfirm) {
+                        btnConfirm.disabled = true;
+                        btnConfirm.innerHTML = `<i class="fa-solid fa-spinner fa-spin"></i> Importando y sincronizando...`;
+                    }
+                    if (statusEl) statusEl.textContent = 'Guardando en SQLite y sincronizando con Firebase...';
+
+                    try {
+                        const fd = new FormData();
+                        fd.append('file', pendingImportProveedoresFile);
+                        const res = await fetch('/api/proveedores/import_excel?dry_run=0', {
+                            method: 'POST',
+                            body: fd
+                        });
+                        const data = await res.json();
+                        if (!res.ok || !data.success) {
+                            throw new Error(data.message || 'Error importando archivo Excel.');
+                        }
+                        showToast(data.message || 'Proveedores importados correctamente', 'success');
+                        closeImportProveedoresModal();
+                        await loadCategories();
+                        await loadProveedoresAlias(true);
+                        fetchDashboardStats();
+                        fetchArcaComprasCloud();
+                    } catch (err) {
+                        showToast(err.message || 'Error aplicando importación Excel', 'error');
+                        if (btnConfirm) {
+                            btnConfirm.disabled = false;
+                            btnConfirm.innerHTML = `<i class="fa-solid fa-check-double"></i> Confirmar e Importar`;
+                        }
+                        if (statusEl) statusEl.textContent = err.message || 'Error aplicando cambios.';
+                    }
+                }
 
                 function ensureStakeholdersAutoCategoria() {
                     if (autoCategoriaInitialized || !window.AutoCategoriaUI) return;
@@ -7505,6 +7781,11 @@ const dirtyAliasIds = new Set();
                 window.loadMoreAliasRows = loadMoreAliasRows;
                 window.showAllAliasRows = showAllAliasRows;
                 window.resetAliasFilters = resetAliasFilters;
+                window.exportProveedoresExcel = exportProveedoresExcel;
+                window.triggerImportProveedoresExcel = triggerImportProveedoresExcel;
+                window.handleImportProveedoresFile = handleImportProveedoresFile;
+                window.closeImportProveedoresModal = closeImportProveedoresModal;
+                window.confirmImportProveedoresExcel = confirmImportProveedoresExcel;
                 window.openModalPagoNoRegistrado = openModalPagoNoRegistrado;
                 window.closeModalPagoNoRegistrado = closeModalPagoNoRegistrado;
                 window.handleSavePagoNoRegistrado = handleSavePagoNoRegistrado;

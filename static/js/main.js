@@ -878,6 +878,78 @@ document.addEventListener('DOMContentLoaded', () => {
         });
     }
 
+    const btnLocalExportSupExcel = document.getElementById('btn-local-export-suppliers-excel');
+    const btnLocalImportSupExcel = document.getElementById('btn-local-import-suppliers-excel');
+    const inputLocalImportSupExcel = document.getElementById('input-local-import-suppliers-excel');
+
+    if (btnLocalExportSupExcel) {
+        btnLocalExportSupExcel.addEventListener('click', () => {
+            const params = new URLSearchParams();
+            const catVal = filterSuppliersCat ? filterSuppliersCat.value : 'all';
+            const qVal = (searchInput ? searchInput.value : '').trim();
+            if (catVal && catVal !== 'all') params.append('categoria', catVal);
+            if (qVal) params.append('q', qVal);
+            const qs = params.toString() ? `?${params.toString()}` : '';
+            showToast('Descargando Excel de proveedores...');
+            window.location.href = `/api/proveedores/export_excel${qs}`;
+        });
+    }
+
+    if (btnLocalImportSupExcel && inputLocalImportSupExcel) {
+        btnLocalImportSupExcel.addEventListener('click', () => {
+            inputLocalImportSupExcel.value = '';
+            inputLocalImportSupExcel.click();
+        });
+        inputLocalImportSupExcel.addEventListener('change', async (ev) => {
+            const file = ev.target?.files?.[0];
+            if (!file) return;
+            try {
+                const fdPreview = new FormData();
+                fdPreview.append('file', file);
+                showToast(`Analizando "${file.name}"...`);
+                const resPrev = await fetch('/api/proveedores/import_excel?dry_run=1', { method: 'POST', body: fdPreview });
+                const prev = await resPrev.json();
+                if (!resPrev.ok || !prev.success) {
+                    showToast(prev.message || 'Error al analizar Excel', 'error');
+                    return;
+                }
+                const totalChanges = (prev.a_actualizar || 0) + (prev.nuevos || 0);
+                if (totalChanges === 0) {
+                    showToast(`Sin cambios detectados (${prev.total_filas} filas revisadas).`);
+                    return;
+                }
+                const summaryLines = [
+                    `Archivo: ${file.name}`,
+                    `• Proveedores a actualizar: ${prev.a_actualizar || 0}`,
+                    `• Proveedores nuevos: ${prev.nuevos || 0}`,
+                    `• Sin cambios: ${prev.sin_cambios || 0}`,
+                ];
+                if ((prev.subcategorias_a_crear || []).length > 0) {
+                    summaryLines.push(`• Subcategorías nuevas a crear: ${prev.subcategorias_a_crear.join(', ')}`);
+                }
+                if ((prev.normalizaciones_total || 0) > 0) {
+                    summaryLines.push(`• Normalizaciones automáticas: ${prev.normalizaciones_total}`);
+                }
+                summaryLines.push('', '¿Confirmás aplicar estos cambios y sincronizar con Firebase?');
+                if (!confirm(summaryLines.join('\n'))) return;
+
+                const fdApply = new FormData();
+                fdApply.append('file', file);
+                const resApply = await fetch('/api/proveedores/import_excel?dry_run=0', { method: 'POST', body: fdApply });
+                const applied = await resApply.json();
+                if (!resApply.ok || !applied.success) {
+                    showToast(applied.message || 'Error aplicando importación', 'error');
+                    return;
+                }
+                showToast(applied.message || 'Proveedores importados correctamente');
+                await loadLocalCategories();
+                await fetchSuppliers();
+            } catch (err) {
+                showToast('Error de conexión importando Excel de proveedores', 'error');
+            }
+        });
+    }
+
     btnRefreshSuppliers.addEventListener('click', () => {
         searchInput.value = '';
         if (filterSuppliersCat) filterSuppliersCat.value = 'all';

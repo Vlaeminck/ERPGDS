@@ -17,6 +17,7 @@ import db_manager
 import firebase_sync
 import supplier_autocat
 import category_normalizer
+import supplier_excel
 
 try:
     db_manager.init_db()
@@ -2806,6 +2807,48 @@ def api_proveedores_alias():
     else:
         rows = db_manager.get_all_unique_suppliers()
         return jsonify({"proveedores": rows})
+
+
+@app.route('/api/proveedores/export_excel', methods=['GET'])
+def api_proveedores_export_excel():
+    sucursal = request.args.get('sucursal', '')
+    categoria = request.args.get('categoria', '')
+    subcategoria = request.args.get('subcategoria', '')
+    q = request.args.get('q', '')
+    try:
+        buf, filename, _ = supplier_excel.export_suppliers_excel(
+            sucursal=sucursal,
+            categoria=categoria,
+            subcategoria=subcategoria,
+            q=q,
+        )
+        return send_file(
+            buf,
+            as_attachment=True,
+            download_name=filename,
+            mimetype='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+        )
+    except Exception as e:
+        return jsonify({"success": False, "message": f"Error exportando proveedores a Excel: {e}"}), 500
+
+
+@app.route('/api/proveedores/import_excel', methods=['POST'])
+def api_proveedores_import_excel():
+    if 'file' not in request.files:
+        return jsonify({"success": False, "message": "No se adjuntó ningún archivo Excel/CSV."}), 400
+    f = request.files['file']
+    if not f or not f.filename:
+        return jsonify({"success": False, "message": "Archivo inválido o vacío."}), 400
+    dry_run_raw = str(request.args.get('dry_run', request.form.get('dry_run', '0'))).strip().lower()
+    dry_run = dry_run_raw in ('1', 'true', 'yes', 'si')
+    file_bytes = f.read()
+    res, status_code = supplier_excel.import_suppliers_excel(
+        file_bytes,
+        filename=f.filename,
+        dry_run=dry_run,
+        sync_firebase=True,
+    )
+    return jsonify(res), status_code
 
 
 @app.route('/api/proveedores/auto_categoria/status', methods=['GET'])

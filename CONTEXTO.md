@@ -105,6 +105,7 @@ ERPGDS/
 ├── db_manager.py              # Administrador de SQLite (Esquema de 16 tablas, conexión WAL y migraciones)
 ├── fiscal_engine.py           # Motor impositivo argentino (Parser ARCA, IVA 0%-27%, NC -1, OCR, Reglas CUIT, DDJJ Excel)
 ├── supplier_autocat.py        # Motor de Auto Categoría de proveedores (Gemini 4 Hydrogen + Google Search ARCA/AFIP CLAE)
+├── supplier_excel.py          # Exportación (.xlsx con 2 hojas y desplegables) e importación masiva de proveedores con vista previa (dry_run) y normalización atómica
 ├── category_normalizer.py     # Filtro Normalizador Híbrido v2 (Taxonomía Atómica de 1 concepto + capa anti-compuestos + tombstones Firestore + auto-migración)
 ├── firebase_sync.py           # Motor de sincronización bidireccional en tiempo real con Firestore
 ├── processor.py               # Motor OCR, parsing de facturas, OCR Gemini y organización
@@ -194,6 +195,8 @@ La base de datos contiene **16 tablas relacionales**:
 - `GET /api/proveedores/alias`: Lista completa de proveedores para la grilla de alias y rubros.
 - `POST /api/proveedores/alias`: Actualiza nombre de fantasía (alias), categoría y subcategoría de un proveedor.
 - `POST /api/proveedores/<id>/categoria`: Actualiza exclusivamente categoría y subcategoría.
+- `GET /api/proveedores/export_excel`: Exporta el padrón completo o filtrado a `.xlsx` (hoja `Proveedores` con listas desplegables nativas de Sucursal/Categoría + hoja `Catálogo Rubros`).
+- `POST /api/proveedores/import_excel`: Importa ediciones masivas o altas desde `.xlsx`/`.csv` (soporta `?dry_run=1` para vista previa antes de aplicar), normaliza con la Taxonomía Atómica v2 y sincroniza con Firestore.
 - `GET /api/proveedores/auto_categoria/status`: Estado de configuración de Gemini API (`gemini-4-hydrogen`) y conteos de proveedores pendientes.
 - `POST /api/proveedores/<id>/auto_categoria`: Investiga CUIT, rubro principal y subrubros ARCA/AFIP (código CLAE) + rubro comercial mediante Gemini 4 Hydrogen con Google Search Grounding (devuelve vista previa editable sin escribir en BD).
 - `POST /api/proveedores/auto_categoria/aplicar`: Crea automáticamente categorías/subcategorías nuevas aprobadas en `categorias_gastos`, persiste los rubros y la ficha ARCA en `proveedores.detalles` y sincroniza con Firestore.

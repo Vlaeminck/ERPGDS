@@ -1477,6 +1477,13 @@
                                 <option value="all">Categoría: Todas</option>
                             </select>
                             <span id="supplier-count" class="badge">0 proveedores</span>
+                            <button id="btn-local-export-suppliers-excel" type="button" class="btn btn-secondary" style="background: #ecfdf5; color: #047857; border: 1px solid #a7f3d0; font-weight: 700; padding: 0.45rem 0.78rem; font-size: 0.82rem;" title="Exportar lista de proveedores a Excel (.xlsx) para edición masiva o reportes">
+                                <i class="fa-solid fa-file-excel"></i> Exportar Excel
+                            </button>
+                            <button id="btn-local-import-suppliers-excel" type="button" class="btn btn-secondary" style="background: #eff6ff; color: #1d4ed8; border: 1px solid #bfdbfe; font-weight: 700; padding: 0.45rem 0.78rem; font-size: 0.82rem;" title="Importar ediciones masivas o nuevos proveedores desde Excel (.xlsx / .csv)">
+                                <i class="fa-solid fa-file-import"></i> Importar Excel
+                            </button>
+                            <input type="file" id="input-local-import-suppliers-excel" accept=".xlsx,.xlsm,.csv" style="display: none;">
                             <button id="btn-local-auto-cat-batch" type="button" class="btn-auto-cat-global" title="Auto Categoría: investigar CUIT, actividad ARCA/AFIP y rubro comercial en lote con IA">
                                 <i class="fa-solid fa-wand-magic-sparkles"></i> Auto Categoría
                             </button>
