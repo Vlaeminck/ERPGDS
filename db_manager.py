@@ -2400,15 +2400,149 @@ def get_all_providers_nc_stock(conn):
     return stock_map
 
 
+def compute_suppliers_health_map(conn, mes=None):
+    """
+    Calcula el indicador semáforo de salud financiera por proveedor (provider_key) en una sola pasada SQL:
+      - Evalúa únicamente facturas reales (excluye Notas de Crédito, Anuladas y Descartadas).
+      - Peso del proveedor: promedio de facturas por mes activo (tope 3.0), considerando proveedor con peso
+        si promedia >= 2.0 facturas/mes o facturó >= 3 veces en el mes consultado.
+      - Escala global de colores:
+          * negro:    > 3 facturas impagas acumuladas en todos los meses (alerta crónica prioritaria)
+          * gris:     sin peso recurrente (proveedor eventual con <= 3 impagas)
+          * rojo:     3 facturas impagas totales (proveedor con peso)
+          * amarillo: 2 facturas impagas totales (proveedor con peso)
+          * verde:    0 o 1 factura impaga total (al día, proveedor con peso)
+    """
+    cur = conn.cursor()
+    cur.execute("""
+        SELECT mes, fecha_emision, nro_doc_emisor, denominacion_emisor, tipo_comprobante, estado, imp_total
+        FROM arca_compras_csv
+        WHERE COALESCE(estado, 'Pendiente') NOT IN ('Anulada', 'Descartada')
+    """)
+
+    mes_clean = str(mes or '').strip()
+    has_target_mes = bool(mes_clean and mes_clean != 'all')
+    agg = {}
+
+    for r in cur.fetchall():
+        if is_nc_comprobante(r['tipo_comprobante']):
+            continue
+        est = str(r['estado'] or 'Pendiente').strip()
+        if est in ('Anulada', 'Descartada'):
+            continue
+        pkey = get_provider_key(r['nro_doc_emisor'], r['denominacion_emisor'])
+        if not pkey:
+            continue
+
+        m_val = (str(r['mes'] or '').strip() or str(r['fecha_emision'] or '').strip()[:7])[:7]
+        imp = float(r['imp_total'] or 0.0)
+
+        rec = agg.get(pkey)
+        if rec is None:
+            rec = {
+                'months': {},
+                'pend_by_month': {},
+                'pend_monto_by_month': {},
+                'total_fc': 0,
+                'pend_total': 0,
+                'pend_monto': 0.0,
+            }
+            agg[pkey] = rec
+
+        rec['total_fc'] += 1
+        if m_val:
+            rec['months'][m_val] = rec['months'].get(m_val, 0) + 1
+
+        if est != 'Pagado':
+            rec['pend_total'] += 1
+            rec['pend_monto'] += imp
+            if m_val:
+                rec['pend_by_month'][m_val] = rec['pend_by_month'].get(m_val, 0) + 1
+                rec['pend_monto_by_month'][m_val] = rec['pend_monto_by_month'].get(m_val, 0.0) + imp
+
+    health_map = {}
+    for pkey, rec in agg.items():
+        meses_activos = max(1, len(rec['months']))
+        avg_m = rec['total_fc'] / meses_activos
+        if has_target_mes:
+            fc_mes = rec['months'].get(mes_clean, 0)
+            pend_mes = rec['pend_by_month'].get(mes_clean, 0)
+        else:
+            last_m = max(rec['months'].keys()) if rec['months'] else ''
+            fc_mes = rec['months'].get(last_m, 0) if last_m else 0
+            pend_mes = rec['pend_by_month'].get(last_m, 0) if last_m else 0
+
+        peso = round(min(3.0, max(avg_m, float(fc_mes) if fc_mes >= 3 else 0.0)), 1)
+        tiene_peso = (avg_m >= 2.0) or (fc_mes >= 3)
+        pt = rec['pend_total']
+
+        if pt > 3:
+            color = 'negro'
+            label = f'Alerta crónica ({pt} impagas)'
+        elif not tiene_peso:
+            color = 'gris'
+            label = 'Proveedor eventual'
+        elif pt == 3:
+            color = 'rojo'
+            label = 'Crítico (3 impagas)'
+        elif pt == 2:
+            color = 'amarillo'
+            label = 'Atención (2 impagas)'
+        else:
+            color = 'verde'
+            label = 'Al día' if pt == 0 else 'Al día (1 pendiente)'
+
+        pend_por_mes = [
+            {
+                'mes': mk,
+                'cantidad': rec['pend_by_month'][mk],
+                'monto': round(rec['pend_monto_by_month'].get(mk, 0.0), 2),
+            }
+            for mk in sorted(rec['pend_by_month'].keys())
+        ]
+
+        health_map[pkey] = {
+            'color': color,
+            'label': label,
+            'tiene_peso': tiene_peso,
+            'peso': peso,
+            'promedio_mensual': round(avg_m, 2),
+            'meses_activos': meses_activos,
+            'total_facturas': rec['total_fc'],
+            'facturas_mes': fc_mes,
+            'pendientes_mes': pend_mes,
+            'pendientes_total': pt,
+            'pendientes_monto': round(rec['pend_monto'], 2),
+            'pendientes_por_mes': pend_por_mes,
+        }
+
+    return health_map
+
+
 def enrich_and_summarize_arca_rows(conn, rows, mes=None, sucursal=None):
     """
-    Enriquece cada fila de arca_compras_csv con metadata de NC/pagos múltiples, sucursal del proveedor y
-    calcula el resumen contable exacto compatible con:
+    Enriquece cada fila de arca_compras_csv con metadata de NC/pagos múltiples, sucursal del proveedor,
+    semáforo de salud del proveedor y calcula el resumen contable exacto compatible con:
       - Pagos múltiples + uso de stock de NC del mismo proveedor (estado 'Aplicada' / 'Parcial')
       - Comprobantes históricos (Ene–Jul 2026) con NC en estado 'Pagado' sin duplicar restas
       - Filtrado global opcional por sucursal ('Pinamar' / 'Leloir')
     """
     stock_map = get_all_providers_nc_stock(conn)
+    health_map = compute_suppliers_health_map(conn, mes=mes)
+    default_health = {
+        'color': 'gris',
+        'label': 'Proveedor eventual',
+        'tiene_peso': False,
+        'peso': 0.0,
+        'promedio_mensual': 0.0,
+        'meses_activos': 0,
+        'total_facturas': 0,
+        'facturas_mes': 0,
+        'pendientes_mes': 0,
+        'pendientes_total': 0,
+        'pendientes_monto': 0.0,
+        'pendientes_por_mes': [],
+    }
 
     # Mapa de sucursales por proveedor (CUIT limpio y nombre normalizado) para enriquecimiento rápido
     prov_suc_by_cuit = {}
@@ -2433,11 +2567,21 @@ def enrich_and_summarize_arca_rows(conn, rows, mes=None, sucursal=None):
     except Exception:
         pass
 
+    salud_resumen_rows = {'negro': 0, 'rojo': 0, 'amarillo': 0, 'verde': 0, 'gris': 0}
+    salud_resumen_provs = {'negro': set(), 'rojo': set(), 'amarillo': set(), 'verde': set(), 'gris': set()}
+
     for r in rows:
         is_nc = is_nc_comprobante(r.get('tipo_comprobante'))
         r['is_nc'] = is_nc
         pkey = get_provider_key(r.get('nro_doc_emisor'), r.get('denominacion_emisor'))
         r['provider_key'] = pkey
+        h_info = health_map.get(pkey) or default_health
+        r['salud_proveedor'] = h_info
+        h_color = h_info.get('color', 'gris')
+        if h_color in salud_resumen_rows:
+            salud_resumen_rows[h_color] += 1
+            if pkey:
+                salud_resumen_provs[h_color].add(pkey)
         r['comprobante_fmt'] = format_comprobante_label(r.get('punto_venta'), r.get('nro_comprobante'))
         c_cuit_d = normalize_cuit(r.get('nro_doc_emisor'))
         c_nom_l = str(r.get('denominacion_emisor') or '').strip().lower()
@@ -2681,7 +2825,11 @@ def enrich_and_summarize_arca_rows(conn, rows, mes=None, sucursal=None):
             "pagos_por_metodo": pagos_por_metodo,
             "pagos_por_categoria": pagos_por_categoria
         },
-        "nc_stock_por_proveedor": stock_map
+        "nc_stock_por_proveedor": stock_map,
+        "salud_proveedores_resumen": {
+            "comprobantes": salud_resumen_rows,
+            "proveedores": {k: len(v) for k, v in salud_resumen_provs.items()},
+        },
     }
 
 

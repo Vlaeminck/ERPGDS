@@ -539,6 +539,214 @@
             gap: 6px;
         }
 
+        /* ==========================================
+           SEMÁFORO DE SALUD DEL PROVEEDOR (100% CSS)
+           ========================================== */
+        .prov-health-wrap {
+            display: inline-flex;
+            align-items: center;
+            gap: 10px;
+            max-width: 100%;
+        }
+
+        .prov-health-dot {
+            display: inline-block;
+            width: 11px;
+            height: 11px;
+            border-radius: 50%;
+            flex-shrink: 0;
+            cursor: pointer;
+            transition: transform 0.14s ease, box-shadow 0.14s ease;
+            box-sizing: border-box;
+        }
+
+        .prov-health-dot:hover {
+            transform: scale(1.26);
+        }
+
+        .prov-health-dot.health-verde {
+            background: #16a34a;
+            box-shadow: 0 0 0 3px rgba(22, 163, 74, 0.16);
+        }
+
+        .prov-health-dot.health-amarillo {
+            background: #eab308;
+            box-shadow: 0 0 0 3px rgba(234, 179, 8, 0.24);
+        }
+
+        .prov-health-dot.health-rojo {
+            background: #dc2626;
+            box-shadow: 0 0 0 3px rgba(220, 38, 38, 0.18);
+        }
+
+        .prov-health-dot.health-negro {
+            background: #0f172a;
+            box-shadow: 0 0 0 2px #ffffff, 0 0 0 3.6px #dc2626;
+        }
+
+        .prov-health-dot.health-gris {
+            width: 8px;
+            height: 8px;
+            margin: 0 1.5px;
+            background: #cbd5e1;
+            border: 1px solid #94a3b8;
+            box-shadow: none;
+        }
+
+        .prov-health-filter-bar {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            flex-wrap: wrap;
+            gap: 8px;
+            margin-bottom: 0.9rem;
+            padding: 0.48rem 0.78rem;
+            background: #f8fafc;
+            border: 1px solid #e2e8f0;
+            border-radius: 10px;
+        }
+
+        .prov-health-pills-group {
+            display: flex;
+            align-items: center;
+            gap: 6px;
+            flex-wrap: wrap;
+        }
+
+        .prov-health-pill {
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+            padding: 4px 10px;
+            border-radius: 999px;
+            border: 1px solid #cbd5e1;
+            background: #ffffff;
+            color: #334155;
+            font-size: 0.76rem;
+            font-weight: 700;
+            cursor: pointer;
+            transition: all 0.14s ease;
+            line-height: 1.2;
+        }
+
+        .prov-health-pill:hover {
+            background: #f1f5f9;
+            border-color: #94a3b8;
+            color: #0f172a;
+        }
+
+        .prov-health-pill.active {
+            background: #0f172a;
+            color: #ffffff;
+            border-color: #0f172a;
+            box-shadow: 0 1px 4px rgba(15, 23, 42, 0.18);
+        }
+
+        .prov-health-pill .pill-dot {
+            display: inline-block;
+            width: 9px;
+            height: 9px;
+            border-radius: 50%;
+            flex-shrink: 0;
+            box-sizing: border-box;
+        }
+
+        .prov-health-pill .pill-dot.health-verde { background: #16a34a; }
+        .prov-health-pill .pill-dot.health-amarillo { background: #eab308; }
+        .prov-health-pill .pill-dot.health-rojo { background: #dc2626; }
+        .prov-health-pill .pill-dot.health-negro { background: #0f172a; box-shadow: 0 0 0 1.5px #ffffff, 0 0 0 2.5px #dc2626; }
+        .prov-health-pill .pill-dot.health-gris { background: #cbd5e1; border: 1px solid #94a3b8; }
+
+        .prov-health-pill .pill-count {
+            background: #f1f5f9;
+            color: #475569;
+            font-size: 0.69rem;
+            font-weight: 800;
+            padding: 1px 6px;
+            border-radius: 999px;
+            min-width: 18px;
+            text-align: center;
+        }
+
+        .prov-health-pill.active .pill-count {
+            background: rgba(255, 255, 255, 0.2);
+            color: #ffffff;
+        }
+
+        .prov-health-tooltip {
+            position: fixed;
+            z-index: 9999;
+            pointer-events: none;
+            opacity: 0;
+            transform: translateY(4px) scale(0.98);
+            transition: opacity 0.12s ease, transform 0.12s ease;
+            width: 288px;
+            max-width: calc(100vw - 24px);
+            background: #ffffff;
+            color: #0f172a;
+            border: 1px solid #cbd5e1;
+            border-radius: 12px;
+            box-shadow: 0 14px 34px rgba(15, 23, 42, 0.16), 0 2px 8px rgba(15, 23, 42, 0.06);
+            overflow: hidden;
+            font-family: 'Albert Sans', -apple-system, BlinkMacSystemFont, sans-serif;
+        }
+
+        .prov-health-tooltip.visible {
+            opacity: 1;
+            transform: translateY(0) scale(1);
+        }
+
+        .prov-health-tt-head {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 8px;
+            padding: 0.6rem 0.8rem 0.52rem;
+            background: #f8fafc;
+            border-bottom: 1px solid #e2e8f0;
+        }
+
+        .prov-health-tt-body {
+            padding: 0.62rem 0.8rem;
+            display: flex;
+            flex-direction: column;
+            gap: 5px;
+            font-size: 0.76rem;
+            color: #475569;
+            font-weight: 600;
+        }
+
+        .prov-health-tt-body strong {
+            color: #0f172a;
+            font-weight: 800;
+        }
+
+        .prov-health-tt-row {
+            display: flex;
+            justify-content: space-between;
+            align-items: baseline;
+            gap: 8px;
+        }
+
+        .prov-health-tt-months {
+            margin-top: 2px;
+            padding-top: 5px;
+            border-top: 1px dashed #e2e8f0;
+            font-size: 0.71rem;
+            color: #475569;
+            line-height: 1.4;
+            word-break: break-word;
+        }
+
+        .prov-health-tt-foot {
+            padding: 0.4rem 0.8rem;
+            background: #eff6ff;
+            border-top: 1px solid #dbeafe;
+            color: #1d4ed8;
+            font-size: 0.71rem;
+            font-weight: 700;
+        }
+
         .rubro-insight-card {
             display: flex;
             align-items: flex-start;
@@ -1293,6 +1501,41 @@
                         <input type="file" id="input-import-excel-cloud" accept=".xlsx, .xls" style="display: none;"
                             onchange="handleImportArcaExcelCloud(event)">
                     </div>
+                </div>
+
+                <!-- Barra de Filtro Rápido por Semáforo de Salud del Proveedor (100% CSS) -->
+                <div id="arca-health-filter-bar" class="prov-health-filter-bar">
+                    <div class="prov-health-pills-group" role="group" aria-label="Filtrar compras por salud del proveedor">
+                        <span style="font-size: 0.74rem; font-weight: 800; color: #475569; text-transform: uppercase; letter-spacing: 0.03em; margin-right: 2px;">
+                            <i class="fa-solid fa-heart-pulse" style="color: #0284c7;"></i> Salud Proveedor:
+                        </span>
+                        <button type="button" id="btn-health-all" class="prov-health-pill active" onclick="setArcaHealthFilter('all')">
+                            Todos <span id="health-cnt-all" class="pill-count">0</span>
+                        </button>
+                        <button type="button" id="btn-health-negro" class="prov-health-pill" onclick="setArcaHealthFilter('negro')"
+                            title="Deuda crónica: más de 3 facturas impagas acumuladas en todos los meses">
+                            <span class="pill-dot health-negro"></span> Crítico (&gt;3) <span id="health-cnt-negro" class="pill-count">0</span>
+                        </button>
+                        <button type="button" id="btn-health-rojo" class="prov-health-pill" onclick="setArcaHealthFilter('rojo')"
+                            title="Proveedor importante con 3 facturas impagas">
+                            <span class="pill-dot health-rojo"></span> Rojo (3) <span id="health-cnt-rojo" class="pill-count">0</span>
+                        </button>
+                        <button type="button" id="btn-health-amarillo" class="prov-health-pill" onclick="setArcaHealthFilter('amarillo')"
+                            title="Proveedor importante con 2 facturas impagas">
+                            <span class="pill-dot health-amarillo"></span> Amarillo (2) <span id="health-cnt-amarillo" class="pill-count">0</span>
+                        </button>
+                        <button type="button" id="btn-health-verde" class="prov-health-pill" onclick="setArcaHealthFilter('verde')"
+                            title="Proveedor importante al día (0 o 1 factura pendiente)">
+                            <span class="pill-dot health-verde"></span> Al día <span id="health-cnt-verde" class="pill-count">0</span>
+                        </button>
+                        <button type="button" id="btn-health-gris" class="prov-health-pill" onclick="setArcaHealthFilter('gris')"
+                            title="Proveedor eventual sin peso recurrente (< 2 fact/mes promedio y < 3 en el mes)">
+                            <span class="pill-dot health-gris"></span> Eventual <span id="health-cnt-gris" class="pill-count">0</span>
+                        </button>
+                    </div>
+                    <span style="font-size: 0.72rem; color: #64748b; font-weight: 600;">
+                        Peso máx. 3 fact/mes · Pasá el cursor sobre un indicador para ver el detalle
+                    </span>
                 </div>
 
                 <!-- Data Table -->
@@ -4142,8 +4385,8 @@
     </div>
 
     <!-- Scripts -->
-    <script src="/static/js/auto_categoria.js?v=20261201b"></script>
-    <script src="/static/js/stakeholders.js?v=20261201b"></script>
+    <script src="/static/js/auto_categoria.js?v=20261207"></script>
+    <script src="/static/js/stakeholders.js?v=20261207"></script>
 </body>
 
 </html>

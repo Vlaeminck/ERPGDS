@@ -1880,7 +1880,8 @@ def api_arca_compras():
         "compras": rows,
         "alias_map": alias_map,
         "resumen": enriched["resumen"],
-        "nc_stock_por_proveedor": enriched["nc_stock_por_proveedor"]
+        "nc_stock_por_proveedor": enriched["nc_stock_por_proveedor"],
+        "salud_proveedores_resumen": enriched.get("salud_proveedores_resumen", {})
     })
 
 

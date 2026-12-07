@@ -526,9 +526,176 @@ function sortArcaCloud(key) {
     renderArcaCloudTable();
 }
 
+let arcaHealthFilter = 'all'; // 'all' | 'negro' | 'rojo' | 'amarillo' | 'verde' | 'gris'
+let arcaHealthByKey = new Map();
+
+function formatMesCortoAR(ym) {
+    if (!ym || ym.length < 7) return ym || '';
+    const meses = ['Ene', 'Feb', 'Mar', 'Abr', 'May', 'Jun', 'Jul', 'Ago', 'Sep', 'Oct', 'Nov', 'Dic'];
+    const parts = ym.split('-');
+    const mIdx = parseInt(parts[1], 10) - 1;
+    return (mIdx >= 0 && mIdx < 12) ? `${meses[mIdx]} ${parts[0]}` : ym;
+}
+
+function setArcaHealthFilter(color) {
+    const valid = ['all', 'negro', 'rojo', 'amarillo', 'verde', 'gris'];
+    arcaHealthFilter = valid.includes(color) ? color : 'all';
+    valid.forEach(c => {
+        const btn = document.getElementById(`btn-health-${c}`);
+        if (btn) btn.classList.toggle('active', c === arcaHealthFilter);
+    });
+    hideProvHealthTooltip();
+    renderArcaCloudTable();
+}
+
+function updateArcaHealthFilterCounts(baseList) {
+    const counts = { all: 0, negro: 0, rojo: 0, amarillo: 0, verde: 0, gris: 0 };
+    (baseList || []).forEach(c => {
+        counts.all += 1;
+        const col = (c.salud_proveedor && c.salud_proveedor.color) ? c.salud_proveedor.color : 'gris';
+        if (counts[col] !== undefined) counts[col] += 1;
+    });
+    Object.keys(counts).forEach(k => {
+        const el = document.getElementById(`health-cnt-${k}`);
+        if (el) el.textContent = counts[k];
+    });
+}
+
+function getOrCreateProvHealthTooltipEl() {
+    let el = document.getElementById('prov-health-ext-tooltip');
+    if (!el && document.body) {
+        el = document.createElement('div');
+        el.id = 'prov-health-ext-tooltip';
+        el.className = 'prov-health-tooltip';
+        document.body.appendChild(el);
+        window.addEventListener('scroll', hideProvHealthTooltip, { passive: true });
+    }
+    return el;
+}
+
+function hideProvHealthTooltip() {
+    const el = document.getElementById('prov-health-ext-tooltip');
+    if (el) el.classList.remove('visible');
+}
+
+function showProvHealthTooltip(evt, dotEl) {
+    if (!dotEl) return;
+    const pkey = dotEl.getAttribute('data-health-pkey') || '';
+    const rawName = dotEl.getAttribute('data-health-name') || '';
+    const h = arcaHealthByKey.get(pkey);
+    const tooltipEl = getOrCreateProvHealthTooltipEl();
+    if (!tooltipEl || !h) return;
+
+    const color = h.color || 'gris';
+    const alias = aliasMap[rawName] || aliasMap[rawName.toUpperCase()] || aliasMap[rawName.toLowerCase()] || '';
+    const displayTitle = alias || rawName || 'Proveedor';
+    const avgTxt = Number(h.promedio_mensual || 0).toFixed(2).replace('.', ',');
+    const pesoTxt = h.tiene_peso ? `Peso ${Number(h.peso || 0).toFixed(1).replace('.0', '')}/3` : 'Eventual';
+
+    const pillStyleMap = {
+        negro: 'background: #0f172a; color: #ffffff; border: 1px solid #dc2626;',
+        rojo: 'background: #fef2f2; color: #b91c1c; border: 1px solid #fecaca;',
+        amarillo: 'background: #fffbeb; color: #b45309; border: 1px solid #fde68a;',
+        verde: 'background: #ecfdf5; color: #047857; border: 1px solid #a7f3d0;',
+        gris: 'background: #f1f5f9; color: #475569; border: 1px solid #cbd5e1;',
+    };
+    const pillStyle = pillStyleMap[color] || pillStyleMap.gris;
+
+    const pendMesList = Array.isArray(h.pendientes_por_mes) ? h.pendientes_por_mes : [];
+    const monthsDetailHtml = pendMesList.length > 0
+        ? `<div class="prov-health-tt-months">
+            <div style="font-weight: 800; color: #334155; margin-bottom: 2px;">Impagas por mes:</div>
+            ${pendMesList.map(m => `<span style="display: inline-block; margin-right: 6px;"><strong>${escapeHtml(formatMesCortoAR(m.mes))}:</strong> ${m.cantidad}</span>`).join('')}
+           </div>`
+        : '';
+
+    tooltipEl.innerHTML = `
+        <div class="prov-health-tt-head">
+            <div style="display: inline-flex; align-items: center; gap: 8px; min-width: 0;">
+                <span class="prov-health-dot health-${escapeHtml(color)}" style="cursor: default;"></span>
+                <div style="min-width: 0;">
+                    <div style="font-weight: 800; font-size: 0.83rem; color: #0f172a; line-height: 1.2;">${escapeHtml(h.label || 'Salud')}</div>
+                    <div style="font-size: 0.72rem; color: #64748b; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 175px;">${escapeHtml(displayTitle)}</div>
+                </div>
+            </div>
+            <span style="font-size: 0.69rem; font-weight: 800; padding: 2px 7px; border-radius: 999px; white-space: nowrap; ${pillStyle}">${escapeHtml(pesoTxt)}</span>
+        </div>
+        <div class="prov-health-tt-body">
+            <div class="prov-health-tt-row">
+                <span>Frecuencia promedio:</span>
+                <strong>${avgTxt} fact/mes (${h.meses_activos || 0}m)</strong>
+            </div>
+            <div class="prov-health-tt-row">
+                <span>Facturas en este período:</span>
+                <strong>${h.facturas_mes || 0} (${h.pendientes_mes || 0} impaga${(h.pendientes_mes || 0) === 1 ? '' : 's'})</strong>
+            </div>
+            <div class="prov-health-tt-row">
+                <span>Impagas totales (todos los meses):</span>
+                <strong style="color: ${h.pendientes_total > 3 ? '#dc2626' : (h.pendientes_total >= 2 ? '#b45309' : '#059669')};">${h.pendientes_total || 0}</strong>
+            </div>
+            ${Number(h.pendientes_monto || 0) > 0 ? `
+                <div class="prov-health-tt-row">
+                    <span>Deuda impaga acumulada:</span>
+                    <strong>${formatCurrency(h.pendientes_monto)}</strong>
+                </div>
+            ` : ''}
+            ${monthsDetailHtml}
+        </div>
+        <div class="prov-health-tt-foot">
+            <i class="fa-solid fa-filter"></i> Clic para filtrar las facturas de este proveedor
+        </div>
+    `;
+
+    const rect = dotEl.getBoundingClientRect();
+    const ttW = tooltipEl.offsetWidth || 288;
+    const ttH = tooltipEl.offsetHeight || 160;
+    let left = rect.right + 12;
+    if (left + ttW > window.innerWidth - 12) {
+        left = rect.left - ttW - 12;
+    }
+    left = Math.max(12, Math.min(left, window.innerWidth - ttW - 12));
+
+    let top = rect.top - 16;
+    if (top + ttH > window.innerHeight - 12) {
+        top = Math.max(12, window.innerHeight - ttH - 12);
+    }
+    if (top < 12) top = 12;
+
+    tooltipEl.style.left = `${Math.round(left)}px`;
+    tooltipEl.style.top = `${Math.round(top)}px`;
+    tooltipEl.classList.add('visible');
+}
+
+function filterArcaBySupplierFromHealth(evt, dotEl) {
+    if (evt) evt.stopPropagation();
+    hideProvHealthTooltip();
+    if (!dotEl) return;
+    const rawName = (dotEl.getAttribute('data-health-name') || '').trim();
+    const searchInput = document.getElementById('arca-cloud-search-provider');
+    if (!searchInput || !rawName) return;
+    const alias = (aliasMap[rawName] || aliasMap[rawName.toUpperCase()] || aliasMap[rawName.toLowerCase()] || '').trim();
+    const targetTerm = alias || rawName;
+    if (normalizeSearchText(searchInput.value) === normalizeSearchText(targetTerm)) {
+        searchInput.value = '';
+    } else {
+        searchInput.value = targetTerm;
+    }
+    renderArcaCloudTable();
+}
+
 function renderArcaCloudTable() {
     const tbody = document.getElementById('tbl-arca-cloud-body');
     if (!tbody) return;
+    hideProvHealthTooltip();
+
+    // Indexar mapa de salud en memoria por provider_key para tooltips sin inflar el HTML
+    arcaHealthByKey = new Map();
+    (arcaData || []).forEach(c => {
+        const pk = c.provider_key || String(c.denominacion_emisor || '').trim().toLowerCase();
+        if (pk && c.salud_proveedor && !arcaHealthByKey.has(pk)) {
+            arcaHealthByKey.set(pk, c.salud_proveedor);
+        }
+    });
 
     const filterVal = document.getElementById('arca-cloud-filter') ? document.getElementById('arca-cloud-filter').value : 'all';
     const searchInput = document.getElementById('arca-cloud-search-provider');
@@ -575,6 +742,16 @@ function renderArcaCloudTable() {
                 imp.includes(searchTerm) ||
                 estado.includes(searchTerm) ||
                 met.includes(searchTerm);
+        });
+    }
+
+    // Actualizar contadores en los pills de semáforo antes de aplicar el filtro por color
+    updateArcaHealthFilterCounts(filtered);
+
+    if (arcaHealthFilter && arcaHealthFilter !== 'all') {
+        filtered = filtered.filter(c => {
+            const col = (c.salud_proveedor && c.salud_proveedor.color) ? c.salud_proveedor.color : 'gris';
+            return col === arcaHealthFilter;
         });
     }
 
@@ -795,10 +972,25 @@ function renderArcaCloudTable() {
             ? 'text-align: right; font-weight: 800; font-size: 0.9rem; color: #94a3b8; text-decoration: line-through;'
             : `text-align: right; font-weight: 800; font-size: 0.9rem; color: ${esNC ? '#dc2626' : '#0f172a'};`;
 
+        const hInfo = c.salud_proveedor || { color: 'gris', label: 'Proveedor eventual' };
+        const hColor = hInfo.color || 'gris';
+        const hKey = c.provider_key || String(c.denominacion_emisor || '').trim().toLowerCase();
+
         return `
             <tr style="${rowBg}">
                 <td style="font-family: monospace; font-size: 0.82rem;">${escapeHtml(c.fecha_emision || '-')}${retroTag}</td>
-                <td>${supplierHtml}${ncTag}</td>
+                <td>
+                    <div class="prov-health-wrap">
+                        <span class="prov-health-dot health-${escapeHtml(hColor)}"
+                            data-health-pkey="${escapeHtml(hKey)}"
+                            data-health-name="${escapeHtml(c.denominacion_emisor || '')}"
+                            onmouseenter="showProvHealthTooltip(event, this)"
+                            onmouseleave="hideProvHealthTooltip()"
+                            onclick="filterArcaBySupplierFromHealth(event, this)"
+                            aria-label="${escapeHtml(hInfo.label || 'Salud del proveedor')}"></span>
+                        <div style="min-width: 0;">${supplierHtml}${ncTag}</div>
+                    </div>
+                </td>
                 <td style="${ivaStyle}">${formatCurrency(c.total_iva)}</td>
                 <td style="${totalStyle}">${formatCurrency(c.imp_total)}</td>
                 <td style="text-align: center;">${catBadge}</td>
@@ -7786,6 +7978,10 @@ const dirtyAliasIds = new Set();
                 window.handleImportProveedoresFile = handleImportProveedoresFile;
                 window.closeImportProveedoresModal = closeImportProveedoresModal;
                 window.confirmImportProveedoresExcel = confirmImportProveedoresExcel;
+                window.setArcaHealthFilter = setArcaHealthFilter;
+                window.showProvHealthTooltip = showProvHealthTooltip;
+                window.hideProvHealthTooltip = hideProvHealthTooltip;
+                window.filterArcaBySupplierFromHealth = filterArcaBySupplierFromHealth;
                 window.openModalPagoNoRegistrado = openModalPagoNoRegistrado;
                 window.closeModalPagoNoRegistrado = closeModalPagoNoRegistrado;
                 window.handleSavePagoNoRegistrado = handleSavePagoNoRegistrado;
