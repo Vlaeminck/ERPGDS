@@ -117,7 +117,7 @@ def get_suppliers():
     conn = db_manager.get_connection()
     cursor = conn.cursor()
     try:
-        cursor.execute("SELECT id, nombre, cuit, categoria, subcategoria, sucursal, alias, keywords, detalles FROM proveedores WHERE is_deleted = 0 ORDER BY nombre ASC")
+        cursor.execute("SELECT id, nombre, cuit, categoria, subcategoria, sucursal, alias, COALESCE(es_contrafactura, 0) AS es_contrafactura, keywords, detalles FROM proveedores WHERE is_deleted = 0 ORDER BY nombre ASC")
         rows = cursor.fetchall()
     finally:
         conn.close()
@@ -137,6 +137,7 @@ def get_suppliers():
             "subcategoria": r['subcategoria'] or '',
             "sucursal": db_manager.normalize_sucursal(r['sucursal']),
             "alias": r['alias'] or '',
+            "es_contrafactura": bool(r['es_contrafactura']),
             "arca_info": det.get("arca_clasificacion") if isinstance(det, dict) else None,
             "keywords": kw,
             "regex": det.get("invoice_regex", r"(\d{4,5}\s*-\s*\d{8})")
@@ -1727,11 +1728,35 @@ def _import_arca_csv_to_db(csv_folder, origen='Refrescar CSV'):
         if not content:
             continue
 
-        reader = csv_mod.reader(io.StringIO(content), delimiter=';')
+        # Detectar dinámicamente delimitador (';' vs ',') y fila de encabezados (saltando posible fila título)
+        sample_lines = [ln for ln in content.splitlines()[:10] if ln.strip()]
+        if not sample_lines:
+            continue
+        header_line_text = sample_lines[0]
+        for ln in sample_lines:
+            low = ln.lower()
+            if 'fecha' in low and ('emisor' in low or 'comprobante' in low or 'denominaci' in low):
+                header_line_text = ln
+                break
+        semi_cnt = header_line_text.count(';')
+        comma_cnt = header_line_text.count(',')
+        detected_delim = ';' if (semi_cnt >= comma_cnt and semi_cnt > 0) else ','
+
+        reader = csv_mod.reader(io.StringIO(content), delimiter=detected_delim)
         rows = list(reader)
         if not rows:
             continue
-        header = [col.strip().replace('\"', '').strip() for col in rows[0]]
+
+        header_idx = 0
+        for r_i, r_cand in enumerate(rows[:10]):
+            joined = " ".join(c.strip().lower() for c in r_cand)
+            if len(r_cand) >= 3 and 'fecha' in joined and ('emisor' in joined or 'comprobante' in joined or 'denominaci' in joined):
+                header_idx = r_i
+                break
+
+        header = [col.strip().replace('\"', '').strip() for col in rows[header_idx]]
+        if len(header) < 3:
+            continue
 
         def find_col(names):
             for n in names:
@@ -1750,18 +1775,23 @@ def _import_arca_csv_to_db(csv_folder, origen='Refrescar CSV'):
         idx_comp = find_col(['Número Desde', 'Numero Desde', 'Nro. Comprobante', 'Nro Comprobante'])
         idx_tipo = find_col(['Tipo de Comprobante', 'Tipo Comprobante', 'Tipo'])
 
-        for row in rows[1:]:
+        if idx_fecha < 0 or idx_nombre < 0 or idx_fecha == idx_nombre:
+            continue
+
+        for row in rows[header_idx + 1:]:
+            if len(row) < 3:
+                continue
             def get_val(idx, default=''):
                 if idx < 0 or idx >= len(row):
                     return default
                 return row[idx].strip().replace('"', '').strip()
 
             fecha_em = get_val(idx_fecha)
-            if not fecha_em:
+            if not fecha_em or len(fecha_em) > 20 or ',' in fecha_em:
                 continue
 
             mes = ''
-            for fmt in ('%d/%m/%Y', '%Y-%m-%d', '%d-%m-%Y'):
+            for fmt in ('%d/%m/%Y', '%Y-%m-%d', '%d-%m-%Y', '%d/%m/%y', '%d-%m-%y'):
                 try:
                     d = datetime.datetime.strptime(fecha_em, fmt)
                     mes = d.strftime('%Y-%m')
@@ -1769,10 +1799,14 @@ def _import_arca_csv_to_db(csv_folder, origen='Refrescar CSV'):
                     break
                 except Exception:
                     continue
+            if not mes:
+                continue
 
             pv = get_val(idx_pv)
             nro = get_val(idx_nro)
             nombre = get_val(idx_nombre)
+            if db_manager.is_malformed_arca_row({'fecha_emision': fecha_em, 'denominacion_emisor': nombre}):
+                continue
             cae = get_val(idx_cae)
             comp = get_val(idx_comp)
             tipo_comp = get_val(idx_tipo)
@@ -2763,6 +2797,7 @@ def api_proveedores_alias():
         categoria = data.get('categoria')
         subcategoria = data.get('subcategoria')
         sucursal = data.get('sucursal') if 'sucursal' in data else None
+        es_contrafactura = data.get('es_contrafactura') if 'es_contrafactura' in data else None
         allow_reset = bool(data.get('allow_reset_categoria', False))
         allow_reset_suc = bool(data.get('allow_reset_sucursal', False))
 
@@ -2785,7 +2820,8 @@ def api_proveedores_alias():
             subcategoria=clean_sub,
             allow_reset_categoria=allow_reset,
             sucursal=str(sucursal).strip() if sucursal is not None else None,
-            allow_reset_sucursal=allow_reset_suc
+            allow_reset_sucursal=allow_reset_suc,
+            es_contrafactura=es_contrafactura
         )
         if not updated and nombre and target_ref != nombre:
             updated = db_manager.update_supplier_meta(
@@ -2795,7 +2831,8 @@ def api_proveedores_alias():
                 subcategoria=clean_sub,
                 allow_reset_categoria=allow_reset,
                 sucursal=str(sucursal).strip() if sucursal is not None else None,
-                allow_reset_sucursal=allow_reset_suc
+                allow_reset_sucursal=allow_reset_suc,
+                es_contrafactura=es_contrafactura
             )
         if not updated:
             return jsonify({"success": False, "message": f"Proveedor '{nombre or prov_id}' no encontrado"}), 404

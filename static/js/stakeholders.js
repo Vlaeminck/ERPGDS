@@ -587,10 +587,13 @@ function showProvHealthTooltip(evt, dotEl) {
     if (!tooltipEl || !h) return;
 
     const color = h.color || 'gris';
+    const isCf = Boolean(h.es_contrafactura);
     const alias = aliasMap[rawName] || aliasMap[rawName.toUpperCase()] || aliasMap[rawName.toLowerCase()] || '';
     const displayTitle = alias || rawName || 'Proveedor';
     const avgTxt = Number(h.promedio_mensual || 0).toFixed(2).replace('.', ',');
-    const pesoTxt = h.tiene_peso ? `Peso ${Number(h.peso || 0).toFixed(1).replace('.0', '')}/3` : 'Eventual';
+    const pesoTxt = isCf
+        ? 'Contrafactura'
+        : (h.tiene_peso ? `Peso ${Number(h.peso || 0).toFixed(1).replace('.0', '')}/3` : 'Eventual');
 
     const pillStyleMap = {
         negro: 'background: #0f172a; color: #ffffff; border: 1px solid #dc2626;',
@@ -601,13 +604,23 @@ function showProvHealthTooltip(evt, dotEl) {
     };
     const pillStyle = pillStyleMap[color] || pillStyleMap.gris;
 
+    const cfNoticeHtml = isCf
+        ? `<div style="background: #f8fafc; border: 1px solid #cbd5e1; border-radius: 7px; padding: 6px 8px; font-size: 0.72rem; color: #334155; line-height: 1.38; margin-bottom: 2px;">
+            <strong>Excluido del semáforo crítico:</strong> marcado como contrafactura en la entrega o crédito/débito automático. Recordá imputar el método de pago cuando corresponda.
+           </div>`
+        : '';
+
     const pendMesList = Array.isArray(h.pendientes_por_mes) ? h.pendientes_por_mes : [];
     const monthsDetailHtml = pendMesList.length > 0
         ? `<div class="prov-health-tt-months">
-            <div style="font-weight: 800; color: #334155; margin-bottom: 2px;">Impagas por mes:</div>
+            <div style="font-weight: 800; color: #334155; margin-bottom: 2px;">${isCf ? 'Sin método de pago por mes:' : 'Impagas por mes:'}</div>
             ${pendMesList.map(m => `<span style="display: inline-block; margin-right: 6px;"><strong>${escapeHtml(formatMesCortoAR(m.mes))}:</strong> ${m.cantidad}</span>`).join('')}
            </div>`
         : '';
+
+    const pendColor = isCf
+        ? '#475569'
+        : (h.pendientes_total > 3 ? '#dc2626' : (h.pendientes_total >= 2 ? '#b45309' : '#059669'));
 
     tooltipEl.innerHTML = `
         <div class="prov-health-tt-head">
@@ -621,21 +634,22 @@ function showProvHealthTooltip(evt, dotEl) {
             <span style="font-size: 0.69rem; font-weight: 800; padding: 2px 7px; border-radius: 999px; white-space: nowrap; ${pillStyle}">${escapeHtml(pesoTxt)}</span>
         </div>
         <div class="prov-health-tt-body">
+            ${cfNoticeHtml}
             <div class="prov-health-tt-row">
                 <span>Frecuencia promedio:</span>
                 <strong>${avgTxt} fact/mes (${h.meses_activos || 0}m)</strong>
             </div>
             <div class="prov-health-tt-row">
                 <span>Facturas en este período:</span>
-                <strong>${h.facturas_mes || 0} (${h.pendientes_mes || 0} impaga${(h.pendientes_mes || 0) === 1 ? '' : 's'})</strong>
+                <strong>${h.facturas_mes || 0} (${h.pendientes_mes || 0} ${isCf ? 'sin imputar' : ('impaga' + ((h.pendientes_mes || 0) === 1 ? '' : 's'))})</strong>
             </div>
             <div class="prov-health-tt-row">
-                <span>Impagas totales (todos los meses):</span>
-                <strong style="color: ${h.pendientes_total > 3 ? '#dc2626' : (h.pendientes_total >= 2 ? '#b45309' : '#059669')};">${h.pendientes_total || 0}</strong>
+                <span>${isCf ? 'Pendientes de imputar pago (total):' : 'Impagas totales (todos los meses):'}</span>
+                <strong style="color: ${pendColor};">${h.pendientes_total || 0}</strong>
             </div>
             ${Number(h.pendientes_monto || 0) > 0 ? `
                 <div class="prov-health-tt-row">
-                    <span>Deuda impaga acumulada:</span>
+                    <span>${isCf ? 'Monto pendiente de imputación:' : 'Deuda impaga acumulada:'}</span>
                     <strong>${formatCurrency(h.pendientes_monto)}</strong>
                 </div>
             ` : ''}
@@ -660,6 +674,65 @@ function showProvHealthTooltip(evt, dotEl) {
         top = Math.max(12, window.innerHeight - ttH - 12);
     }
     if (top < 12) top = 12;
+
+    tooltipEl.style.left = `${Math.round(left)}px`;
+    tooltipEl.style.top = `${Math.round(top)}px`;
+    tooltipEl.classList.add('visible');
+}
+
+function getOrCreateContrafacturaTooltipEl() {
+    let el = document.getElementById('cf-info-ext-tooltip');
+    if (!el && document.body) {
+        el = document.createElement('div');
+        el.id = 'cf-info-ext-tooltip';
+        el.className = 'prov-health-tooltip';
+        el.style.width = '300px';
+        document.body.appendChild(el);
+        window.addEventListener('scroll', hideContrafacturaTooltip, { passive: true });
+    }
+    return el;
+}
+
+function hideContrafacturaTooltip() {
+    const el = document.getElementById('cf-info-ext-tooltip');
+    if (el) el.classList.remove('visible');
+}
+
+function showContrafacturaTooltip(evt, anchorEl) {
+    if (!anchorEl) return;
+    const tooltipEl = getOrCreateContrafacturaTooltipEl();
+    if (!tooltipEl) return;
+
+    const isRowToggle = anchorEl.classList && anchorEl.classList.contains('cf-toggle-label');
+    const isChecked = isRowToggle && anchorEl.classList.contains('is-checked');
+
+    tooltipEl.innerHTML = `
+        <div class="prov-health-tt-head">
+            <div style="display: inline-flex; align-items: center; gap: 7px;">
+                <span class="prov-health-dot health-gris" style="cursor: default;"></span>
+                <span style="font-weight: 800; font-size: 0.81rem; color: #0f172a;">Contrafactura / Automáticos</span>
+            </div>
+            ${isRowToggle ? `<span style="font-size: 0.68rem; font-weight: 800; padding: 2px 7px; border-radius: 999px; ${isChecked ? 'background: #f1f5f9; color: #334155; border: 1px solid #94a3b8;' : 'background: #ffffff; color: #64748b; border: 1px solid #cbd5e1;'}">${isChecked ? 'Activo' : 'Inactivo'}</span>` : ''}
+        </div>
+        <div class="prov-health-tt-body" style="line-height: 1.45;">
+            <div>Marcá esta casilla para proveedores con <strong>pago contrafactura en la entrega</strong>.</div>
+            <div>También sirve para marcar <strong>créditos o débitos automáticos</strong>.</div>
+            <div style="background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 7px; padding: 6px 8px; font-size: 0.72rem; color: #334155; margin-top: 2px;">
+                Al tildarlo, <strong>sale de la cuenta crítica del semáforo</strong> y queda en <strong>gris</strong> (recordá asignar el método de pago cuando corresponda).
+            </div>
+        </div>
+    `;
+
+    const rect = anchorEl.getBoundingClientRect();
+    const ttW = tooltipEl.offsetWidth || 300;
+    const ttH = tooltipEl.offsetHeight || 150;
+    let left = rect.left + (rect.width / 2) - (ttW / 2);
+    left = Math.max(12, Math.min(left, window.innerWidth - ttW - 12));
+
+    let top = rect.bottom + 8;
+    if (top + ttH > window.innerHeight - 12) {
+        top = Math.max(12, rect.top - ttH - 8);
+    }
 
     tooltipEl.style.left = `${Math.round(left)}px`;
     tooltipEl.style.top = `${Math.round(top)}px`;
@@ -976,9 +1049,13 @@ function renderArcaCloudTable() {
         const hColor = hInfo.color || 'gris';
         const hKey = c.provider_key || String(c.denominacion_emisor || '').trim().toLowerCase();
 
+        const rawFecha = String(c.fecha_emision || '-').trim();
+        const displayFecha = rawFecha.length > 16 ? rawFecha.substring(0, 10) : rawFecha;
+        const fechaTitleAttr = rawFecha !== displayFecha ? ` title="${escapeHtml(rawFecha)}"` : '';
+
         return `
             <tr style="${rowBg}">
-                <td style="font-family: monospace; font-size: 0.82rem;">${escapeHtml(c.fecha_emision || '-')}${retroTag}</td>
+                <td style="font-family: monospace; font-size: 0.82rem; width: 130px; max-width: 155px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;"${fechaTitleAttr}>${escapeHtml(displayFecha)}${retroTag}</td>
                 <td>
                     <div class="prov-health-wrap">
                         <span class="prov-health-dot health-${escapeHtml(hColor)}"
@@ -5811,7 +5888,8 @@ const dirtyAliasIds = new Set();
                                 normalizeSearchText(p.cuit).includes(term) ||
                                 normalizeSearchText(pCat).includes(term) ||
                                 normalizeSearchText(pSub).includes(term) ||
-                                normalizeSearchText(pSuc || 'sin asignar').includes(term);
+                                normalizeSearchText(pSuc || 'sin asignar').includes(term) ||
+                                (p.es_contrafactura && normalizeSearchText('contrafactura credito debito automatico').includes(term));
                             if (!matchText) return false;
                         }
 
@@ -5858,11 +5936,13 @@ const dirtyAliasIds = new Set();
                     const sucSelectId = `suc-select-${pId}`;
                     const catSelectId = `cat-select-${pId}`;
                     const subcatSelectId = `subcat-select-${pId}`;
+                    const cfCheckId = `cf-check-${pId}`;
                     const safeNombre = escapeHtml(p.nombre || '');
                     const currentAlias = escapeHtml(p.alias || '');
                     const currentSuc = (p.sucursal && String(p.sucursal).trim()) ? String(p.sucursal).trim() : '';
                     const currentCat = (p.categoria && String(p.categoria).trim()) ? String(p.categoria).trim() : 'General';
                     const currentSubcat = (p.subcategoria && String(p.subcategoria).trim()) ? String(p.subcategoria).trim() : '';
+                    const isContrafactura = Boolean(p.es_contrafactura);
                     const currentCatLower = currentCat.toLowerCase();
 
                     const sucStyle = getSucursalSelectStyle(currentSuc);
@@ -5901,7 +5981,7 @@ const dirtyAliasIds = new Set();
                     ${arcaChip}
                 </td>
                 <td>
-                    <select id="${sucSelectId}" class="form-control" style="font-size: 0.82rem; font-weight: 700; color: ${sucStyle.color}; background: ${sucStyle.bg}; padding: 0.25rem 0.5rem; border-radius: 6px; border: 1px solid ${sucStyle.border}; width: 100%; min-width: 125px;" onchange="onSucursalSelectChange(${pId})">
+                    <select id="${sucSelectId}" class="form-control" style="font-size: 0.82rem; font-weight: 700; color: ${sucStyle.color}; background: ${sucStyle.bg}; padding: 0.25rem 0.45rem; border-radius: 6px; border: 1px solid ${sucStyle.border}; width: 100%; min-width: 115px;" onchange="onSucursalSelectChange(${pId})">
                         <option value="" ${!currentSuc ? 'selected' : ''}>-- Sin asignar --</option>
                         <option value="Pinamar" ${currentSuc === 'Pinamar' ? 'selected' : ''}>🏖️ Pinamar</option>
                         <option value="Leloir" ${currentSuc === 'Leloir' ? 'selected' : ''}>🌳 Leloir</option>
@@ -5909,17 +5989,28 @@ const dirtyAliasIds = new Set();
                 </td>
                 <td style="font-family: monospace; color: #64748b; font-size: 0.82rem; white-space: nowrap;">${escapeHtml(p.cuit || '-')}</td>
                 <td>
-                    <select id="${catSelectId}" class="form-control" style="font-size: 0.82rem; font-weight: 700; color: #0f172a; background: ${catSelectBg}; padding: 0.25rem 0.5rem; border-radius: 6px; border: 1px solid ${catSelectBorder}; width: 100%; min-width: 130px;" onchange="onCategorySelectChange(${pId})">
+                    <select id="${catSelectId}" class="form-control" style="font-size: 0.82rem; font-weight: 700; color: #0f172a; background: ${catSelectBg}; padding: 0.25rem 0.45rem; border-radius: 6px; border: 1px solid ${catSelectBorder}; width: 100%; min-width: 120px;" onchange="onCategorySelectChange(${pId})">
                         ${catOptions}
                     </select>
                 </td>
                 <td>
-                    <select id="${subcatSelectId}" class="form-control" style="font-size: 0.82rem; font-weight: 600; color: #0f172a; padding: 0.25rem 0.5rem; border-radius: 6px; border: 1px solid #cbd5e1; width: 100%; min-width: 120px;" onchange="onSubcategorySelectChange(${pId})">
+                    <select id="${subcatSelectId}" class="form-control" style="font-size: 0.82rem; font-weight: 600; color: #0f172a; padding: 0.25rem 0.45rem; border-radius: 6px; border: 1px solid #cbd5e1; width: 100%; min-width: 115px;" onchange="onSubcategorySelectChange(${pId})">
                         ${subcatOptions}
                     </select>
                 </td>
                 <td>
                     <input type="text" id="${inputId}" class="form-control" placeholder="Ej: PEPE CONGELADOS" value="${currentAlias}" style="width: 100%; padding: 0.35rem 0.6rem; font-size: 0.85rem; font-weight: 700; color: #0f172a; border-radius: 6px; border: 1px solid #cbd5e1;" oninput="markAliasRowDirty(${pId})" onkeydown="if(event.key==='Enter'){ event.preventDefault(); saveProveedorAlias(${pId}); }">
+                </td>
+                <td style="text-align: center; vertical-align: middle;">
+                    <label class="cf-toggle-label ${isContrafactura ? 'is-checked' : ''}"
+                           for="${cfCheckId}"
+                           onmouseenter="showContrafacturaTooltip(event, this)"
+                           onmouseleave="hideContrafacturaTooltip()"
+                           title="Contrafactura en la entrega / Crédito automático: excluye del semáforo crítico (queda en gris)">
+                        <input type="checkbox" id="${cfCheckId}" class="cf-checkbox" ${isContrafactura ? 'checked' : ''}
+                               onchange="onContrafacturaToggle(${pId})"
+                               aria-label="Contrafactura o crédito automático para ${safeNombre}">
+                    </label>
                 </td>
                 <td style="text-align: center; white-space: nowrap;">
                     <div style="display: inline-flex; align-items: center; gap: 5px; justify-content: center;">
@@ -6016,7 +6107,7 @@ const dirtyAliasIds = new Set();
                     aliasRenderedCount = 0;
 
                     if (aliasCurrentRenderList.length === 0) {
-                        tbody.innerHTML = `<tr><td colspan="7" style="text-align:center; color: #64748b; padding: 2rem;">No se encontraron proveedores coincidentes con los filtros aplicados.</td></tr>`;
+                        tbody.innerHTML = `<tr><td colspan="8" style="text-align:center; color: #64748b; padding: 2rem;">No se encontraron proveedores coincidentes con los filtros aplicados.</td></tr>`;
                         updateAliasPaginationBar();
                         return;
                     }
@@ -6070,6 +6161,16 @@ const dirtyAliasIds = new Set();
                     saveProveedorAlias(pId, { autoSave: true, categoryExplicitChange: false });
                 }
 
+                function onContrafacturaToggle(provId) {
+                    const pId = Number(provId);
+                    const cfCheck = document.getElementById(`cf-check-${pId}`);
+                    if (!cfCheck) return;
+                    const lbl = cfCheck.closest('.cf-toggle-label');
+                    if (lbl) lbl.classList.toggle('is-checked', Boolean(cfCheck.checked));
+                    hideContrafacturaTooltip();
+                    saveProveedorAlias(pId, { autoSave: true, contrafacturaExplicitChange: true });
+                }
+
                 function saveProveedorAlias(provIdOrName, optionsOrInputId = {}) {
                     // Soportar llamada moderna por provId numérico y compatibilidad con firma antigua
                     let provObj = null;
@@ -6109,11 +6210,13 @@ const dirtyAliasIds = new Set();
                     const sucSelect = document.getElementById(`suc-select-${pId}`);
                     const catSelect = document.getElementById(`cat-select-${pId}`);
                     const subcatSelect = document.getElementById(`subcat-select-${pId}`);
+                    const cfCheck = document.getElementById(`cf-check-${pId}`);
 
                     const newAlias = input ? input.value.trim() : (provObj.alias || '');
                     const selectedSuc = sucSelect ? sucSelect.value.trim() : (provObj.sucursal || '');
                     const selectedCat = catSelect ? (catSelect.value.trim() || 'General') : (provObj.categoria || 'General');
                     const selectedSubcat = subcatSelect ? subcatSelect.value.trim() : (provObj.subcategoria || '');
+                    const selectedCf = cfCheck ? Boolean(cfCheck.checked) : Boolean(provObj.es_contrafactura);
                     const prevCat = (provObj.categoria || 'General').trim();
                     const prevSuc = (provObj.sucursal || '').trim();
 
@@ -6149,17 +6252,31 @@ const dirtyAliasIds = new Set();
                                 categoria: selectedCat,
                                 subcategoria: selectedSubcat,
                                 sucursal: selectedSuc,
+                                es_contrafactura: selectedCf,
                                 allow_reset_categoria: allowResetCategoria,
                                 allow_reset_sucursal: allowResetSucursal
                             })
                         });
                         const data = await res.json();
                         if (data.success) {
+                            const backendSupportsCf = Boolean(
+                                data.proveedor && Object.prototype.hasOwnProperty.call(data.proveedor, 'es_contrafactura')
+                            );
+                            if (opts.contrafacturaExplicitChange && !backendSupportsCf) {
+                                if (cfCheck) {
+                                    cfCheck.checked = Boolean(provObj.es_contrafactura);
+                                    const cfLbl = cfCheck.closest('.cf-toggle-label');
+                                    if (cfLbl) cfLbl.classList.toggle('is-checked', Boolean(provObj.es_contrafactura));
+                                }
+                                showToast('El servidor en ejecución tiene una versión anterior en memoria. Reiniciá el servidor para guardar Contrafactura.', 'error');
+                                return;
+                            }
                             const saved = data.proveedor || {
                                 alias: newAlias,
                                 categoria: selectedCat,
                                 subcategoria: selectedSubcat,
-                                sucursal: selectedSuc
+                                sucursal: selectedSuc,
+                                es_contrafactura: selectedCf
                             };
                             dirtyAliasIds.delete(pId);
                             aliasMap[provObj.nombre] = saved.alias || '';
@@ -6167,8 +6284,16 @@ const dirtyAliasIds = new Set();
                             provObj.categoria = saved.categoria || 'General';
                             provObj.subcategoria = saved.subcategoria || '';
                             provObj.sucursal = saved.sucursal || '';
+                            if (backendSupportsCf || !data.proveedor) {
+                                provObj.es_contrafactura = Boolean(saved.es_contrafactura);
+                            }
 
-                            // Sincronizar los desplegables con el valor autoritativo guardado en SQLite
+                            // Sincronizar los desplegables y el tilde con el valor autoritativo guardado en SQLite
+                            if (cfCheck) {
+                                cfCheck.checked = provObj.es_contrafactura;
+                                const cfLbl = cfCheck.closest('.cf-toggle-label');
+                                if (cfLbl) cfLbl.classList.toggle('is-checked', provObj.es_contrafactura);
+                            }
                             if (sucSelect) {
                                 sucSelect.value = provObj.sucursal;
                                 const st = getSucursalSelectStyle(provObj.sucursal);
@@ -6195,7 +6320,14 @@ const dirtyAliasIds = new Set();
                                 subcatSelect.value = provObj.subcategoria;
                             }
 
-                            if (opts.sucursalExplicitChange) {
+                            if (opts.contrafacturaExplicitChange) {
+                                showToast(
+                                    provObj.es_contrafactura
+                                        ? `${provObj.nombre}: Contrafactura / Automático activado (semáforo en gris)`
+                                        : `${provObj.nombre}: Contrafactura desactivado (vuelve al semáforo)`,
+                                    'success'
+                                );
+                            } else if (opts.sucursalExplicitChange) {
                                 showToast(provObj.sucursal ? `Sucursal guardada: ${provObj.sucursal}` : `Sucursal quitada (Sin asignar)`, 'success');
                             } else if (opts.autoSave) {
                                 showToast(`Rubro guardado: ${provObj.categoria}${provObj.subcategoria ? ' > ' + provObj.subcategoria : ''}`, 'success');
@@ -6203,8 +6335,10 @@ const dirtyAliasIds = new Set();
                                 showToast(`Datos guardados para ${provObj.nombre}`, 'success');
                             }
 
-                            // Refrescar vistas que dependen de la sucursal o categoría del proveedor
-                            if (opts.sucursalExplicitChange || (currentSucursal && currentSucursal !== 'all')) {
+                            // Refrescar vistas que dependen de la sucursal, categoría o estado contrafactura del proveedor
+                            if (opts.contrafacturaExplicitChange) {
+                                fetchArcaComprasCloud();
+                            } else if (opts.sucursalExplicitChange || (currentSucursal && currentSucursal !== 'all')) {
                                 fetchArcaComprasCloud();
                                 loadPagosNoRegistradosCloud();
                             } else {
@@ -7981,6 +8115,9 @@ const dirtyAliasIds = new Set();
                 window.setArcaHealthFilter = setArcaHealthFilter;
                 window.showProvHealthTooltip = showProvHealthTooltip;
                 window.hideProvHealthTooltip = hideProvHealthTooltip;
+                window.showContrafacturaTooltip = showContrafacturaTooltip;
+                window.hideContrafacturaTooltip = hideContrafacturaTooltip;
+                window.onContrafacturaToggle = onContrafacturaToggle;
                 window.filterArcaBySupplierFromHealth = filterArcaBySupplierFromHealth;
                 window.openModalPagoNoRegistrado = openModalPagoNoRegistrado;
                 window.closeModalPagoNoRegistrado = closeModalPagoNoRegistrado;

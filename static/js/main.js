@@ -4176,9 +4176,12 @@ document.addEventListener('DOMContentLoaded', () => {
             const shortDenom = denom.length > 25 ? denom.substring(0, 22) + '...' : denom;
             const supplierTitle = invTooltip ? `${escapeHtml(invTooltip)}&#10;${denom}` : denom;
 
+            const rawFecha = String(c.fecha_emision || '-').trim();
+            const displayFecha = rawFecha.length > 16 ? rawFecha.substring(0, 10) : rawFecha;
+
             return `
                 <tr style="${rowBg}" ${invAttr}>
-                    <td style="font-family: monospace; font-size: 0.82rem;" ${invAttr}>${escapeHtml(c.fecha_emision || '-')}${retroTag}</td>
+                    <td style="font-family: monospace; font-size: 0.82rem; width: 130px; max-width: 155px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;" ${invAttr}>${escapeHtml(displayFecha)}${retroTag}</td>
                     <td title="${supplierTitle}"><strong>${shortDenom}</strong>${ncTag}</td>
                     <td style="text-align: right; color: ${esTachada ? '#94a3b8; text-decoration: line-through' : (esNC ? '#ef4444' : '#f59e0b')};" ${invAttr}>${formatCurrency(c.total_iva)}</td>
                     <td style="${amountStyle}" ${invAttr}>${formatCurrency(c.imp_total)}</td>

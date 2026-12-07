@@ -266,6 +266,10 @@ def push_local_changes(_already_locked=False):
                                     suc_ts = r_dict.get('updated_at') or now_iso
                                     cursor.execute("UPDATE proveedores SET sucursal_updated_at = ? WHERE id = ?", (suc_ts, r_dict['id']))
                                     r_dict['sucursal_updated_at'] = suc_ts
+                                if int(r_dict.get('es_contrafactura') or 0) and not r_dict.get('contrafactura_updated_at'):
+                                    cf_ts = r_dict.get('updated_at') or now_iso
+                                    cursor.execute("UPDATE proveedores SET contrafactura_updated_at = ? WHERE id = ?", (cf_ts, r_dict['id']))
+                                    r_dict['contrafactura_updated_at'] = cf_ts
                             elif table == 'categorias_gastos' and r_dict.get('padre_id') and not r_dict.get('padre_nombre'):
                                 cursor.execute("SELECT nombre FROM categorias_gastos WHERE id = ?", (r_dict['padre_id'],))
                                 prow = cursor.fetchone()
@@ -356,6 +360,69 @@ def delete_document(table, doc_uuid):
         print(f"[FirebaseSync] Error eliminando documento {doc_uuid} de {table}: {e}", flush=True)
         return False
 
+def delete_documents_batch(table, doc_uuids):
+    """
+    Elimina en lote documentos específicos de Firestore por colección y lista de UUIDs.
+    Retorna la cantidad de documentos eliminados.
+    """
+    global _firestore_db
+    if not doc_uuids:
+        return 0
+    if not _firestore_db:
+        if not init_firebase():
+            return 0
+    deleted = 0
+    try:
+        unique_uuids = [str(u).strip() for u in dict.fromkeys(doc_uuids) if str(u or '').strip()]
+        for i in range(0, len(unique_uuids), 400):
+            chunk = unique_uuids[i:i + 400]
+            batch = _firestore_db.batch()
+            for u in chunk:
+                batch.delete(_firestore_db.collection(table).document(u))
+            batch.commit()
+            deleted += len(chunk)
+        if deleted > 0:
+            print(f"[FirebaseSync] Eliminados {deleted} documentos en lote de Firebase ({table})", flush=True)
+            try:
+                now_iso = datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+                _firestore_db.collection('sync_metadata').document('global_state').set({
+                    'last_change': now_iso,
+                    'sender_id': CLIENT_INSTANCE_ID
+                }, merge=True)
+                db_manager.set_config('last_pulled_global_state', now_iso)
+            except Exception:
+                pass
+    except Exception as e:
+        print(f"[FirebaseSync] Error eliminando documentos en lote de {table}: {e}", flush=True)
+    return deleted
+
+
+def cleanup_malformed_arca_in_firestore(known_uuids=None):
+    """
+    Purga de Firestore (colección arca_compras_csv) los documentos corruptos provenientes de CSVs mal parseados.
+    Si known_uuids está provisto, los borra directamente sin escanear toda la colección;
+    además consulta los documentos con mes == '' para limpiar cualquier remanente remoto.
+    """
+    global _firestore_db
+    if not _firestore_db:
+        if not init_firebase():
+            return 0
+    to_delete = set(str(u).strip() for u in (known_uuids or []) if str(u or '').strip())
+    try:
+        try:
+            from google.cloud.firestore_v1.base_query import FieldFilter
+            q = _firestore_db.collection('arca_compras_csv').where(filter=FieldFilter('mes', '==', ''))
+        except Exception:
+            q = _firestore_db.collection('arca_compras_csv').where('mes', '==', '')
+        for doc in q.stream():
+            d = doc.to_dict() or {}
+            if db_manager.is_malformed_arca_row(d):
+                to_delete.add(doc.id)
+    except Exception as e:
+        print(f"[FirebaseSync] Aviso buscando arca_compras_csv malformados en Firestore: {e}", flush=True)
+    return delete_documents_batch('arca_compras_csv', list(to_delete))
+
+
 _table_pull_timestamps = {}
 
 
@@ -379,6 +446,8 @@ def _merge_proveedor_from_remote(cursor, remote_data, rec_uuid, valid_cols, forc
     rem_subcat = str(remote_data.get('subcategoria') or '').strip()
     rem_suc = db_manager.normalize_sucursal(remote_data.get('sucursal'))
     rem_suc_ts = str(remote_data.get('sucursal_updated_at') or '').strip()
+    rem_cf = 1 if int(remote_data.get('es_contrafactura') or 0) else 0
+    rem_cf_ts = str(remote_data.get('contrafactura_updated_at') or '').strip()
     rem_alias = str(remote_data.get('alias') or '').strip()
     rem_cuit = str(remote_data.get('cuit') or '').strip()
     rem_cat_ts = str(remote_data.get('categoria_updated_at') or '').strip()
@@ -422,6 +491,8 @@ def _merge_proveedor_from_remote(cursor, remote_data, rec_uuid, valid_cols, forc
         loc_subcat = str(loc_d.get('subcategoria') or '').strip()
         loc_suc = db_manager.normalize_sucursal(loc_d.get('sucursal'))
         loc_suc_ts = str(loc_d.get('sucursal_updated_at') or '').strip()
+        loc_cf = 1 if int(loc_d.get('es_contrafactura') or 0) else 0
+        loc_cf_ts = str(loc_d.get('contrafactura_updated_at') or '').strip()
         loc_alias = str(loc_d.get('alias') or '').strip()
         loc_cuit = str(loc_d.get('cuit') or '').strip()
         loc_kw = loc_d.get('keywords') or '[]'
@@ -539,6 +610,29 @@ def _merge_proveedor_from_remote(cursor, remote_data, rec_uuid, valid_cols, forc
             final_suc = ''
             final_suc_ts = max(loc_suc_ts, rem_suc_ts)
 
+        # 3B. Arbitraje protegido de es_contrafactura
+        final_cf = loc_cf
+        final_cf_ts = loc_cf_ts
+        loc_cf_ref = loc_cf_ts or loc_updated
+        rem_cf_ref = rem_cf_ts or rem_updated
+        if loc_cf == 1 and rem_cf == 0:
+            # No desmarcar por culpa de un cliente antiguo sin el campo, salvo cambio explícito más reciente
+            if rem_cf_ts and rem_cf_ts > loc_cf_ref:
+                final_cf = 0
+                final_cf_ts = rem_cf_ts
+            else:
+                final_cf = 1
+                final_cf_ts = loc_cf_ts or loc_updated or now_iso
+                if rec_uuid == loc_det_uuid:
+                    needs_heal_push = True
+        elif loc_cf == 0 and rem_cf == 1:
+            loc_cf_unchecked = bool(loc_cf_ts and loc_cf_ts > rem_cf_ref)
+            if not loc_cf_unchecked:
+                final_cf = 1
+                final_cf_ts = rem_cf_ts or rem_updated or now_iso
+        else:
+            final_cf_ts = max(loc_cf_ts, rem_cf_ts)
+
         # 4. Arbitraje protegido de alias
         if rem_alias and not loc_alias:
             final_alias = rem_alias
@@ -580,6 +674,8 @@ def _merge_proveedor_from_remote(cursor, remote_data, rec_uuid, valid_cols, forc
             final_subcat != loc_subcat or
             final_suc != loc_suc or
             final_suc_ts != loc_suc_ts or
+            final_cf != loc_cf or
+            final_cf_ts != loc_cf_ts or
             final_alias != loc_alias or
             final_cuit != loc_cuit or
             final_kw != loc_kw or
@@ -595,11 +691,13 @@ def _merge_proveedor_from_remote(cursor, remote_data, rec_uuid, valid_cols, forc
             cursor.execute('''
                 UPDATE proveedores
                 SET cuit = ?, categoria = ?, subcategoria = ?, sucursal = ?, alias = ?,
+                    es_contrafactura = ?, contrafactura_updated_at = ?,
                     keywords = ?, detalles = ?, is_deleted = ?,
                     uuid = ?, updated_at = ?, categoria_updated_at = ?, sucursal_updated_at = ?, sync_status = ?
                 WHERE id = ?
             ''', (
                 final_cuit, final_cat, final_subcat, final_suc, final_alias,
+                final_cf, final_cf_ts,
                 final_kw, final_det, final_deleted,
                 loc_det_uuid, final_updated, final_cat_ts, final_suc_ts, final_sync_status, loc_id
             ))
@@ -609,11 +707,12 @@ def _merge_proveedor_from_remote(cursor, remote_data, rec_uuid, valid_cols, forc
     # Insertar nuevo proveedor desde remoto con UUID determinista
     insert_cat_ts = rem_cat_ts or (rem_updated if not db_manager.is_generic_category(rem_cat) else '')
     insert_suc_ts = rem_suc_ts or (rem_updated if rem_suc else '')
+    insert_cf_ts = rem_cf_ts or (rem_updated if rem_cf else '')
     insert_sync = 0 if (rec_uuid != det_uuid or inferred_from_remote_sub) else 1
     try:
         cursor.execute('''
-            INSERT INTO proveedores (nombre, cuit, categoria, subcategoria, sucursal, alias, keywords, detalles, is_deleted, uuid, updated_at, categoria_updated_at, sucursal_updated_at, sync_status)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO proveedores (nombre, cuit, categoria, subcategoria, sucursal, alias, es_contrafactura, contrafactura_updated_at, keywords, detalles, is_deleted, uuid, updated_at, categoria_updated_at, sucursal_updated_at, sync_status)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ''', (
             rem_nombre,
             rem_cuit,
@@ -621,6 +720,8 @@ def _merge_proveedor_from_remote(cursor, remote_data, rec_uuid, valid_cols, forc
             rem_subcat,
             rem_suc,
             rem_alias,
+            rem_cf,
+            insert_cf_ts,
             remote_data.get('keywords') or '[]',
             remote_data.get('detalles') or '{}',
             remote_data.get('is_deleted', 0) or 0,
@@ -934,7 +1035,8 @@ def cleanup_firestore_duplicates(_already_locked=False):
                     str(rem.get('categoria') or '') != str(lp.get('categoria') or '') or
                     str(rem.get('subcategoria') or '') != str(lp.get('subcategoria') or '') or
                     str(rem.get('alias') or '') != str(lp.get('alias') or '') or
-                    str(rem.get('categoria_updated_at') or '') != str(lp.get('categoria_updated_at') or '')
+                    str(rem.get('categoria_updated_at') or '') != str(lp.get('categoria_updated_at') or '') or
+                    int(rem.get('es_contrafactura') or 0) != int(lp.get('es_contrafactura') or 0)
                 )
                 if needs_write:
                     doc_data = {k: v for k, v in lp.items() if k != 'id'}
@@ -1120,6 +1222,11 @@ def reconcile_with_firestore(table=None, _already_locked=False):
 
                     # 2. Insertar documentos que están en Firestore
                     for r_uuid, r_data in remote_docs_map.items():
+                        if tbl == 'arca_compras_csv' and db_manager.is_malformed_arca_row(r_data):
+                            if r_uuid in local_uuids:
+                                cursor.execute("DELETE FROM arca_compras_csv WHERE uuid = ?", (r_uuid,))
+                                total_reconciled += 1
+                            continue
                         if r_uuid not in local_uuids:
                             r_data['uuid'] = r_uuid
                             r_data['sync_status'] = 1
@@ -1312,6 +1419,10 @@ def pull_remote_changes(force_full=False, known_remote_change=None, _already_loc
                         data = doc.to_dict()
                         rec_uuid = doc.id or data.get('uuid')
                         if not rec_uuid:
+                            continue
+
+                        if table == 'arca_compras_csv' and db_manager.is_malformed_arca_row(data):
+                            cursor.execute("DELETE FROM arca_compras_csv WHERE uuid = ?", (rec_uuid,))
                             continue
 
                         remote_updated = str(data.get('updated_at', ''))

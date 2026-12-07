@@ -72,7 +72,8 @@ Este documento sirve como **Guía Completa de Contexto Técnico** para desarroll
     - **Salidas Contables**: Asiento Contable Resumen cuadrado (`DEBE == HABER`) copiable a Excel y exportación **Exportar DDJJ** en 4 hojas (`Resumen DDJJ`, `Libro IVA Compras`, `Detalle Percepciones`, `Inconsistencias`).
 17. **Indicador Semáforo de Salud del Proveedor (CSS Puro)** (`db_manager.py`, `app.py`, `app_cloud.py`, `templates/stakeholders.html`, `static/js/stakeholders.js`):
     - Calcula en tiempo real desde SQLite (`compute_suppliers_health_map`) el **peso operativo** de cada proveedor según su promedio mensual de facturas reales (con tope `3.0`, excluyendo NC, `Anulada` y `Descartada`) y su **deuda histórica global de facturas impagas** en todos los meses.
-    - Asigna 5 estados en círculos CSS puros (sin emojis Unicode): **Negro** (`> 3` impagas históricas — alerta crónica, aplica incluso sin peso), **Gris** (proveedor eventual sin peso y `≤ 3` impagas), **Rojo** (`3` impagas), **Amarillo** (`2` impagas) y **Verde** (`0` o `1` impaga — al día).
+    - Asigna 5 estados en círculos CSS puros (sin emojis Unicode): **Gris** (marcado como **Contrafactura / Crédito automático** — excluido del semáforo crítico sin alterar su estado contable `Pendiente` — o proveedor eventual sin peso y `≤ 3` impagas), **Negro** (`> 3` impagas históricas — alerta crónica), **Rojo** (`3` impagas), **Amarillo** (`2` impagas) y **Verde** (`0` o `1` impaga — al día).
+    - Columna compacta **Contraf.** con casilla de tilde y tooltip explicativo en *Asignación de Alias & Categorías de Proveedores* (`proveedores.es_contrafactura`, `contrafactura_updated_at`, sincronizado con Firestore).
     - Visible a la izquierda del proveedor en **Compras del Mes (ARCA)** con tooltip HTML flotante opaco (peso, promedio mensual, mes activo, impagas globales, monto adeudado y desglose por mes), clic rápido para filtrar por ese proveedor y barra superior de filtros rápidos con conteos en vivo.
 
 ---
@@ -197,7 +198,7 @@ La base de datos contiene **16 tablas relacionales**:
 ### 🏢 Proveedores & Nombres de Fantasía (Alias) & Auto Categoría IA
 - `GET /api/suppliers`: Lista única de proveedores y metadatos (incluyendo ficha `arca_info` guardada en `detalles`).
 - `GET /api/proveedores/alias`: Lista completa de proveedores para la grilla de alias y rubros.
-- `POST /api/proveedores/alias`: Actualiza nombre de fantasía (alias), categoría y subcategoría de un proveedor.
+- `POST /api/proveedores/alias`: Actualiza nombre de fantasía (alias), categoría, subcategoría, sucursal y marca `es_contrafactura` (contrafactura en entrega / créditos automáticos) de un proveedor, sincronizando con Firestore.
 - `POST /api/proveedores/<id>/categoria`: Actualiza exclusivamente categoría y subcategoría.
 - `GET /api/proveedores/export_excel`: Exporta el padrón completo o filtrado a `.xlsx` (hoja `Proveedores` con listas desplegables nativas de Sucursal/Categoría + hoja `Catálogo Rubros`).
 - `POST /api/proveedores/import_excel`: Importa ediciones masivas o altas desde `.xlsx`/`.csv` (soporta `?dry_run=1` para vista previa antes de aplicar), normaliza con la Taxonomía Atómica v2 y sincroniza con Firestore.

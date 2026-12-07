@@ -1341,6 +1341,7 @@ def api_proveedores_alias():
         categoria = data.get('categoria')
         subcategoria = data.get('subcategoria')
         sucursal = data.get('sucursal') if 'sucursal' in data else None
+        es_contrafactura = data.get('es_contrafactura') if 'es_contrafactura' in data else None
         allow_reset = bool(data.get('allow_reset_categoria', False))
         allow_reset_suc = bool(data.get('allow_reset_sucursal', False))
 
@@ -1363,7 +1364,8 @@ def api_proveedores_alias():
             subcategoria=clean_sub,
             allow_reset_categoria=allow_reset,
             sucursal=str(sucursal).strip() if sucursal is not None else None,
-            allow_reset_sucursal=allow_reset_suc
+            allow_reset_sucursal=allow_reset_suc,
+            es_contrafactura=es_contrafactura
         )
         if not updated and nombre and target_ref != nombre:
             updated = db_manager.update_supplier_meta(
@@ -1373,7 +1375,8 @@ def api_proveedores_alias():
                 subcategoria=clean_sub,
                 allow_reset_categoria=allow_reset,
                 sucursal=str(sucursal).strip() if sucursal is not None else None,
-                allow_reset_sucursal=allow_reset_suc
+                allow_reset_sucursal=allow_reset_suc,
+                es_contrafactura=es_contrafactura
             )
         if not updated:
             return jsonify({"success": False, "message": f"Proveedor '{nombre or prov_id}' no encontrado"}), 404

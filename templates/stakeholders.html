@@ -747,6 +747,70 @@
             font-weight: 700;
         }
 
+        /* Columna compacta Contrafactura / Créditos Automáticos en Asignación de Alias */
+        .cf-th-wrap {
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            gap: 4px;
+            cursor: help;
+            user-select: none;
+        }
+
+        .cf-info-badge {
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            width: 15px;
+            height: 15px;
+            border-radius: 50%;
+            background: #e2e8f0;
+            color: #334155;
+            font-size: 0.66rem;
+            font-weight: 800;
+            line-height: 1;
+            border: 1px solid #cbd5e1;
+            transition: background 0.14s ease, color 0.14s ease;
+        }
+
+        .cf-th-wrap:hover .cf-info-badge {
+            background: #334155;
+            color: #ffffff;
+            border-color: #334155;
+        }
+
+        .cf-toggle-label {
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            width: 32px;
+            height: 28px;
+            border-radius: 7px;
+            border: 1px solid #cbd5e1;
+            background: #ffffff;
+            cursor: pointer;
+            transition: background 0.14s ease, border-color 0.14s ease, box-shadow 0.14s ease;
+        }
+
+        .cf-toggle-label:hover {
+            border-color: #64748b;
+            background: #f8fafc;
+        }
+
+        .cf-toggle-label.is-checked {
+            background: #f1f5f9;
+            border-color: #475569;
+            box-shadow: inset 0 0 0 1px rgba(71, 85, 105, 0.2);
+        }
+
+        .cf-checkbox {
+            width: 15px;
+            height: 15px;
+            margin: 0;
+            cursor: pointer;
+            accent-color: #475569;
+        }
+
         .rubro-insight-card {
             display: flex;
             align-items: flex-start;
@@ -1529,8 +1593,8 @@
                             <span class="pill-dot health-verde"></span> Al día <span id="health-cnt-verde" class="pill-count">0</span>
                         </button>
                         <button type="button" id="btn-health-gris" class="prov-health-pill" onclick="setArcaHealthFilter('gris')"
-                            title="Proveedor eventual sin peso recurrente (< 2 fact/mes promedio y < 3 en el mes)">
-                            <span class="pill-dot health-gris"></span> Eventual <span id="health-cnt-gris" class="pill-count">0</span>
+                            title="Proveedor eventual sin peso recurrente o marcado como Contrafactura / Crédito automático (excluido del semáforo)">
+                            <span class="pill-dot health-gris"></span> Eventual / Contraf. <span id="health-cnt-gris" class="pill-count">0</span>
                         </button>
                     </div>
                     <span style="font-size: 0.72rem; color: #64748b; font-weight: 600;">
@@ -1543,7 +1607,7 @@
                     <table class="data-table" style="width: 100%; border-collapse: collapse;">
                         <thead style="position: sticky; top: 0; background: #f8fafc; z-index: 5;">
                             <tr>
-                                <th style="cursor: pointer;" onclick="sortArcaCloud('fecha_emision')">Fecha <i
+                                <th style="cursor: pointer; width: 130px; max-width: 155px; white-space: nowrap;" onclick="sortArcaCloud('fecha_emision')">Fecha <i
                                         class="fa-solid fa-sort"></i></th>
                                 <th style="cursor: pointer;" onclick="sortArcaCloud('denominacion_emisor')">Proveedor
                                     (Fantasía) <i class="fa-solid fa-sort"></i></th>
@@ -3229,17 +3293,26 @@
                         <thead style="position: sticky; top: 0; background: #f8fafc; z-index: 5;">
                             <tr>
                                 <th>Razón Social Oficial</th>
-                                <th style="min-width: 145px;">Sucursal</th>
+                                <th style="min-width: 126px;">Sucursal</th>
                                 <th>CUIT</th>
-                                <th style="min-width: 200px;">Categoría (Rubro)</th>
-                                <th style="min-width: 170px;">Subcategoría</th>
-                                <th style="min-width: 200px;">Nombre de Fantasía (Alias)</th>
-                                <th style="text-align: center; width: 175px; white-space: nowrap;">Acción</th>
+                                <th style="min-width: 155px;">Categoría (Rubro)</th>
+                                <th style="min-width: 145px;">Subcategoría</th>
+                                <th style="min-width: 165px;">Nombre de Fantasía (Alias)</th>
+                                <th style="text-align: center; width: 78px; white-space: nowrap;"
+                                    onmouseenter="showContrafacturaTooltip(event, this)"
+                                    onmouseleave="hideContrafacturaTooltip()"
+                                    title="Contrafactura en la entrega (también sirve para marcar créditos o débitos automáticos). Excluye al proveedor del semáforo crítico y lo deja en gris.">
+                                    <span class="cf-th-wrap">
+                                        Contraf.
+                                        <span class="cf-info-badge" aria-label="Ayuda sobre Contrafactura">?</span>
+                                    </span>
+                                </th>
+                                <th style="text-align: center; width: 158px; white-space: nowrap;">Acción</th>
                             </tr>
                         </thead>
                         <tbody id="tbl-alias-body">
                             <tr>
-                                <td colspan="7" style="text-align: center; padding: 2rem; color: #64748b;">
+                                <td colspan="8" style="text-align: center; padding: 2rem; color: #64748b;">
                                     <i class="fa-solid fa-spinner fa-spin"></i> Cargando proveedores...
                                 </td>
                             </tr>
@@ -4385,8 +4458,8 @@
     </div>
 
     <!-- Scripts -->
-    <script src="/static/js/auto_categoria.js?v=20261207"></script>
-    <script src="/static/js/stakeholders.js?v=20261207"></script>
+    <script src="/static/js/auto_categoria.js?v=20261207c"></script>
+    <script src="/static/js/stakeholders.js?v=20261207d"></script>
 </body>
 
 </html>

@@ -331,6 +331,8 @@ def init_db(seed_samples=False):
         subcategoria TEXT DEFAULT '',
         sucursal TEXT DEFAULT '',
         sucursal_updated_at TEXT DEFAULT '',
+        es_contrafactura INTEGER DEFAULT 0,
+        contrafactura_updated_at TEXT DEFAULT '',
         is_deleted INTEGER DEFAULT 0
     )
     ''')
@@ -356,6 +358,14 @@ def init_db(seed_samples=False):
         pass
     try:
         cursor.execute("ALTER TABLE proveedores ADD COLUMN sucursal_updated_at TEXT DEFAULT ''")
+    except Exception:
+        pass
+    try:
+        cursor.execute("ALTER TABLE proveedores ADD COLUMN es_contrafactura INTEGER DEFAULT 0")
+    except Exception:
+        pass
+    try:
+        cursor.execute("ALTER TABLE proveedores ADD COLUMN contrafactura_updated_at TEXT DEFAULT ''")
     except Exception:
         pass
 
@@ -538,6 +548,13 @@ def init_db(seed_samples=False):
         cleanup_and_repair_categories_and_suppliers()
     except Exception as e:
         print(f"[db_manager] Error en cleanup_and_repair: {e}")
+
+    try:
+        malformed_res = cleanup_malformed_arca_rows()
+        if malformed_res and malformed_res.get("deleted", 0) > 0:
+            print(f"[db_manager] Saneadas {malformed_res['deleted']} fila(s) CSV malformada(s) en arca_compras_csv.")
+    except Exception as e:
+        print(f"[db_manager] Error en cleanup_malformed_arca_rows: {e}")
 
     try:
         auto_res = auto_cancelar_anulaciones_arca()
@@ -1008,15 +1025,16 @@ def build_pnr_sucursal_filter_sql(sucursal, table_alias='pnr'):
     )
     return clause, [suc, suc]
 
-def update_supplier_meta(nombre_or_id, alias=None, categoria=None, subcategoria=None, allow_reset_categoria=False, sucursal=None, allow_reset_sucursal=False, cuit=None, detalles_merge=None):
+def update_supplier_meta(nombre_or_id, alias=None, categoria=None, subcategoria=None, allow_reset_categoria=False, sucursal=None, allow_reset_sucursal=False, cuit=None, detalles_merge=None, es_contrafactura=None):
     """
     Actualiza atómicamente el alias (nombre de fantasía), categoría, subcategoría, sucursal,
-    CUIT (si faltaba) y metadatos JSON (como la ficha ARCA/AFIP en detalles) de un proveedor.
+    CUIT (si faltaba), marca de pago contrafactura/crédito automático y metadatos JSON
+    (como la ficha ARCA/AFIP en detalles) de un proveedor.
     Reglas de persistencia estrictas:
     - NUNCA degrada una categoría real asignada a 'General' o vacío salvo que allow_reset_categoria=True explícitamente.
     - NUNCA borra una sucursal asignada salvo que allow_reset_sucursal=True explícitamente.
     - Si se especifica subcategoría pero la categoría es 'General' o vacía, infiere la categoría padre.
-    - Registra categoria_updated_at y sucursal_updated_at para arbitraje determinista en Firebase Sync.
+    - Registra categoria_updated_at, sucursal_updated_at y contrafactura_updated_at para arbitraje determinista en Firebase Sync.
     Retorna el diccionario actualizado del proveedor (truthy) o None si no se encontró.
     """
     import datetime as dt_mod
@@ -1042,11 +1060,23 @@ def update_supplier_meta(nombre_or_id, alias=None, categoria=None, subcategoria=
         current_cat_ts = (prov['categoria_updated_at'] or '') if 'categoria_updated_at' in prov_keys else ''
         current_suc = normalize_sucursal(prov['sucursal']) if 'sucursal' in prov_keys else ''
         current_suc_ts = (prov['sucursal_updated_at'] or '') if 'sucursal_updated_at' in prov_keys else ''
+        current_cf = int(prov['es_contrafactura'] or 0) if 'es_contrafactura' in prov_keys else 0
+        current_cf_ts = (prov['contrafactura_updated_at'] or '') if 'contrafactura_updated_at' in prov_keys else ''
         current_det_raw = (prov['detalles'] or '{}') if 'detalles' in prov_keys else '{}'
         prov_name = prov['nombre']
 
         final_alias = str(alias).strip() if alias is not None else current_alias
         final_subcat = str(subcategoria).strip() if subcategoria is not None else current_subcat
+
+        if es_contrafactura is None:
+            final_cf = current_cf
+            final_cf_ts = current_cf_ts
+        else:
+            if isinstance(es_contrafactura, str):
+                final_cf = 1 if es_contrafactura.strip().lower() in ('1', 'true', 'si', 'sí', 'yes', 'on') else 0
+            else:
+                final_cf = 1 if bool(es_contrafactura) else 0
+            final_cf_ts = now_iso if (final_cf != current_cf) else current_cf_ts
 
         # Completar CUIT solo si estaba vacío (nunca sobrescribir un CUIT ya cargado)
         req_cuit = str(cuit).strip() if cuit is not None else ''
@@ -1117,9 +1147,12 @@ def update_supplier_meta(nombre_or_id, alias=None, categoria=None, subcategoria=
         cursor.execute('''
             UPDATE proveedores 
             SET alias = ?, cuit = ?, categoria = ?, subcategoria = ?, sucursal = ?, detalles = ?,
+                es_contrafactura = ?, contrafactura_updated_at = ?,
                 uuid = ?, updated_at = ?, categoria_updated_at = ?, sucursal_updated_at = ?, sync_status = 0
             WHERE id = ?
-        ''', (final_alias, final_cuit, final_cat, final_subcat, final_suc, final_det_str, det_uuid, now_iso, final_cat_ts, final_suc_ts, prov['id']))
+        ''', (final_alias, final_cuit, final_cat, final_subcat, final_suc, final_det_str,
+              final_cf, final_cf_ts,
+              det_uuid, now_iso, final_cat_ts, final_suc_ts, prov['id']))
         conn.commit()
         return {
             "id": prov['id'],
@@ -1129,6 +1162,8 @@ def update_supplier_meta(nombre_or_id, alias=None, categoria=None, subcategoria=
             "categoria": final_cat,
             "subcategoria": final_subcat,
             "sucursal": final_suc,
+            "es_contrafactura": bool(final_cf),
+            "contrafactura_updated_at": final_cf_ts,
             "arca_info": det_dict.get('arca_clasificacion'),
             "uuid": det_uuid,
             "updated_at": now_iso,
@@ -1160,7 +1195,9 @@ def get_all_unique_suppliers():
     cursor = conn.cursor()
     try:
         cursor.execute("""
-            SELECT id, nombre, cuit, categoria, subcategoria, sucursal, alias, detalles, uuid, updated_at, categoria_updated_at, sucursal_updated_at
+            SELECT id, nombre, cuit, categoria, subcategoria, sucursal, alias, detalles,
+                   COALESCE(es_contrafactura, 0) AS es_contrafactura, contrafactura_updated_at,
+                   uuid, updated_at, categoria_updated_at, sucursal_updated_at
             FROM proveedores
             WHERE is_deleted = 0
             ORDER BY
@@ -1180,6 +1217,7 @@ def get_all_unique_suppliers():
                 if is_generic_category(rd.get('categoria')):
                     rd['categoria'] = 'General'
                 rd['sucursal'] = normalize_sucursal(rd.get('sucursal'))
+                rd['es_contrafactura'] = bool(rd.get('es_contrafactura'))
                 raw_det = rd.pop('detalles', None)
                 arca_info = None
                 if raw_det:
@@ -1536,6 +1574,70 @@ def save_supplier(nombre, keywords=None, cuit='', categoria=None, detalles=None,
         conn.commit()
     finally:
         conn.close()
+
+def is_malformed_arca_row(row_dict):
+    """
+    Detecta filas corruptas de arca_compras_csv generadas por un CSV importado con delimitador incorrecto,
+    donde toda la línea CSV (con múltiples comas) quedó guardada dentro de fecha_emision / denominacion_emisor.
+    """
+    if not row_dict:
+        return False
+    fecha = str(row_dict.get('fecha_emision') or '').strip()
+    denom = str(row_dict.get('denominacion_emisor') or '').strip()
+    if len(fecha) > 15 and fecha.count(',') >= 2:
+        return True
+    if len(fecha) > 15 and fecha == denom and ',' in fecha:
+        return True
+    return False
+
+
+def cleanup_malformed_arca_rows():
+    """
+    Elimina de forma idempotente y segura filas corruptas de arca_compras_csv provenientes de líneas CSV
+    sin parsear (fecha_emision con múltiples comas, mes vacío e importe 0).
+    Retorna {"deleted": int, "uuids": list[str]}.
+    """
+    conn = get_connection()
+    cursor = conn.cursor()
+    deleted_uuids = []
+    deleted_count = 0
+    try:
+        cursor.execute("""
+            SELECT id, uuid, fecha_emision, denominacion_emisor, mes, imp_total, estado
+            FROM arca_compras_csv
+            WHERE length(COALESCE(fecha_emision, '')) > 15
+              AND COALESCE(fecha_emision, '') LIKE '%,%,%'
+        """)
+        candidates = [dict(r) for r in cursor.fetchall()]
+        if not candidates:
+            return {"deleted": 0, "uuids": []}
+
+        safe_ids = []
+        for row in candidates:
+            if not is_malformed_arca_row(row):
+                continue
+            # Protección adicional: solo purgar automáticamente filas sin pagos/importes reales ni vínculos OCR
+            if abs(float(row.get('imp_total') or 0.0)) > 0.01:
+                continue
+            if str(row.get('estado') or 'Pendiente').strip() != 'Pendiente':
+                continue
+            cursor.execute("SELECT 1 FROM facturas_procesadas WHERE arca_id = ? LIMIT 1", (row['id'],))
+            if cursor.fetchone():
+                continue
+            safe_ids.append(row['id'])
+            if row.get('uuid'):
+                deleted_uuids.append(str(row['uuid']))
+
+        if safe_ids:
+            placeholders = ",".join(["?"] * len(safe_ids))
+            cursor.execute(f"DELETE FROM arca_compras_csv WHERE id IN ({placeholders})", safe_ids)
+            deleted_count = cursor.rowcount if cursor.rowcount is not None else len(safe_ids)
+            conn.commit()
+    finally:
+        conn.close()
+
+    return {"deleted": deleted_count, "uuids": deleted_uuids}
+
 
 def cleanup_and_repair_categories_and_suppliers():
     """
@@ -2406,14 +2508,41 @@ def compute_suppliers_health_map(conn, mes=None):
       - Evalúa únicamente facturas reales (excluye Notas de Crédito, Anuladas y Descartadas).
       - Peso del proveedor: promedio de facturas por mes activo (tope 3.0), considerando proveedor con peso
         si promedia >= 2.0 facturas/mes o facturó >= 3 veces en el mes consultado.
+      - Proveedores marcados como `es_contrafactura = 1` (pago contrafactura en la entrega o crédito/débito
+        automático) salen de la cuenta crítica del semáforo y siempre se muestran en `gris` sin alterar su
+        estado contable `Pendiente` (para asignar método de pago luego).
       - Escala global de colores:
+          * gris:     marcado como contrafactura/automático, o sin peso recurrente (eventual con <= 3 impagas)
           * negro:    > 3 facturas impagas acumuladas en todos los meses (alerta crónica prioritaria)
-          * gris:     sin peso recurrente (proveedor eventual con <= 3 impagas)
           * rojo:     3 facturas impagas totales (proveedor con peso)
           * amarillo: 2 facturas impagas totales (proveedor con peso)
           * verde:    0 o 1 factura impaga total (al día, proveedor con peso)
     """
     cur = conn.cursor()
+
+    # Proveedores excluidos del semáforo por pago contrafactura / crédito automático
+    cf_pkeys = set()
+    cf_names = set()
+    try:
+        cur.execute("""
+            SELECT nombre, cuit
+            FROM proveedores
+            WHERE COALESCE(is_deleted, 0) = 0 AND COALESCE(es_contrafactura, 0) = 1
+        """)
+        for pr in cur.fetchall():
+            p_nom = (pr['nombre'] or '').strip()
+            p_cuit = (pr['cuit'] or '').strip()
+            pk1 = get_provider_key(p_cuit, p_nom)
+            if pk1:
+                cf_pkeys.add(pk1)
+            pk2 = get_provider_key('', p_nom)
+            if pk2:
+                cf_pkeys.add(pk2)
+            if p_nom:
+                cf_names.add(p_nom.lower())
+    except Exception:
+        pass
+
     cur.execute("""
         SELECT mes, fecha_emision, nro_doc_emisor, denominacion_emisor, tipo_comprobante, estado, imp_total
         FROM arca_compras_csv
@@ -2436,6 +2565,7 @@ def compute_suppliers_health_map(conn, mes=None):
 
         m_val = (str(r['mes'] or '').strip() or str(r['fecha_emision'] or '').strip()[:7])[:7]
         imp = float(r['imp_total'] or 0.0)
+        denom_low = (r['denominacion_emisor'] or '').strip().lower()
 
         rec = agg.get(pkey)
         if rec is None:
@@ -2443,11 +2573,15 @@ def compute_suppliers_health_map(conn, mes=None):
                 'months': {},
                 'pend_by_month': {},
                 'pend_monto_by_month': {},
+                'names': set(),
                 'total_fc': 0,
                 'pend_total': 0,
                 'pend_monto': 0.0,
             }
             agg[pkey] = rec
+
+        if denom_low:
+            rec['names'].add(denom_low)
 
         rec['total_fc'] += 1
         if m_val:
@@ -2475,8 +2609,12 @@ def compute_suppliers_health_map(conn, mes=None):
         peso = round(min(3.0, max(avg_m, float(fc_mes) if fc_mes >= 3 else 0.0)), 1)
         tiene_peso = (avg_m >= 2.0) or (fc_mes >= 3)
         pt = rec['pend_total']
+        is_cf = (pkey in cf_pkeys) or any(nm in cf_names for nm in rec['names'])
 
-        if pt > 3:
+        if is_cf:
+            color = 'gris'
+            label = 'Contrafactura / Automático'
+        elif pt > 3:
             color = 'negro'
             label = f'Alerta crónica ({pt} impagas)'
         elif not tiene_peso:
@@ -2504,6 +2642,7 @@ def compute_suppliers_health_map(conn, mes=None):
         health_map[pkey] = {
             'color': color,
             'label': label,
+            'es_contrafactura': is_cf,
             'tiene_peso': tiene_peso,
             'peso': peso,
             'promedio_mensual': round(avg_m, 2),
@@ -2532,6 +2671,7 @@ def enrich_and_summarize_arca_rows(conn, rows, mes=None, sucursal=None):
     default_health = {
         'color': 'gris',
         'label': 'Proveedor eventual',
+        'es_contrafactura': False,
         'tiene_peso': False,
         'peso': 0.0,
         'promedio_mensual': 0.0,
