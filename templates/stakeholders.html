@@ -606,6 +606,51 @@
             border-radius: 10px;
         }
 
+        .hide-supplier-health #arca-health-filter-bar {
+            display: none !important;
+        }
+
+        .hide-supplier-health .prov-health-dot {
+            display: none !important;
+        }
+
+        .hide-supplier-health .prov-health-wrap {
+            gap: 0;
+        }
+
+        .btn-health-eye {
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+            padding: 0.42rem 0.75rem;
+            border-radius: 8px;
+            font-size: 0.8rem;
+            font-weight: 700;
+            cursor: pointer;
+            transition: all 0.16s ease;
+            background: rgba(2, 132, 199, 0.1);
+            color: #0369a1;
+            border: 1px solid rgba(2, 132, 199, 0.3);
+            white-space: nowrap;
+        }
+
+        .btn-health-eye:hover {
+            background: rgba(2, 132, 199, 0.16);
+            border-color: rgba(2, 132, 199, 0.45);
+        }
+
+        .btn-health-eye.is-hidden {
+            background: #f1f5f9;
+            color: #475569;
+            border-color: #cbd5e1;
+        }
+
+        .btn-health-eye.is-hidden:hover {
+            background: #e2e8f0;
+            color: #0f172a;
+            border-color: #94a3b8;
+        }
+
         .prov-health-pills-group {
             display: flex;
             align-items: center;
@@ -1510,7 +1555,7 @@
         </nav>
 
         <!-- TAB 1: COMPRAS ARCA -->
-        <section id="tab-arca" class="tab-content">
+        <section id="tab-arca" class="tab-content hide-supplier-health">
             <div class="glass-card"
                 style="background: #ffffff; border: 1px solid #e2e8f0; border-radius: 12px; padding: 1.5rem; box-shadow: 0 1px 3px rgba(0,0,0,0.02);">
                 <!-- Header Actions & Filters -->
@@ -1545,6 +1590,14 @@
                                 placeholder="Buscar proveedor / alias..." oninput="renderArcaCloudTable()"
                                 style="width: 100%; padding: 0.42rem 0.6rem 0.42rem 2rem; font-size: 0.85rem; font-weight: 600; border-radius: 8px; border: 1px solid #cbd5e1;">
                         </div>
+
+                        <button type="button" id="btn-toggle-supplier-health" class="btn btn-sm btn-health-eye is-hidden"
+                            onclick="toggleSupplierHealthVisibility()"
+                            title="Mostrar semáforo y barra de salud del proveedor"
+                            aria-pressed="false">
+                            <i class="fa-solid fa-eye-slash" id="supplier-health-eye-icon"></i>
+                            <span id="supplier-health-eye-text">Salud</span>
+                        </button>
                     </div>
 
                     <div style="display: flex; gap: 8px; align-items: center; flex-wrap: wrap;">
@@ -4459,7 +4512,7 @@
 
     <!-- Scripts -->
     <script src="/static/js/auto_categoria.js?v=20261207c"></script>
-    <script src="/static/js/stakeholders.js?v=20261207d"></script>
+    <script src="/static/js/stakeholders.js?v=20261209b"></script>
 </body>
 
 </html>

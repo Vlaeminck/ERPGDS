@@ -299,6 +299,7 @@ async function handleLogout() {
 
 async function initPortal() {
     updatePrivacyModeUI();
+    updateSupplierHealthVisibilityUI();
     await loadMonths();
     await loadCategories();
     await fetchAllData();
@@ -529,6 +530,54 @@ function sortArcaCloud(key) {
 let arcaHealthFilter = 'all'; // 'all' | 'negro' | 'rojo' | 'amarillo' | 'verde' | 'gris'
 let arcaHealthByKey = new Map();
 
+function isSupplierHealthVisible() {
+    return localStorage.getItem('erp_show_supplier_health') === 'true';
+}
+
+function updateSupplierHealthVisibilityUI() {
+    const visible = isSupplierHealthVisible();
+    const tabArca = document.getElementById('tab-arca');
+    if (tabArca) {
+        tabArca.classList.toggle('hide-supplier-health', !visible);
+    }
+    const btn = document.getElementById('btn-toggle-supplier-health');
+    const icon = document.getElementById('supplier-health-eye-icon');
+    const text = document.getElementById('supplier-health-eye-text');
+    if (btn) {
+        btn.classList.toggle('is-hidden', !visible);
+        btn.setAttribute('aria-pressed', visible ? 'true' : 'false');
+        btn.title = visible
+            ? 'Ocultar semáforo y barra de salud del proveedor'
+            : 'Mostrar semáforo y barra de salud del proveedor';
+    }
+    if (icon) {
+        icon.className = visible ? 'fa-solid fa-eye' : 'fa-solid fa-eye-slash';
+    }
+    if (text) {
+        text.textContent = visible ? 'Salud' : 'Salud';
+    }
+    if (!visible) {
+        hideProvHealthTooltip();
+    }
+}
+
+function toggleSupplierHealthVisibility() {
+    const nextVisible = !isSupplierHealthVisible();
+    localStorage.setItem('erp_show_supplier_health', nextVisible ? 'true' : 'false');
+    updateSupplierHealthVisibilityUI();
+
+    if (!nextVisible && arcaHealthFilter !== 'all') {
+        setArcaHealthFilter('all');
+    }
+
+    showToast(
+        nextVisible
+            ? 'Semáforo de salud del proveedor visible'
+            : 'Semáforo de salud del proveedor oculto',
+        'info'
+    );
+}
+
 function formatMesCortoAR(ym) {
     if (!ym || ym.length < 7) return ym || '';
     const meses = ['Ene', 'Feb', 'Mar', 'Abr', 'May', 'Jun', 'Jul', 'Ago', 'Sep', 'Oct', 'Nov', 'Dic'];
@@ -579,7 +628,7 @@ function hideProvHealthTooltip() {
 }
 
 function showProvHealthTooltip(evt, dotEl) {
-    if (!dotEl) return;
+    if (!dotEl || !isSupplierHealthVisible()) return;
     const pkey = dotEl.getAttribute('data-health-pkey') || '';
     const rawName = dotEl.getAttribute('data-health-name') || '';
     const h = arcaHealthByKey.get(pkey);
